@@ -1,0 +1,3220 @@
+# code-guard-main.pl -- loaded by code-guard.pl (the launcher). Core Perl modules only.
+# Enforces, for Claude Code sessions under --root:
+#   Rule set 1, external calls: classify each call; deny a call that a local clone can answer (a block for a pinned SHA, a hint for a name or a
+#     clone); hint once on an exact repeat of a call, or of one still running, in this session and then let it through; record every call in a per-session
+#     ledger and save its output; nudge once per session when the main thread's final reply doesn't list real calls. These waste rules fail open: when the
+#     guard's own lock, ledger or state fails, errors.log gets a line and the call goes through.
+#   Rule set 2, workflows: one Workflow at a time; no TaskStop on a running workflow unless the user's latest message asks to
+#     stop it (or is a plain go-ahead right after the stop line); no resumeFromRunId; a hint, once, on an identical relaunch of a stopped run that has
+#     finished agents (proxy); an advisory note for the judgment rule (proxy, never blocks).
+package CodeGuard;
+use strict; use warnings;
+use feature 'fc';
+use JSON::PP ();
+use Time::HiRes ();
+sub sha1_hex { require Digest::SHA; my $s = join('', map { $_ // '' } @_); utf8::encode($s) if utf8::is_utf8($s); return Digest::SHA::sha1_hex($s) }
+sub LOCK_EX () { 2 }
+sub LOCK_NB () { 4 }
+sub strftime { my ($fmt, @t) = @_; my %v = (Y => $t[5] + 1900, m => sprintf('%02d', $t[4] + 1), d => sprintf('%02d', $t[3]), H => sprintf('%02d', $t[2]), M => sprintf('%02d', $t[1]), S => sprintf('%02d', $t[0])); $fmt =~ s/%([YmdHMS])/$v{$1}/g; return $fmt }
+
+our (%O, $MODE, $RAW, $IN, $J, %LOG, @LOGX, $T0, $REPLAY, $NOW);   # @LOGX: rows about state a hook settled on its way (a prompt's verdict, the end of a call that ran in the background), logged before its own row
+
+sub tin { my $t = ref $_[0] eq 'HASH' ? $_[0]{tool_input} : undef; return ref $t eq 'HASH' ? $t : {} }   # tool_input as a hash, whatever the hook was sent
+sub tin_kind {   # what tool_input is when it is present and not an object: 'an array', 'a string', 'a number', 'true' or 'something else'; '' when the rules can read it (an object) or it counts as {} (null, missing, 0, false, "")
+  my $t = ref $_[0] eq 'HASH' ? $_[0]{tool_input} : undef;
+  return '' if !defined $t || ref $t eq 'HASH';
+  return 'an array' if ref $t eq 'ARRAY';
+  return ($t ? 'true' : '') if ref $t eq 'JSON::PP::Boolean';
+  return 'something else' if ref $t;
+  my $num = eval { require B; my $f = B::svref_2object(\$t)->FLAGS; (($f & (B::SVp_IOK() | B::SVp_NOK())) && !($f & B::SVp_POK())) ? 1 : 0 };   # a JSON number, not a string that looks like one
+  return $t == 0 ? '' : 'a number' if $num;
+  return length $t ? 'a string' : '';
+}
+sub now { defined $NOW ? $NOW : time }
+sub iso { strftime('%Y-%m-%dT%H:%M:%SZ', gmtime(int($_[0] // now()))) }
+sub uniq { my %s; grep { !$s{$_}++ } @_ }
+
+sub run {
+  ($MODE, $RAW, my $opt) = @_;
+  %O = (ttl_hours => 24, state_minutes => 10, allow_refresh => 0, local_mcp => 'easel,computer-use', main_stop => 'when-ledger',
+        max_out_kb => 512, wf_many => 3, held_grants => 1, held_minutes => 90, %$opt);
+  $O{clones} //= "$O{root}/repos/github.com";
+  eval { opt_check($opt) };   # a misspelt option is reported, never fatal
+  $J = JSON::PP->new->utf8->canonical->allow_nonref;
+  $T0 = Time::HiRes::time(); @LOGX = ();
+  return batch_classify() if $MODE eq 'classify';
+  return batch_replay() if $MODE eq 'replay';
+  if ($MODE eq 'post' || $MODE eq 'postfail') { post_fast(); return finish() }
+  $IN = $J->decode($RAW);
+  %LOG = (tool => $IN->{tool_name}, agent => $IN->{agent_type});
+  my $res;
+  if ($MODE eq 'pre') { $res = pre($IN) }
+  elsif ($MODE eq 'prompt') { $res = prompt_hook($IN) }
+  elsif ($MODE eq 'stop' || $MODE eq 'substop') { $res = stop_hook($IN) }
+  else { die "unknown mode '$MODE'\n" }
+  emit($res);
+  finish();
+}
+my %OPT_KNOWN = map { $_ => 1 } qw(root state guard_dir ttl_hours state_minutes allow_refresh local_mcp main_stop max_out_kb wf_many held_grants held_minutes clones git rule1_secs probe_secs clone_birth presence probe_lib);   # every option the guard reads (the last three are the replay mode's); merge-settings.py checks the hook commands against the same list, and the self-test compares the two
+sub opt_check {   # an option name the guard doesn't know (a typo in a hook command), or a word that is no option (the launcher keeps those under '?'), goes to errors.log: one line a day for each set of them; the hook runs on with the options it knows
+  my $opt = shift; return unless ref $opt eq 'HASH';
+  my @bad = map { '--' . ($_ =~ tr/_/-/r) } sort grep { $_ ne '?' && !$OPT_KNOWN{$_} } keys %$opt;
+  push @bad, map { "'$_'" } @{ref $opt->{'?'} eq 'ARRAY' ? $opt->{'?'} : []};
+  return unless @bad;
+  my $names = clip(join(' ', @bad), 300); my @g = gmtime(now()); my $line = sprintf('%04d-%02d-%02d', $g[5] + 1900, $g[4] + 1, $g[3]) . " $names";
+  my $d = "$O{state}/log"; mkp($d); my $mk = "$d/unknown-options";
+  my @today = grep { index($_, substr($line, 0, 11)) == 0 } split /\n/, (slurp($mk, 65536) // '');   # the sets already reported today, one line each (hooks with different typos don't undo each other)
+  return if grep { $_ eq $line } @today;
+  note_error("unknown option in the hook command, ignored: $names (the options are listed in INSTALL.md under Options)");
+  my @keep = @today > 19 ? @today[-19 .. -1] : @today;   # at most 20 sets a day are remembered
+  if (open my $fh, '>', $mk) { print $fh map { "$_\n" } @keep, $line; close $fh }
+}
+sub root_show { my $r = $O{root} // ''; my $h = $ENV{HOME} // ''; $h =~ s{/+\z}{}; return (length $h && index($r, "$h/") == 0) ? '~' . substr($r, length $h) : length $r ? $r : 'root folder' }   # the root as messages name it: ~/... when it is under the home folder
+
+# ---------- output and log ----------
+sub emit {
+  my $r = shift; return unless $r;
+  $LOG{why} = $r->{why};
+  my $ev = ($IN && ($IN->{hook_event_name} // '') eq 'PreSkillShellCommand') ? 'PreSkillShellCommand' : 'PreToolUse';
+  if (defined $r->{deny}) {
+    $LOG{decision} = 'deny';
+    my $out = {hookSpecificOutput => {hookEventName => $ev, permissionDecision => 'deny', permissionDecisionReason => "code-guard: $r->{deny}"}};
+    @$out{qw(decision reason)} = ('block', "code-guard: $r->{deny}") if $ev eq 'PreSkillShellCommand';   # the answer Claude Code's declarations give that event is a top-level block with a reason; the permissionDecision form stays beside it
+    print $J->encode($out);
+  } elsif (defined $r->{block}) {
+    $LOG{decision} = 'block';
+    print $J->encode({decision => 'block', reason => "code-guard: $r->{block}"});
+  } elsif (defined $r->{context} && $ev eq 'PreToolUse') {
+    $LOG{decision} = 'allow+note';
+    print $J->encode({hookSpecificOutput => {hookEventName => 'PreToolUse', additionalContext => "code-guard: $r->{context}"}});
+  }
+}
+sub finish {
+  return if $REPLAY;
+  my $ms = int((Time::HiRes::time() - $T0) * 1000 + 0.5);
+  eval {
+    my $d = "$O{state}/log"; mkp($d);
+    open my $fh, '>>:utf8', "$d/guard-" . strftime('%Y%m%d', gmtime) . '.log' or return;
+    my @head = (strftime('%H:%M:%S', gmtime), $MODE, ($IN && $IN->{session_id} ? substr($IN->{session_id}, 0, 8) : '-'), ($LOG{agent} // 'main'), ($LOG{tool} // '-'));
+    my @aid = (($IN && ref $IN eq 'HASH' && defined $IN->{agent_id} && !ref $IN->{agent_id} && length $IN->{agent_id}) ? ('agent_id=' . safe(substr($IN->{agent_id}, 0, 64))) : ());   # a call or stop by an agent ends the row with its id; the main thread's rows are as they were
+    print $fh join("\t", @head, $_->[0], '-', $_->[1], @aid), "\n" for @LOGX;   # what this hook settled on its way (decision column verdict or bg-end), each in a row of its own before the hook's row
+    print $fh join("\t", @head, ($LOG{decision} // 'allow'), $ms . 'ms', ($LOG{why} // ''), @aid), "\n";
+    close $fh;
+  };
+}
+
+# ---------- files ----------
+sub mkp { my $d = shift; return if -d $d; require File::Path; File::Path::make_path($d, {mode => 0700}); }
+sub safe { my $s = shift // ''; $s =~ s/[^\w.-]/_/g; substr($s, 0, 120) }
+sub sid { safe($IN->{session_id} // 'nosession') }
+sub sdir { my $d = "$O{state}/sessions/" . sid(); mkp($d); $d }
+sub read_json {   # a state file that is not a JSON object counts as missing, and errors.log names it (L3)
+  my $p = shift; open my $fh, '<', $p or return undef; local $/; my $t = <$fh>; close $fh;
+  my $v = eval { $J->decode($t) }; return $v if ref $v eq 'HASH';
+  note_error("ignored $p: not a JSON object") if length($t // '');
+  return undef;
+}
+sub note_error { my $m = shift; eval { my $d = "$O{state}/log"; mkp($d); open my $fh, '>>', "$d/errors.log" or return; print $fh iso(now()) . " $m\n"; close $fh } }
+sub write_json {
+  my ($p, $v) = @_; my $tmp = "$p.tmp$$";
+  open my $fh, '>', $tmp or die "write $tmp: $!\n"; chmod 0600, $tmp;
+  my $ok = print $fh $J->encode($v); $ok = close($fh) && $ok;   # a write that fails (no room, no quota) must not rename an empty file over a good one
+  unless ($ok) { my $e = "$!"; unlink $tmp; die "write $tmp: $e\n" }
+  rename $tmp, $p or die "rename $p: $!\n";
+}
+sub write_json_keep {   # the workflow list: a failed write leaves the old file in place and dies (write_json would replace it with an empty one, and an empty list reads as "no runs")
+  my ($p, $v) = @_; my $tmp = "$p.tmp$$";
+  open my $fh, '>', $tmp or die "write $tmp: $!\n"; chmod 0600, $tmp;
+  my $ok = print $fh $J->encode($v); $ok = close($fh) && $ok;
+  unless ($ok) { my $e = "$!"; unlink $tmp; die "write $p: $e\n" }
+  rename $tmp, $p or do { my $e = "$!"; unlink $tmp; die "rename $p: $e\n" };
+}
+sub with_lock {
+  my ($lf, $code) = @_;
+  open my $fh, '>>', $lf or die "lock $lf: $!\n";
+  my $t0 = Time::HiRes::time();
+  until (flock($fh, LOCK_EX | LOCK_NB)) {   # wait at most about 5 s, then die: the gates that call this fail closed (the launcher blocks the call), the waste rules catch it and let the call through (L7)
+    die "could not get the lock file $lf within 5 s (another code-guard hook still holds it)\n" if Time::HiRes::time() - $t0 > 5;
+    Time::HiRes::sleep(0.05);
+  }
+  my @r = eval { $code->() }; my $e = $@; close $fh; die $e if $e;
+  return wantarray ? @r : $r[0];
+}
+sub slurp { my ($p, $max) = @_; return undef unless defined $p; open my $fh, '<', $p or return undef; my $t = ''; read($fh, $t, $max // 1_048_576); close $fh; return $t; }
+
+# ---------- redaction (ledger, logs, messages, saved outputs) ----------
+# Order matters: auth schemes first, then whole header values, then option and name=value forms, then token shapes (S1, S2).
+my $SECRET_NAME = qr/[\w-]*(?:token|secret|passw(?:or)?d|pwd|credentials?|key)s?/i;
+sub redact {
+  my ($s, $out) = @_; $s //= '';
+  $s =~ s/\b(bearer|basic|token|digest)([ \t]+)[A-Za-z0-9._~+\/=-]{8,}/$1$2***/gi;
+  my $hv = $out ? qr/[^\n]*/ : qr/[^"'\n]*/;
+  $s =~ s/\b((?:proxy-)?authorization|(?:set-)?cookie|x-[\w-]*(?:token|key|auth|secret|session)[\w-]*)([ \t]*:[ \t]*)$hv/$1$2***/gi;
+  $s =~ s/((?:^|[\s"'=])(?:-u|-U|--user|--proxy-user)(?:=|[ \t]*)["']?[^:\s"']*:)[^\s"']+/$1***/g;
+  $s =~ s/((?:^|[\s"'])(?:-b|--cookie)(?:=|[ \t]*))("[^"]*=[^"]*"|'[^']*=[^']*'|[^\s"']*=[^\s"';]*(?:;[ \t]*[^\s"';=]+=[^\s"';]*)*;?)/$1***/g;
+  $s =~ s/\b($SECRET_NAME)(["']?[ \t]*[:=][ \t]*)("(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s'"&,;}]+)/$1$2***/g;
+  $s =~ s{(://[^/\s:@]+:)[^@\s/]+@}{$1***@}g;
+  $s =~ s/([?&](?:[\w-]*(?:token|key|secret|password|signature)|sig|auth|code)=)[^&\s"'#]+/$1***/gi;
+  $s =~ s/\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{10,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{12,})/***/g;
+  $s =~ s/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/***/g;
+  $s =~ s{([A-Za-z0-9+/_-]{32,}={0,2})}{ my $x = $1; my $mixed = ($x =~ /[A-Z]/ && $x =~ /[a-z]/ && $x =~ /\d/) ? 1 : 0; ((($x =~ /[+=]/) && length($x) >= 40) || ($mixed && $x !~ m{/})) ? '***' : $x }ge unless $out;
+  return $s;
+}
+sub redact_output { redact($_[0], 1) }   # saved outputs and error text: same rules, but long hashes and base64 bodies stay readable
+sub clip { my ($t, $n) = @_; $t //= ''; $n //= 120; $t =~ s/\s+/ /g; $t =~ s/^ //; $t = redact(substr($t, 0, 4096)); return length($t) > $n ? substr($t, 0, $n) . '...' : $t }   # redact, then truncate
+sub head { clip($_[0], 120) }
+
+# ---------- PreToolUse ----------
+sub pre {
+  my $in = shift; my $tool = $in->{tool_name} // ''; my $ti = tin($in);
+  if (my $k = tin_kind($in)) {   # a tool_input that is not an object can't be read by any rule below (tin() would give them {}): deny it, whatever the tool
+    return {deny => "this call's tool_input is not a JSON object (it is $k), so code-guard can't check it and blocks the call. Call the tool again with its arguments as a JSON object.",
+            why => "tool_input is not a JSON object (it is $k), so the guard can't check it"};
+  }
+  eval { meta_snapshot($in); 1 } or note_error('held grants: snapshot: ' . ($@ // 'unknown'));
+  eval { settle_prompt($in); 1 } or note_error('prompt record: ' . ($@ // 'unknown'));
+  if (held_on() && defined $in->{agent_id} && length $in->{agent_id}) { eval { agent_resolve($in); 1 } or note_error('held grants: ' . ($@ // 'unknown')) }   # before any rule: what an agent does later can't change how its launch was read
+  return workflow_pre($in) if $tool eq 'Workflow';
+  return taskstop_pre($in) if $tool eq 'TaskStop';
+  return handback_pre($in) if $tool eq 'SubagentHandback';
+  return write_gate($in) if $tool =~ /^(?:Write|Edit|MultiEdit|NotebookEdit)$/;
+  if ($tool =~ /^(?:Bash|Monitor|PowerShell)$/) { my $g = bash_config_gate($in); return $g if $g }
+  if ($tool eq 'Agent' || $tool eq 'Task') {
+    return {deny => 'isolation "remote" runs this agent in the cloud, outside the local hooks that enforce the external-call and workflow rules. Call Agent again without isolation "remote" (local or "worktree" is fine).', why => 'agent-remote'}
+      if ($ti->{isolation} // '') eq 'remote';
+    eval { grant_create($in, $ti); 1 } or note_error('held grants: ' . ($@ // 'unknown'));
+    return undef;
+  }
+  my $res; my $ok = eval { $res = decide_external($in, classify_call($tool, $ti, $in->{cwd} // '')); 1 };   # classifying the call is waste-rule work too: a failure in it is logged and the call goes through
+  if (!$ok) { waste_fail('classifying the call or deciding on it', $@); return undef }
+  return $res;
+}
+
+our ($R1_END, $R1_OVER);   # the clone checks of one Bash call must end by $R1_END (rule1_secs, default 8 s)
+sub classify_call {
+  my ($tool, $ti, $cwd) = @_;
+  my $r = {items => [], possible => []};
+  if ($tool eq 'Bash' || $tool eq 'Monitor' || $tool eq 'PowerShell') {
+    my $cmd = $ti->{command} // '';
+    local ($R1_END, $R1_OVER) = (Time::HiRes::time() + ($O{rule1_secs} // 8), 0);
+    analyze_script($cmd, {cwd => $cwd, vars => {}, budget => 400, r => $r, infile => 0}, 0);
+    $r->{refresh} = $1 if $cmd =~ /#\s*refresh:\s*(\S[^\n]{7,}?)\s*$/;
+  } elsif ($tool eq 'WebFetch') {
+    my $u = $ti->{url} // '';
+    push @{$r->{items}}, {kind => 'web-fetch', key => 'webfetch ' . norm_url($u) . ' | ' . sha1_hex($ti->{prompt} // ''),
+      summary => clip("WebFetch $u", 300), local_deny => github_local_deny($u), save => github_url($u), state => url_state($u)};
+  } elsif ($tool eq 'WebSearch') {
+    (my $q = lc($ti->{query} // '')) =~ s/\s+/ /g;
+    push @{$r->{items}}, {kind => 'web-search', key => "websearch $q | " . canon($ti->{allowed_domains}) . canon($ti->{blocked_domains}),
+      summary => clip('WebSearch "' . ($ti->{query} // '') . '"', 300)};
+  } elsif ($tool =~ /^mcp__(.+?)__(.+)$/) {
+    push @{$r->{items}}, {kind => 'mcp', key => "$tool " . canon($ti), summary => clip("$tool " . canon($ti), 200), nodedupe => 1} unless local_mcp($1);   # a status poll or a repeated send is not a repeat
+  } elsif ($tool =~ /^(?:RemoteTrigger|PushNotification|DesignSync|McpTaskCheck)$/) {
+    push @{$r->{items}}, {kind => lc($tool), key => "$tool " . canon($ti), summary => clip("$tool " . canon($ti), 200), nodedupe => 1};
+  }
+  return $r;
+}
+sub canon { my $v = shift; return defined $v ? $J->encode($v) : 'null' }
+sub local_mcp { my $srv = shift; for my $n (split /\s*,\s*/, $O{local_mcp} // '') { next unless length $n; return 1 if $srv eq $n || $srv =~ /(?:^|_)\Q$n\E$/ } return 0 }
+sub norm_url { my $u = shift // ''; $u =~ s/#.*$//; $u =~ s{^(\w+://)([^/]+)}{lc($1) . lc($2)}e; $u =~ s{/+$}{}; return $u }
+sub github_url { my $u = shift // ''; return $u =~ m{^(?:https?://)?(?:[\w.-]+\.)?(?:github\.com|raw\.githubusercontent\.com)(?::\d+)?(?:[/?#]|$)}i ? 1 : 0 }
+sub sha40 { return (($_[0] // '') =~ /^[0-9a-f]{40}$/i) ? 1 : 0 }
+sub api_state {   # 1: a GitHub API read of state that changes (PRs, issues, checks, runs, refs, anything at a branch); 0: a read pinned to a commit SHA
+  my $ep = shift // ''; $ep =~ s{^/+}{}; my ($path, $q) = split /\?/, $ep, 2; $q //= ''; $path //= '';
+  my ($ref) = $q =~ /(?:^|&)ref=([^&]+)/;
+  my $rp = qr{^repos/[\w.-]+/[\w.-]+/}i;
+  return 0 if $path =~ m{${rp}(?:git/(?:blobs|trees|commits|tags)|commits|tarball|zipball)/[0-9a-f]{40}/?$}i;
+  return 0 if $path =~ m{${rp}compare/[0-9a-f]{40}\.{2,3}[0-9a-f]{40}$}i;
+  return 0 if $path =~ m{${rp}(?:contents|readme)(?:/|$)}i && sha40($ref);
+  return 1;
+}
+sub url_state {
+  my $u = shift // '';
+  return api_state($1) if $u =~ m{^(?:https?://)?api\.github\.com/(.*)$}i;
+  return sha40($1) ? 0 : 1 if $u =~ m{^(?:https?://)?raw\.githubusercontent\.com/[\w.-]+/[\w.-]+/([^/?#]+)}i;
+  return sha40($1) ? 0 : 1 if $u =~ m{^(?:https?://)?(?:www\.)?github\.com/[\w.-]+/[\w.-]+/(?:blob|raw|tree|commit)/([^/?#]+)}i;
+  return 1 if $u =~ m{^(?:https?://)?(?:www\.)?github\.com/[\w.-]+/[\w.-]+/(?:pulls?|issues|actions|checks|branches|commits|releases|tags|compare)(?:[/?#]|$)}i;
+  return 0;
+}
+
+my $HINT_ONCE = 'This is a hint, shown once for this call in this session, so running the same call again sends it.';
+sub waste_fail {   # the waste rules (rule 1, repeats, calls still running, the notes, the relaunch and clone hints, the External calls nudge) never block a call because the guard's own lock, ledger or state fails: errors.log gets a line and the call goes through
+  my ($what, $err) = @_; $err = 'unknown error' unless defined $err && length $err; $err =~ s/\s+\z//;
+  note_error("$what: the call is allowed (this rule is about waste, not safety): " . clip($err, 300));
+  $LOG{why} = "$what failed, so the call is allowed";
+}
+sub marker_make {   # undef when the marker file now exists, else the reason it can't be made: a hint that can't be remembered would be shown every time, so the caller lets the call through instead
+  my $f = shift; if (open my $fh, '>', $f) { close $fh; return undef }
+  return "cannot write $f: $!";
+}
+sub decide_external {
+  my ($in, $c) = @_;
+  my @items = @{$c->{items}}; my @poss = @{$c->{possible}};
+  return undef unless @items || @poss;
+  for my $it (@items) {   # a block anywhere in the call comes before any hint, so a call that is blocked anyway shows no hint and uses none up; a block reads no state of its own
+    my $ld = $it->{local_deny} or next;
+    return {deny => $ld, why => "local-first $it->{kind}"} unless ref $ld;
+    return {deny => $ld->{msg}, why => "local-first $it->{kind} $ld->{tag}"} if $ld->{hard};
+  }
+  my $res; my $ok = eval { $res = decide_external_state($in, $c, \@items, \@poss); 1 };
+  if (!$ok) { waste_fail('external-call rules (the lock, ledger or state)', $@); return undef }
+  return $res;
+}
+sub decide_external_state {
+  my ($in, $c, $items, $poss) = @_; my @items = @$items; my @poss = @$poss;
+  my $d = sdir();
+  my @hints;   # every hint of this call that has not been shown yet: one deny shows them all, so the same call again goes through
+  for my $it (@items) {   # a hint: the first such call in a session is denied, the same call (or another read of that repo) again goes through
+    my $ld = $it->{local_deny} or next;
+    my $mf = "$d/" . ($ld->{marker} // 'fetchhint') . '-' . safe($ld->{key});   # the missing-object hint (fetchhint), the name hint (namehint) and the clone hint (clonehint) each have a marker of their own per repo
+    if (-e $mf) { $it->{local_deny} = undef; $it->{summary} .= ($ld->{given} // ' (not in the local clone; fetch hint already given)'); next }   # also a later item of this call that shares the marker an earlier item just wrote: one hint per marker
+    if (my $err = marker_make($mf)) { waste_fail('hint marker', $err); $it->{local_deny} = undef; next }
+    push @hints, [$it, $ld];
+  }
+  if (@hints) {
+    my $why = join(' ; ', map { "local-first-soft $_->[0]{kind}" . (defined $_->[1]{tag} ? " $_->[1]{tag}" : '') } @hints);
+    return {deny => $hints[0][1]{msg}, why => $why} if @hints == 1;
+    my @m = map { $_->[1]{msg} =~ s/ This is a hint, shown once per repo per session, so running the same (?:clone|call) again sends it\.\z//r } @hints;
+    return {deny => join(' Also, ', @m) . ' This is a hint, shown once per repo per session, so running the same call again sends it.', why => $why};
+  }
+  return with_lock("$d/.lock", sub {
+    my $t = now(); my (@rep, @infl);
+    my $rs = read_json("$d/state-reset.json"); my $reset = ($rs && ($rs->{ts} // '') =~ /^\d+(?:\.\d+)?$/) ? $rs->{ts} : 0;
+    for my $it (@items) {
+      next if $it->{nodedupe};
+      my $kp = "$d/keys/" . sha1_hex($it->{key}); my $cl = read_json($kp) or next;
+      if (($cl->{status} // '') eq 'background') {   # a call that moved to the background stays in flight until it ends (bg_settle); an hour after the move it gets no hint at all, like a call whose post never came
+        $cl = bg_settle($d, $kp, $cl, $t) or next;
+        if (($cl->{status} // '') eq 'background') { push @infl, [$it, $cl]; next }
+      }
+      my $ts = $cl->{ts}; $ts = 0 unless defined $ts && $ts =~ /^\d+(?:\.\d+)?$/;
+      my $age = $t - $ts; my $st = $cl->{status} // '';
+      if ($st eq 'pending') { push @infl, [$it, $cl] if $age < 300; next }
+      next unless $st eq 'done';
+      if ($it->{state} || $cl->{state}) { next if $age > $O{state_minutes} * 60 || $ts <= $reset }   # state call: short window, cleared by a push or PR change (T1)
+      else { next if $age > $O{ttl_hours} * 3600 }                                                    # content call: ttl_hours
+      push @rep, [$it, $cl];
+    }
+    my $refresh = ($O{allow_refresh} && $c->{refresh} && @rep) ? $c->{refresh} : undef;
+    my @rh = $refresh ? () : @rep;   # the repeats that get a hint (a refresh comment lets a repeat through, as before)
+    my (@given, @given_infl);   # calls whose hint was already shown in this session: they go through and are recorded as usual
+    if (@rh || @infl) {   # an exact repeat of a call that ran, or of one still running: a hint, denied once per call per session (one marker per call key, shared by the two cases), then the same call goes through
+      my $hd = "$d/repeathint"; my @fresh = grep { !-e "$hd/" . sha1_hex($_->[0]{key}) } (@rh, @infl);
+      if (@fresh) {
+        my $err; eval { mkp($hd); 1 } or $err = "cannot make $hd: " . ($@ =~ s/\s+\z//r);
+        for my $p (@rh, @infl) { my $e = marker_make("$hd/" . sha1_hex($p->[0]{key})); $err //= $e }
+        if (!defined $err) {
+          my @msg; push @msg, repeat_msg(\@rh, $d) if @rh; push @msg, inflight_msg(\@infl, $d) if @infl;
+          return {deny => join(' Also, ', @msg) . " $HINT_ONCE",
+                  why => join(' ', (@rh ? 'repeat #' . join(',#', map { $_->[1]{n} // '?' } @rh) : ()), (@infl ? 'in-flight #' . join(',#', map { $_->[1]{n} // '?' } @infl) : ())) . ' hint'};
+        }
+        waste_fail('repeat hint marker', $err);   # the hint can't be remembered: the call goes through, recorded as usual
+      } else { @given = @rh; @given_infl = @infl }
+    }
+    my $gs = '';
+    $gs .= ' (repeat of #' . join(',#', map { $_->[1]{n} // '?' } @given) . '; repeat hint already given)' if @given;
+    $gs .= ' (same call as #' . join(',#', map { $_->[1]{n} // '?' } @given_infl) . ', still running; hint already given)' if @given_infl;
+    my $summary = clip(join(' ; ', map { $_->{summary} } @items, @poss), 1000) . $gs;
+    my $n = ledger_append_locked($d, {type => 'call', ts => iso($t), epoch => $t, kind => join(',', uniq(map { $_->{kind} } @items, @poss)),
+      summary => $summary, possible => (@items ? JSON::PP::false : JSON::PP::true), refresh => (defined $refresh ? clip($refresh, 200) : undef),
+      agent_id => $in->{agent_id}, agent_type => $in->{agent_type}, prompt_id => $in->{prompt_id}, tool => $in->{tool_name}, tool_use_id => $in->{tool_use_id}});
+    mkp("$d/keys");
+    for my $it (@items) {
+      next if $it->{nodedupe};
+      write_json("$d/keys/" . sha1_hex($it->{key}), {ts => $t, n => $n, status => 'pending', tool_use_id => $in->{tool_use_id}, summary => clip($it->{summary}, 300),
+        agent => ($in->{agent_type} // 'main'), agent_id => $in->{agent_id}, state => ($it->{state} ? 1 : 0)});
+    }
+    my $pd = "$O{state}/pending"; mkp($pd);
+    my $save = (@items && !grep { !$_->{save} } @items) ? 1 : 0;   # outputs are kept for GitHub calls only: gh, git, github.com URLs
+    my $mut = (grep { $_->{mutation} } @items) ? 1 : 0;              # a push or PR change: state calls may run again after it
+    write_json("$pd/" . safe($in->{tool_use_id} // "n$n"), {sid => sid(), n => $n, keys => [map { sha1_hex($_->{key}) } grep { !$_->{nodedupe} } @items], summary => $summary, ts => $t, save => $save, reset => $mut});
+    my $why = (@items ? 'external' : 'possible') . " #$n" . (defined $refresh ? ' refresh' : '') . (@given ? ' repeat-given' : '') . (@given_infl ? ' in-flight-given' : '');
+    return {why => $why} unless @items;   # a heuristic note goes into the ledger and nowhere else: the model is not asked to list it, and no report check counts it as a call
+    my $isum = clip(join(' ; ', map { $_->{summary} } @items), 1000) . $gs;
+    return {context => "external call recorded as #$n in the ledger $d/ledger.jsonl: $isum.", why => $why};   # no instruction to list it: the one External calls nudge at the end of the turn covers that
+  });
+}
+sub ledger_append_locked {
+  my ($d, $rec) = @_; my $lf = "$d/ledger.jsonl";
+  if (($rec->{type} // '') eq 'call') {
+    my $n = 1;
+    if (open my $r, '<', $lf) { while (my $l = <$r>) { $n++ if $l =~ /"type":"call"/ } close $r }
+    $rec->{n} = $n;
+  }
+  open my $w, '>>', $lf or die "ledger $lf: $!\n"; chmod 0600, $lf; print $w $J->encode($rec), "\n"; close $w;
+  return $rec->{n};
+}
+sub repeat_msg {   # the closing hint sentence is added by the caller, once, after every message of the call
+  my ($rep, $d) = @_; my @l; my $state = 0;
+  for my $p (@$rep) {
+    my ($it, $cl) = @$p;
+    my $tf = $cl->{task} ? $cl->{task_out} : undef;   # a call that ran in the background: its output went to its task's output file, not to the result the post hook saw
+    my $out = ($tf && -e $tf) ? "it ran in the background as task $cl->{task}, and its output is in $tf (" . (-s $tf) . ' bytes; open it with the Read tool)'
+      : $cl->{task} ? "it ran in the background as task $cl->{task}" . ($tf ? ", and its output file $tf is gone" : '') . '; use what that task reported when it ended'
+      : ($cl->{out} && -e $cl->{out}) ? "its output is saved at $cl->{out} (" . (-s $cl->{out}) . ' bytes; open it with the Read tool)'
+      : $cl->{nosave} ? 'code-guard saves outputs of GitHub calls only, so this one was not saved; use the result that call returned'
+      : (($O{max_out_kb} // 0) > 0 ? 'it printed no output, so there is nothing more to read' : 'its output was not saved (max_out_kb is 0)');
+    my $who = ($cl->{agent} // '?') . ($cl->{agent_id} ? " (agent $cl->{agent_id})" : '');
+    my $again = '';
+    if ($it->{state} || $cl->{state}) { $state = 1; $again = '; as a state call it may run again from ' . iso(($cl->{ts} // 0) + $O{state_minutes} * 60) }
+    push @l, '"' . clip($it->{summary}, 300) . '" already ran at ' . iso($cl->{ts}) . " (ledger #" . ($cl->{n} // '?') . " in $d/ledger.jsonl, made by $who); $out$again";
+  }
+  my $m = 'the same external call was already made in this session, and the rule is never to make the same call twice. ' . join('; ', @l) . '. Use that earlier result instead of calling again.';
+  $m .= " State calls (PR, check, run, issue and branch reads) may repeat after $O{state_minutes} minutes, or at once after a git push or a gh pr change in this session." if $state;
+  $m .= " If the data must be fresher for this task, rerun the command with a trailing '# refresh: <reason>' comment; the reason is recorded in the ledger and must appear in your report." if $O{allow_refresh};
+  return $m;
+}
+sub inflight_msg {   # the closing hint sentence is added by the caller
+  my ($inf, $d) = @_; my $nbg = grep { ($_->[1]{status} // '') eq 'background' } @$inf;
+  my $m = 'the same external call is already in flight in this session (' . join('; ', map { '"' . redact($_->[0]{summary}) . '" started at ' . iso($_->[1]{ts}) . ' as ledger #' . ($_->[1]{n} // '?') . ' by ' . ($_->[1]{agent} // '?')
+    . (($_->[1]{status} // '') eq 'background' ? ' and still running in the background as task ' . ($_->[1]{task} // '?') . ($_->[1]{task_out} ? ", writing its output to $_->[1]{task_out}" : '') : '') } @$inf) . ').';
+  $m .= " Wait for it to finish, then read its saved output (listed in the ledger $d/ledger.jsonl)." if $nbg < @$inf;
+  $m .= ' Wait for ' . ($nbg > 1 ? 'those tasks' : 'that task') . ' to finish (Claude Code ends the output file with a line "[exited with code N]"), then read the output file instead of calling again.' if $nbg;
+  return $m;
+}
+
+# A call that moved to the background (a timeout of a shell command run from the REPL, Ctrl+B): its PostToolUse comes when it moves, with backgroundTaskId and
+# backgroundOutputPath in tool_response and stdout empty. It runs on as a shell task: Claude Code ends the task's output file with a closing line and sends the main
+# session a task notification (an agent's own tasks notify the agent, and no hook sees that). Until one of these, or a TaskStop of the task, the call counts as in
+# flight, for an hour at most.
+our $BG_CAP = 3600;
+sub bg_out_path {   # the output file of a call that moved to the background: the path Claude Code gave when it is that task's .output file, else the one in this session's tasks folder
+  my ($in, $resp, $task) = @_; my $bp = $resp->{backgroundOutputPath};
+  return $bp if defined $bp && !ref $bp && $bp =~ m{\A/} && $bp =~ m{/\Q$task\E\.output\z} && $bp !~ m{/\.\.?/};
+  my $sid = $in->{session_id}; return undef unless defined $sid && !ref $sid && $sid =~ /\A[\w.-]+\z/;
+  my ($f) = bglob('/private/tmp/claude-*/*/' . gq($sid) . '/tasks/' . gq($task) . '.output'); return $f;
+}
+sub bg_tail {   # the closing line at the end of a background task's output file: ('done' or 'failed', the file's time) for "[exited with code N]" (N 0 or not) or "[killed]"; () while there is none
+  my $f = shift; return () unless defined $f && !ref $f && length $f && -f $f;
+  my ($size, $m) = (stat _)[7, 9]; open(my $fh, '<', $f) or return ();
+  seek($fh, $size > 200 ? $size - 200 : 0, 0); my $b = ''; read($fh, $b, 200); close $fh;
+  return (($1 == 0 ? 'done' : 'failed'), $m) if $b =~ /\n\[exited with code (-?\d+)\]\n?\z/;
+  return ('failed', $m) if $b =~ /\n\[killed\]\n?\z/;
+  return ();
+}
+sub bg_end {   # under the session lock: the background call of task $task ended ($st done or failed, at $end, told by $how). Each of its keys that still holds it gets the end, the ledger a status row, and the task's index file goes. The ledger number, or undef when there was nothing to end
+  my ($d, $task, $st, $end, $how, @more) = @_;
+  my $xf = "$d/bg/" . safe($task) . '.json'; my $x = read_json($xf); my ($n, $tout, $hit) = ($x ? ($x->{n}, $x->{out}) : ()); my %seen;
+  for my $k (grep { defined $_ && /\A[0-9a-f]{40}\z/ && !$seen{$_}++ } (($x && ref $x->{keys} eq 'ARRAY') ? @{$x->{keys}} : ()), @more) {
+    my $kp = "$d/keys/$k"; my $cl = read_json($kp) or next;
+    next unless ($cl->{status} // '') eq 'background' && ($cl->{task} // '') eq $task && (!$x || ($cl->{tool_use_id} // '') eq ($x->{tu} // ''));   # a later call with the same key has a record of its own
+    $n //= $cl->{n}; $tout //= $cl->{task_out}; $hit = 1;
+    $cl->{status} = $st; $cl->{ts} = $end; $cl->{ended} = $how; write_json($kp, $cl);
+  }
+  return undef unless $x || $hit;
+  ledger_append_locked($d, {type => 'status', n => $n, status => $st, task => $task, task_out => $tout, ended => $how, ts => iso($end)}) if defined $n;
+  write_json("$d/state-reset.json", {ts => $end, n => $n}) if $x && $x->{reset} && $st eq 'done';   # a push that ran in the background: state calls may run again once it has ended
+  unlink $xf if $x;
+  push @LOGX, ['bg-end', '#' . ($n // '?') . " $st: background task $task ended ($how)"];
+  return $n // '?';
+}
+sub bg_settle {   # under the session lock, a key in the background state: the key as it is now (ended when the output file has its closing line), or undef when the call moved more than $BG_CAP seconds ago
+  my ($d, $kp, $cl, $t) = @_;
+  my ($st, $end) = bg_tail($cl->{task_out});
+  if ($st) { bg_end($d, $cl->{task} // '', $st, $end, 'closing line', ($kp =~ m{/([0-9a-f]{40})\z})); return read_json($kp) }
+  my $mv = $cl->{moved}; $mv = $cl->{ts} unless defined $mv && !ref $mv && $mv =~ /^\d+(?:\.\d+)?$/;
+  return undef unless defined $mv && !ref $mv && $mv =~ /^\d+(?:\.\d+)?$/ && $t - $mv <= $BG_CAP;
+  return $cl;
+}
+sub bg_notified {   # a task notification for a task that a recorded call moved to (its task id and tool-use id both match the index the post hook wrote): the call ended. Words for the log
+  my ($p, $d) = @_; return '' unless -d "$d/bg"; my @r;
+  while ($p =~ m{<task-notification>(.*?)</task-notification>}gs) {
+    my $b = $1; my ($id) = $b =~ m{<task-id>([\w.-]{1,64})</task-id>} or next;
+    my ($tu) = $b =~ m{<tool-use-id>([^<]{1,200})</tool-use-id>}; my ($s) = $b =~ m{<status>(completed|failed|killed|stopped)</status>};
+    next unless defined $tu && defined $s;
+    my $x = read_json("$d/bg/" . safe($id) . '.json') or next;
+    next unless ($x->{tu} // '') eq $tu && ($x->{task} // '') eq $id;
+    my ($ec) = $b =~ m{\(exit code (-?\d+)\)};
+    my $st = ($s eq 'completed' && (!defined $ec || $ec == 0)) ? 'done' : 'failed';
+    my $n = with_lock("$d/.lock", sub { my ($ts, $te) = bg_tail($x->{out}); return bg_end($d, $id, $ts // $st, $te // now(), "task notification, $s") });   # the closing line, when there, decides done or failed
+    push @r, "#$n" if defined $n;
+  }
+  return @r ? '; it ends the background call ' . join(', ', @r) : '';
+}
+sub bg_stopped {   # a TaskStop of a task that a recorded call moved to: the call ended (failed, unless its output file already has the closing line)
+  my $id = shift; return unless defined $id && !ref $id && $id =~ /\A[\w.-]{1,64}\z/;
+  my $d = sdir(); my $xf = "$d/bg/" . safe($id) . '.json'; return unless -e $xf;
+  with_lock("$d/.lock", sub { my $x = read_json($xf) or return; my ($ts, $te) = bg_tail($x->{out}); bg_end($d, $id, $ts // 'failed', $te // now(), 'TaskStop') });
+}
+
+# ---------- PostToolUse / PostToolUseFailure ----------
+sub post_fast {
+  my $i = rindex($RAW, '"tool_use_id"'); my $tuid;
+  $tuid = $1 if $i >= 0 && substr($RAW, $i, 300) =~ /^"tool_use_id"\s*:\s*"([^"]+)"/;
+  my $is_wf = $RAW =~ /"tool_name"\s*:\s*"Workflow"/ ? 1 : 0;
+  my $pf = defined $tuid ? "$O{state}/pending/" . safe($tuid) : undef;
+  my $has = ($pf && -e $pf) ? 1 : 0;
+  return unless $has || $is_wf;
+  $IN = $J->decode($RAW);
+  %LOG = (tool => $IN->{tool_name}, agent => $IN->{agent_type});
+  workflow_post($IN) if $is_wf && ($IN->{tool_name} // '') eq 'Workflow';
+  ledger_post($IN, $pf) if $has;
+}
+sub ledger_post {
+  my ($in, $pf) = @_;
+  my $p = read_json($pf) or return; unlink $pf;
+  my $d = "$O{state}/sessions/" . safe($p->{sid}); mkp($d);
+  my $resp = $in->{tool_response};
+  my ($text, $failed) = ('', $MODE eq 'postfail' ? 1 : 0);   # failed only on PostToolUseFailure or an interrupt; output only on stderr counts as done (T2)
+  if (ref $resp eq 'HASH' && (exists $resp->{stdout} || exists $resp->{stderr})) {
+    $text = ($resp->{stdout} // '') . (length($resp->{stderr} // '') ? "\n[stderr]\n$resp->{stderr}" : '');
+    $failed = 1 if $resp->{interrupted} && !$resp->{backgroundTaskId};
+  } elsif (defined $resp) { $text = ref $resp ? $J->encode($resp) : $resp }
+  $text = $in->{error} if $failed && !length($text) && defined $in->{error};
+  my $bg = (!$failed && ref $resp eq 'HASH' && defined $resp->{backgroundTaskId} && !ref $resp->{backgroundTaskId} && $resp->{backgroundTaskId} =~ /\A[\w.-]{1,64}\z/) ? $resp->{backgroundTaskId} : undef;   # it moved to the background and runs on as that shell task
+  my $bgout = $bg ? bg_out_path($in, $resp, $bg) : undef;
+  my ($out, $nosave);
+  if (length $text && ($O{max_out_kb} // 0) > 0) {
+    if (!$p->{save}) { $nosave = 1 }
+    else {
+      mkp("$d/out"); $out = "$d/out/$p->{n}.txt"; my $cap = $O{max_out_kb} * 1024;
+      my $secretish = ($p->{summary} // '') =~ /\b(?:auth\s+token|token|password|secret|cookie|credential)/i;
+      open my $fh, '>:utf8', $out or die "out $out: $!\n"; chmod 0600, $out;
+      print $fh ($secretish ? "[output not saved: the call may print a secret]\n" : substr(redact_output(substr($text, 0, $cap + 4096)), 0, $cap));   # redact, then truncate
+      close $fh;
+    }
+  }
+  with_lock("$d/.lock", sub {
+    for my $k (@{$p->{keys} || []}) {
+      my $cp = "$d/keys/$k"; my $cl = read_json($cp) or next;
+      next unless ($cl->{tool_use_id} // '') eq ($in->{tool_use_id} // '');
+      if ($bg) { $cl->{status} = 'background'; $cl->{task} = $bg; $cl->{task_out} = $bgout; $cl->{moved} = now() }   # ts stays its start: it is still in flight
+      else { $cl->{status} = $failed ? 'failed' : 'done'; $cl->{ts} = now() }
+      $cl->{out} = $out if $out; $cl->{nosave} = 1 if $nosave;
+      write_json($cp, $cl);
+    }
+    if ($bg) { mkp("$d/bg"); write_json("$d/bg/" . safe($bg) . '.json', {n => $p->{n}, tu => $in->{tool_use_id}, task => $bg, out => $bgout, keys => $p->{keys}, reset => ($p->{reset} ? 1 : 0), moved => now()}) }   # found again by its task id (the notification, a TaskStop)
+    ledger_append_locked($d, {type => 'status', n => $p->{n}, status => ($bg ? 'background' : $failed ? 'failed' : 'done'), out => $out, ($bg ? (task => $bg, task_out => $bgout) : ()), ts => iso(now())});
+    write_json("$d/state-reset.json", {ts => now(), n => $p->{n}}) if $p->{reset} && !$failed;
+  });
+  $LOG{decision} = 'recorded'; $LOG{why} = "#$p->{n} " . ($bg ? "background $bg" : $failed ? 'failed' : 'done');
+}
+
+# ---------- reports (Stop, SubagentStop, SubagentHandback) ----------
+our $LEDGER_END = 0;
+sub ledger_entries {   # $from: byte offset to start at (the main Stop reads only what came after its last check); $want: text a call line must contain
+  my ($d, $filter, $from, $want) = @_; my (@calls, %st);
+  $LEDGER_END = 0;
+  open my $fh, '<', "$d/ledger.jsonl" or return ();
+  my $size = -s $fh; $from = 0 if !$from || $from > $size; seek($fh, $from, 0) if $from;
+  my $end = $from;
+  while (my $l = <$fh>) {
+    last unless $l =~ /\n\z/;   # a line still being written
+    $end += length $l;
+    if (index($l, '"type":"status"') >= 0) {
+      my ($n) = $l =~ /"n":(\d+)/; my ($s) = $l =~ /"status":"(\w+)"/; my ($o) = $l =~ /"out":"((?:[^"\\]|\\.)*)"/;
+      $st{$n} = {status => $s, out => $o} if defined $n; next;
+    }
+    next if defined $want && index($l, $want) < 0;
+    my $e = eval { $J->decode($l) }; next unless ref $e eq 'HASH';   # skip lines that are not JSON objects (L3)
+    push @calls, $e;
+  }
+  close $fh; $LEDGER_END = $end;
+  for my $e (@calls) { if (my $s = $st{$e->{n} // 0}) { $e->{status} = $s->{status}; $e->{out} = $s->{out} } }
+  return grep { $filter->($_) } @calls;
+}
+sub report_has_line { my $t = shift // ''; return $t =~ /^[ \t>*_#-]*(?:\d+[.)][ \t]*)?[*_]*(?:no[ \t]+)?external(?:[ -]\w+)?[ -]calls?\b/im ? 1 : 0 }
+sub report_says_none {
+  my $t = shift // '';
+  my $but = qr/(?![^\n]{0,24}?\b(?:beyond|except|other than|apart from|besides|outside|but)\b)/i;
+  return 1 if $t =~ /^[ \t>*_#-]*(?:\d+[.)][ \t]*)?[*_]*no[ \t]+external(?:[ -]\w+)?[ -]calls?\b$but/im;
+  return 1 if $t =~ /^[ \t>*_#-]*(?:\d+[.)][ \t]*)?[*_]*external(?:[ -]\w+)?[ -]calls?\b[^\n]{0,24}?(?:[:\-\x{2013}\x{2014}.]|\bwere\b|\bmade\b)[ \t]*\**[ \t]*(?:none|0|nil|n\/a|no\b)$but/im;
+  return 0;
+}
+sub report_problem {
+  my ($text, $ents) = @_;
+  my @defs = grep { !$_->{possible} && ($_->{status} // '') ne 'failed' } @$ents;
+  return "your report has no 'External calls:' line." unless report_has_line($text);
+  return 'your report says there were no external calls, but the ledger records ' . scalar(@defs) . '.' if report_says_none($text) && @defs;
+  return undef;
+}
+sub ledger_list {
+  my $ents = shift;
+  return '  (none recorded)' unless @$ents;
+  if (@$ents > 30) { my @h = @$ents[0 .. 29]; return ledger_list(\@h) . "\n  ... and " . (@$ents - 30) . ' more in the ledger' }
+  return join("\n", map { "  #$_->{n} [$_->{kind}] $_->{summary}" . ($_->{possible} ? ' (possible, heuristic)' : '') . ($_->{status} ? " ($_->{status})" : '')
+    . ($_->{refresh} ? " refresh: $_->{refresh}" : '') . ' by ' . ($_->{agent_type} // 'main') } @$ents);
+}
+sub stop_hook {
+  my $in = shift; my $sub = $MODE eq 'substop';
+  eval { wf_reconcile($in) if ref $in->{background_tasks} eq 'ARRAY'; 1 } or note_error('workflow list at Stop: ' . ($@ // 'unknown'));   # a failure here must not skip what follows
+  if ($sub) { grants_end($in) } else { eval { ask_record($in); 1 } or note_error('approval line: ' . ($@ // 'unknown')) }   # both come before every early return below; a failure in either must not skip the report check
+  if ($sub && ($in->{agent_type} // '') eq 'workflow-subagent') { $LOG{why} = 'workflow agent: its calls are covered by the main thread report'; return undef }
+  if ($sub) { $LOG{why} = 'subagent report: not checked (subagent reports are exempt)'; return undef }   # never blocks: the main thread's report lists every call, including the subagents'
+  my $r; my $ok = eval { $r = report_check($in); 1 };
+  if (!$ok) { waste_fail('External calls check', $@); return undef }   # the nudge fails open: the guard's own state never holds a reply back
+  return $r;
+}
+sub report_check {   # the External calls nudge: only when real calls were made since the last checked reply and the reply doesn't list them (no line, or "none"); once per session
+  my $in = shift;
+  my $text = $in->{last_assistant_message} // '';
+  my $d = sdir();
+  my $ck = read_json("$d/stop-checked.json") || {n => 0};
+  my $ckn = ($ck && ($ck->{n} // '') =~ /^\d+$/) ? $ck->{n} : 0; my $ckoff = ($ck && ($ck->{off} // '') =~ /^\d+$/) ? $ck->{off} : 0;
+  my @ents = ledger_entries($d, sub { ($_[0]{n} // 0) > $ckn }, $ckoff);
+  my $end = $LEDGER_END;
+  my $mark = sub { return if !@ents; my $mx = $ckn; for (@ents) { $mx = $_->{n} if ($_->{n} // 0) > $mx } write_json("$d/stop-checked.json", {n => $mx, off => $end, ts => now()}) };
+  my @real = grep { !$_->{possible} } @ents;   # a heuristic note is not a call: it neither triggers the check nor appears in the list
+  if (!@real && ($O{main_stop} // '') ne 'always') { $mark->(); return undef }
+  if ($text !~ /\S/) {   # no text to check: let it stop, but an empty main-thread text covers nothing (E4)
+    $LOG{why} = 'no text to check; the ledger entries stay open for the next report';
+    return undef;
+  }
+  my $prob = report_problem($text, \@real);
+  if (!$prob) { $mark->(); return undef }
+  if ($in->{stop_hook_active}) { $mark->(); $LOG{decision} = 'violation-logged'; $LOG{why} = "already blocked once: $prob"; return undef }
+  my $nf = "$d/report-nudge";   # one nudge per session: the first reply with a problem is blocked, later replies go through
+  if (-e $nf) { $mark->(); $LOG{decision} = 'violation-logged'; $LOG{why} = "this session's one nudge was already used: $prob"; return undef }
+  if (my $err = marker_make($nf)) { waste_fail('External calls nudge marker', $err); $LOG{why} .= ": $prob"; return undef }
+  my $how = reply_asks($text) ? "Write the External calls line first ('External calls: none', or 'External calls:' followed by one line per call, grouping repeated kinds), then end your reply with the approval line again as its last line: a go-ahead counts only after a reply whose very last line is that exact line." : "End your report with a line 'External calls: none', or 'External calls:' followed by one line per call (group repeated kinds if there are many).";
+  return {block => "$prob $how The ledger for the calls since your last checked report, including subagents and workflow agents, ($d/ledger.jsonl) records:\n" . ledger_list(\@real)
+    . "\n(This reminder is shown once per session; later reports go through.)", why => $prob};
+}
+sub handback_pre {   # a subagent's hand-back message is a subagent report: exempt, like SubagentStop (it used to be denied up to twice for a missing line)
+  $LOG{why} = 'subagent hand-back: not checked (subagent reports are exempt)';
+  return undef;
+}
+
+
+# ---------- the held approval (change 4B) ----------
+# The hook input alone can't tie an Agent launch to the agent that runs: calls by an agent carry agent_id, and the prompt_id on them follows the user's current prompt (the
+# ledger of 2026-12-09 holds agents whose calls carry two and three prompt_ids), with no parent id. The tie used here is Claude Code's own sidecar file for each agent,
+# <project>/<session>/subagents/agent-AGENTID.meta.json: toolUseId is the tool_use_id of the Agent call that launched it, spawnDepth is 1 for an agent the main thread
+# launched. The launch is recorded when the main thread's Agent call passes while an approval is on (a grant); an agent's first hooked call looks its own sidecar up ONCE, and
+# the answer (a grant or none) is kept in the session folder, so rewriting the sidecar later changes nothing. Anything unclear (no sidecar, no id, another depth, another
+# type, a launch already claimed, no grant) gives no grant. A grant ends at the first of: SubagentStop, a user message with stop intent, held-minutes (90) after the
+# approving message. It is never given to workflow agents or to agents launched by agents, and --held-grants 0 turns the whole thing off.
+sub held_on { return (defined $O{held_grants} ? $O{held_grants} : 1) ? 1 : 0 }
+sub agent_meta_path {   # Claude Code's sidecar file for an agent; the transcript_path of a hook call is the main session's, but a path inside the subagents folder is read as that folder too
+  my ($in, $aid) = @_; my $sdr = sess_dir($in); (my $proj = $in->{transcript_path} // '') =~ s{/[^/]*$}{}; my $sid = $in->{session_id} // '';
+  return $proj =~ m{/\Q$sid\E/subagents$} ? "$proj/agent-$aid.meta.json" : "$sdr/subagents/agent-$aid.meta.json";
+}
+sub meta_seen {   # the sidecar of an agent as it was first seen (the first hooked call after it appeared, by anyone), so rewriting it later changes nothing
+  my ($in, $aid) = @_; my $d = sdir(); my $sf = "$d/seen/$aid.json";
+  my $s = read_json($sf); return $s if $s;
+  my $m = read_json(agent_meta_path($in, $aid)) or return undef;
+  my %k = map { $_ => $m->{$_} } qw(toolUseId spawnDepth agentType); mkp("$d/seen"); write_json($sf, \%k); return \%k;
+}
+sub meta_snapshot {   # before any rule, on every hooked call while a grant file exists: each sidecar in this session's subagents folder is recorded before the call that is about to run can change it
+  my $in = shift; return unless held_on(); my $d = sdir(); return unless -d "$d/grants";
+  my $sd = agent_meta_path($in, 'x'); $sd =~ s{/[^/]*$}{};
+  for my $mf (bglob(gq($sd) . '/agent-*.meta.json')) {
+    next unless $mf =~ m{/agent-([A-Za-z0-9_-]{1,64})\.meta\.json$}; my $aid = $1;
+    next if -e "$d/seen/$aid.json"; my $m = read_json($mf) or next;
+    next unless defined $m->{toolUseId} && defined $m->{spawnDepth} && defined $m->{agentType};   # a sidecar the harness has not finished writing is read again at the agent's own first call
+    my %k = map { $_ => $m->{$_} } qw(toolUseId spawnDepth agentType); mkp("$d/seen"); write_json("$d/seen/$aid.json", \%k);
+  }
+}
+sub agent_id_ok { my $ag = shift; return (defined $ag && !ref $ag && $ag =~ /^[A-Za-z0-9_-]{1,64}$/) ? 1 : 0 }
+sub grant_file { my ($d, $launch) = @_; return "$d/grants/" . safe($launch) . '.json' }
+sub hg_log { my ($d, $rec) = @_; my $f = "$d/held-grants.jsonl"; if (open my $fh, '>>', $f) { chmod 0600, $f; print $fh $J->encode({ts => iso(now()), %$rec}), "\n"; close $fh } }
+sub grant_valid {   # why not, or undef when the grant still holds
+  my ($d, $g) = @_;
+  return 'it ended' if $g->{ended};
+  return 'it expired' if !defined $g->{until} || ref $g->{until} || $g->{until} !~ /^\d+$/ || $g->{until} <= now();
+  my $rv = read_json("$d/grants-revoked.json");
+  return 'a user message with stop intent revoked it' if $rv && defined $rv->{epoch} && $rv->{epoch} =~ /^\d+$/ && $rv->{epoch} >= ($g->{created} // 0);
+  return undef;
+}
+# A prompt the model schedules for itself (ScheduleWakeup, CronCreate, /loop) reaches UserPromptSubmit as plain text: the hook input holds nothing that says it was scheduled, and nothing in it marks
+# a claude -p run either. Claude Code writes a prompt's transcript row just before the hook runs, and only a message the user typed (or sent while a turn ran, an attachment row) has a human origin
+# there. So a prompt.json record counts as the user's only when the transcript shows a human prompt at its time (within 5 s). Anything else voids it: non-human prompts alone, and nothing to judge by
+# (no transcript, a file that can't be read, no readable prompt row in the window). A human row JSON::PP can't decode still counts when its own top level says so (raw_prompt_row).
+sub prompt_origin {   # 'human', 'other' (only non-human prompts at the record's time) or 'unknown' (nothing to judge by: no transcript, no prompt row within 5 s); only 'human' keeps the record
+  my ($in, $rec) = @_;
+  my $ep = $rec->{epoch}; return 'unknown' unless defined $ep && !ref $ep && $ep =~ /^\d+$/;
+  my $tp = $in->{transcript_path}; return 'unknown' unless defined $tp && !ref $tp && length $tp;
+  my $sid = $in->{session_id}; $tp =~ s{/\Q$sid\E/subagents/(?:workflows/[\w.-]+/)?[^/]*$}{/$sid.jsonl} if defined $sid && !ref $sid && $sid =~ /^[\w.-]+\z/;   # an agent's call: the main transcript
+  return 'unknown' unless -f $tp;
+  my $size = -s $tp; my $want = $size < 4_194_304 ? $size : 4_194_304;
+  open my $fh, '<', $tp or return 'unknown'; seek($fh, $size - $want, 0); my $buf = ''; read($fh, $buf, $want); close $fh;
+  $buf =~ s/\A[^\n]*\n?// if $size > $want;   # the read began inside a row: that part of a row is not judged
+  require Time::Local; my ($seen, $human) = (0, 0);
+  for my $l (reverse split /\n/, $buf) {
+    next unless $l =~ /"type"\s*:\s*"user"/ || $l =~ /"queued_command"/;
+    next if $l =~ /"type"\s*:\s*"tool_result"/;
+    next unless $l =~ /"timestamp"\s*:\s*"(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+)/;
+    my $t = Time::Local::timegm($6, $5, $4, $3, $2 - 1, $1);
+    last if $t < $ep - 60;
+    next if $t < $ep - 5 || $t > $ep + 5;
+    my $e = eval { $J->decode($l) };
+    if (ref $e ne 'HASH') { my $k = raw_prompt_row($l, $ep); if (defined $k) { $seen++; $human++ if $k eq 'human' } next }   # a row JSON::PP can't decode (a lone surrogate escape, say): judged by its own top level, read without decoding
+    my $a = ref $e->{attachment} eq 'HASH' ? $e->{attachment} : undef;
+    next if $a ? ($a->{type} // '') ne 'queued_command' : ($e->{type} // '') ne 'user';
+    my $o = $a ? $a->{origin} : $e->{origin};
+    $seen++;
+    $human++ if (ref $o eq 'HASH' && ($o->{kind} // '') eq 'human') || ($e->{turnOrigin} // '') eq 'human' || ($e->{promptSource} // '') =~ /^(?:typed|queued|suggestion_accepted)$/;
+  }
+  return $human ? 'human' : $seen ? 'other' : 'unknown';
+}
+sub raw_members {   # the members of one JSON object, each value kept as its raw text and no string in it decoded (for a row JSON::PP can't decode); undef unless the text is one well-formed object with no key twice
+  my $s = shift; return undef unless defined $s && !ref $s;
+  my (%m, @open, $key, $vs); my $want = 'open'; my $n = length $s; pos($s) = 0;   # $want: what the object's own level takes next (open, key, colon, value, next, end)
+  while (1) {
+    $s =~ /\G[ \t\r\n]+/gc; my $p = pos($s) // 0; last if $p >= $n;
+    my $c = substr($s, $p, 1);
+    if ($c eq '"') {   # a string, skipped to its closing quote: what is in it is never read
+      my $q = $p + 1;
+      while (1) { pos($s) = $q; $s =~ /\G[^"\\]+/gc; $q = pos($s) // $q; return undef if $q >= $n; if (substr($s, $q, 1) eq '\\') { $q += 2; next } $q++; last }
+      pos($s) = $q; return undef unless @open;
+      if (@open == 1) {
+        if ($want eq 'key') { $key = substr($s, $p, $q - $p); return undef if exists $m{$key}; $want = 'colon' }
+        elsif ($want eq 'value') { $m{$key} = substr($s, $p, $q - $p); $want = 'next' }
+        else { return undef }
+      }
+      next;
+    }
+    pos($s) = $p + 1;
+    if ($c eq '{' || $c eq '[') {
+      if (!@open) { return undef unless $want eq 'open' && $c eq '{'; $want = 'key' }
+      elsif (@open == 1) { return undef unless $want eq 'value'; ($vs, $want) = ($p, 'next') }
+      push @open, ($c eq '{' ? '}' : ']'); next;
+    }
+    if ($c eq '}' || $c eq ']') {
+      return undef unless @open && $open[-1] eq $c; pop @open;
+      if (!@open) { return undef unless $want eq 'next' || ($want eq 'key' && !%m); $want = 'end' }
+      elsif (@open == 1) { $m{$key} = substr($s, $vs, $p + 1 - $vs) }
+      next;
+    }
+    return undef unless @open;
+    if ($c eq ':') { if (@open == 1) { return undef unless $want eq 'colon'; $want = 'value' } next }
+    if ($c eq ',') { if (@open == 1) { return undef unless $want eq 'next'; $want = 'key' } next }
+    pos($s) = $p; return undef unless $s =~ /\G(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)/gc;
+    if (@open == 1) { return undef unless $want eq 'value'; $m{$key} = substr($s, $p, pos($s) - $p); $want = 'next' }
+  }
+  return $want eq 'end' ? \%m : undef;
+}
+sub raw_prompt_row {   # a prompt row JSON::PP can't decode, judged by its own top level as Claude Code wrote it: 'human', 'other', or undef (not a prompt row, not one whole object, or stamped outside the 5 s)
+  my ($l, $ep) = @_;
+  my $m = raw_members($l) or return undef;
+  my $plain = sub { my $v = shift; return (defined $v && $v =~ /\A"([^"\\]*)"\z/) ? $1 : '' };   # a string with no escape in it; anything else reads as nothing
+  return undef unless $plain->($m->{'"timestamp"'}) =~ /^(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+)/;
+  my $t = eval { require Time::Local; Time::Local::timegm($6, $5, $4, $3, $2 - 1, $1) }; return undef unless defined $t && $t >= $ep - 5 && $t <= $ep + 5;
+  my $a = (($m->{'"attachment"'} // '') =~ /\A\{/) ? raw_members($m->{'"attachment"'}) : undef;
+  if ($a) { return undef unless $plain->($a->{'"type"'}) eq 'queued_command' } else { return undef unless $plain->($m->{'"type"'}) eq 'user' }
+  my $o = $a ? $a->{'"origin"'} : $m->{'"origin"'}; my $om = (($o // '') =~ /\A\{/) ? raw_members($o) : undef;
+  return (($om && $plain->($om->{'"kind"'}) eq 'human') || $plain->($m->{'"turnOrigin"'}) eq 'human' || $plain->($m->{'"promptSource"'}) =~ /^(?:typed|queued|suggestion_accepted)\z/) ? 'human' : 'other';
+}
+sub verdict_for { my ($d, $rec) = @_; my $vf = read_json("$d/prompt-verdict.json"); return ($vf && ($vf->{epoch} // '') eq ($rec->{epoch} // '') && ($vf->{ts} // '') eq ($rec->{ts} // '')) ? $vf->{verdict} : undef }
+sub settle_prompt {   # at a PreToolUse: fix the verdict for this prompt record once it cannot change (a human prompt seen, or the record is 5 s old so its row has been written); before that each call looks again. prompt.json itself is not touched
+  my $in = shift; my $d = sdir(); my $rec = read_json("$d/prompt.json") or return; return if defined verdict_for($d, $rec);
+  my $o = prompt_origin($in, $rec); return if $o ne 'human' && now() - ($rec->{epoch} // 0) < 5;
+  my $now = read_json("$d/prompt.json"); return unless $now && ($now->{epoch} // '') eq ($rec->{epoch} // '') && ($now->{ts} // '') eq ($rec->{ts} // '');   # a newer prompt came meanwhile: its own call settles it
+  write_json("$d/prompt-verdict.json", {epoch => $rec->{epoch}, ts => $rec->{ts}, verdict => $o});
+  push @LOGX, ['verdict', 'the prompt of ' . ($rec->{ts} // '?') . " is $o (" . ($o eq 'other' ? 'the transcript shows no message the user typed at its time' : 'nothing to judge it by') . '), so its '
+    . join(' ', ($rec->{stop} ? 'stop-intent=1' : ()), ($rec->{cfg} ? 'cfg=1 via=' . ($rec->{cfg_via} // 'keyword') : ()), ($rec->{stop_approved} ? 'stop-approved=1' : ())) . ' approve nothing']
+    if $o ne 'human' && ($rec->{cfg} || $rec->{stop} || $rec->{stop_approved});   # the prompt's own log row showed its flags before this could be judged; this row says they are void
+}
+sub user_prompt_record { my $in = shift; my $d = sdir(); my $rec = read_json("$d/prompt.json") or return undef; my $o = verdict_for($d, $rec) // prompt_origin($in, $rec); return $o eq 'human' ? $rec : undef }   # fail closed: a record the transcript doesn't show as the user's approves nothing
+sub prompt_record_current {   # 0 when the transcript has a human message more than 2 s newer than the prompt record: the prompt hook failed or did not run for it (the same test latest_user_intent makes)
+  my ($in, $rec) = @_;
+  my $tr = transcript_last_human(ref $in eq 'HASH' ? ($in->{transcript_path}, $in->{session_id}) : ());
+  return ($tr && $tr->{epoch} > ($rec->{epoch} // 0) + 2) ? 0 : 1;
+}
+sub approval_via {   # '' when the user's latest message approved nothing, else how: keyword or go-ahead
+  my $in = shift;
+  my $rec = user_prompt_record($in) or return '';
+  return '' unless $rec->{cfg} && prompt_record_current($in, $rec);   # the transcript is read only while the record says approved
+  return (defined $rec->{cfg_via} && !ref $rec->{cfg_via} && length $rec->{cfg_via}) ? $rec->{cfg_via} : 'keyword';
+}
+sub grant_create {   # the main thread's Agent call passes while the approval flag is on
+  my ($in, $ti) = @_;
+  return unless held_on();
+  return if defined $in->{agent_id} && length $in->{agent_id};   # an agent launched this one: no grant
+  my $d = sdir(); my $rec = user_prompt_record($in); return unless $rec && $rec->{cfg} && prompt_record_current($in, $rec);
+  my $ap = $rec->{epoch}; return unless defined $ap && !ref $ap && $ap =~ /^\d+$/;
+  my $tid = $in->{tool_use_id}; return unless defined $tid && !ref $tid && $tid =~ /^[\w.-]{1,120}$/;
+  my $until = $ap + ($O{held_minutes} // 90) * 60; return if $until <= now();
+  my $st = $ti->{subagent_type}; $st = undef unless defined $st && !ref $st && length $st;   # named only when the Agent call named it
+  mkp("$d/grants");
+  write_json(grant_file($d, $tid), {launch => $tid, created => now(), approved => $ap + 0, until => $until, via => (approval_via($in) || 'keyword'), (defined $st ? (subagent_type => $st) : ())});
+  hg_log($d, {ev => 'grant', launch => $tid, until => iso($until), via => (approval_via($in) || 'keyword'), (defined $st ? (subagent_type => $st) : ())});
+}
+sub agent_resolve {   # once per agent id, at its first hooked call: {grant => LAUNCH or undef}
+  my $in = shift; my $aid = $in->{agent_id}; return undef unless agent_id_ok($aid);
+  my $d = sdir(); my $af = "$d/agents/$aid.json";
+  my $ag = read_json($af); return $ag if $ag;
+  return with_lock("$d/.lock", sub {
+    my $ag2 = read_json($af); return $ag2 if $ag2;
+    my ($grant, $why) = (undef, 'no open grant');
+    my $gd = "$d/grants"; my $open = 0;
+    if (-d $gd) { for my $gf (bglob(gq($gd) . '/*.json')) { my $g = read_json($gf) or next; $open++ if !defined $g->{agent_id} && !grant_valid($d, $g) } }
+    if ($open) {
+      my $meta = meta_seen($in, $aid); my $tid = $meta ? $meta->{toolUseId} : undef;
+      if (!$meta) { $why = 'the agent sidecar file (subagents/agent-ID.meta.json) is missing or is not a JSON object' }
+      elsif (!defined $tid || ref $tid || $tid !~ /^[\w.-]{1,120}$/) { $why = 'the sidecar has no launching tool_use_id' }
+      elsif (!defined $meta->{spawnDepth} || ref $meta->{spawnDepth} || $meta->{spawnDepth} !~ /^1$/) { $why = 'the agent was not launched directly by the main thread (spawnDepth is not 1)' }
+      elsif (($meta->{agentType} // '') eq 'workflow-subagent' || ($in->{agent_type} // '') eq 'workflow-subagent') { $why = 'a workflow agent never holds a grant' }
+      else {
+        my $g = read_json(grant_file($d, $tid));
+        if (!$g) { $why = "no grant for launch $tid" }
+        elsif (defined $g->{agent_id}) { $why = "launch $tid was already claimed by another agent" }
+        elsif (my $bad = grant_valid($d, $g)) { $why = "the grant for launch $tid: $bad" }
+        elsif (($meta->{agentType} // '') ne ($in->{agent_type} // '') || (defined $g->{subagent_type} && $g->{subagent_type} ne ($in->{agent_type} // ''))) { $why = 'the agent type differs from the one launched' }
+        else { $grant = $g->{launch}; undef $why; $g->{agent_id} = $aid; $g->{claimed} = now(); write_json(grant_file($d, $grant), $g) }
+      }
+    }
+    mkp("$d/agents"); write_json($af, {grant => $grant, (defined $why ? (why => $why) : ()), ts => now()});
+    hg_log($d, defined $grant ? {ev => 'claim', agent_id => $aid, launch => $grant} : {ev => 'no-grant', agent_id => $aid, why => $why}) if $open || defined $grant;
+    return {grant => $grant};
+  });
+}
+sub held_ok {   # a call by an agent: the grant it holds, or undef
+  my $in = shift; return undef unless held_on() && agent_id_ok($in->{agent_id});
+  return undef if -e sdir() . "/agents/$in->{agent_id}.ended";   # the agent stopped (SubagentStop wrote this, with no lock and no write into grants/)
+  my $ag = eval { agent_resolve($in) }; return undef unless $ag && defined $ag->{grant};
+  my $d = sdir(); my $g = read_json(grant_file($d, $ag->{grant})) or return undef;
+  return undef if ($g->{agent_id} // '') ne $in->{agent_id} || grant_valid($d, $g);
+  return $g;
+}
+sub grants_end {   # SubagentStop: the agent's grant ends; an agent resumed later doesn't get it back
+  my $in = shift; return unless held_on() && agent_id_ok($in->{agent_id});
+  my $aid = $in->{agent_id}; my $d = sdir(); my ($ag, $marked, $gone) = (undef, 0, 0);
+  if (-d "$d/grants") {   # the end that needs neither the session lock nor a write into grants/: a file by agent id, which held_ok looks for first
+    my $mk = "$d/agents/$aid.ended";
+    $marked = eval { mkp("$d/agents"); open(my $fh, '>', $mk) or die "write $mk: $!\n"; close($fh) or die "write $mk: $!\n"; 1 } ? 1 : 0;
+    note_error("held grants: SubagentStop of $aid: " . ($@ // 'unknown')) unless $marked;
+  }
+  eval {
+    $ag = agent_resolve($in);   # an agent that stops before any hooked call is resolved now, so its launch can't be claimed afterwards
+    with_lock("$d/.lock", sub {
+      return unless $ag && defined $ag->{grant};
+      my $gf = grant_file($d, $ag->{grant}); my $g = read_json($gf);
+      if ($g && !$g->{ended}) { $g->{ended} = now(); write_json($gf, $g); hg_log($d, {ev => 'end', agent_id => $aid, launch => $g->{launch}, why => 'the agent stopped'}) }
+      $gone = 1;
+    });
+    1;
+  } or note_error("held grants: SubagentStop of $aid: " . ($@ // 'unknown'));
+  unlink grant_file($d, $ag->{grant}) if !$marked && !$gone && $ag && defined $ag->{grant};   # neither record could be written: take the grant itself away (an unlink needs no room and no lock)
+}
+sub grants_revoke {   # a user message with stop intent ends every held grant
+  my $d = sdir(); my $gd = "$d/grants"; return unless -d $gd;
+  my $err; eval { write_json("$d/grants-revoked.json", {epoch => now(), ts => iso(now())}); 1 } or $err = $@ || "unknown\n";
+  if (defined $err) {   # the record every grant is checked against can't be written (a read-only session folder, no room): end each grant where it lies, or take the file away (an unlink needs no room)
+    for my $gf (bglob(gq($gd) . '/*.json')) {   # under the session lock, like the claim that also rewrites a grant; no lock or no room: unlink
+      my $done = eval { with_lock("$d/.lock", sub { my $g = read_json($gf) or return 1; $g->{ended} = now(); write_json($gf, $g); 1 }) };
+      unlink $gf unless $done;
+    }
+  }
+  hg_log($d, {ev => 'revoke', why => 'a user message with stop intent' . (defined $err ? ' (the revoke record could not be written: each grant was ended in place)' : '')});
+  die $err if defined $err;   # the caller logs it
+}
+
+# ---------- the approval line and the plain go-ahead (change 4A) ----------
+# The model asks for approval of a settings or guard change by ending its final reply with this exact line, as the last line. The main Stop hook records only that fact
+# (a flag and a time, no text) from the reply the harness hands it, so no transcript is read: tool inputs, tool results, subagent reports, compaction summaries, system
+# reminders and text pasted into a user message can't produce it. The next user message uses the record up, whatever it says; only a plain go-ahead turns it into approval.
+my $ASK_LINE = 'Reply "go" to approve this code-guard change.';
+my $STOP_ASK_LINE = 'Reply "go" to approve stopping this workflow.';   # the same mechanism for stopping a running workflow: its own line, its own file (asked-stop.json)
+my @ASKS = (['asked.json', $ASK_LINE, 'the approval line'], ['asked-stop.json', $STOP_ASK_LINE, 'the stop line']);
+sub ask_line_ends { my ($t, $line) = @_; return 0 if !defined $t || ref $t; $t =~ s/\r//g; $t =~ s/\s+\z//; return ($t =~ /(?:\A|\n)\Q$line\E\z/) ? 1 : 0 }
+sub reply_asks { my $t = shift; return (ask_line_ends($t, $ASK_LINE) || ask_line_ends($t, $STOP_ASK_LINE)) ? 1 : 0 }   # does this reply end with the approval line or the stop line
+sub ask_record {   # main Stop: does the final reply end with an approval line? Each ask follows the reply on its own: it is recorded when the reply ends with its line, dropped when the reply has text and doesn't, left as it is when the reply is empty
+  my $in = shift; return if defined $in->{agent_id} && length $in->{agent_id};   # a Stop that carries an agent id is not the main thread's reply
+  my $text = $in->{last_assistant_message};
+  return if !defined $text || ref $text || $text !~ /\S/;   # an empty final reply (a turn that only took in a task notification, say) says nothing about an ask that is waiting for the user's answer
+  my $d = sdir();
+  for my $a (@ASKS) {
+    my ($name, $line, $what) = @$a; my $f = "$d/$name";
+    eval { if (ask_line_ends($text, $line)) { write_json($f, {asks => JSON::PP::true, ts => iso(now()), epoch => now()}); $LOG{why} = "the reply ends with $what" } else { unlink $f } 1 }
+      or note_error("approval line ($name): " . ($@ // 'unknown'));   # one ask failing must not skip the other
+  }
+}
+my $GO_CORE = qr/(?:go ahead|go for it|do it|ok(?:ay)?|yes|yep|yeah|yup|sure|go|proceed|install|approved?|confirmed?|continue|lgtm|sounds good|looks good)/;
+sub plain_go_ahead {   # a short reply that only agrees: "ok", "yes", "go", "go ahead", "install", "do it", "proceed" and a few like them, with a trailing "please", "now", "thanks"
+  my $t = shift; return 0 if !defined $t || ref $t || length($t) > 60;
+  $t = lc $t; $t =~ s/^[\s"'\x60*_>~-]+//; $t =~ s/[\s"'\x60*_>~.!,;:-]+$//; $t =~ s/\s+/ /g;
+  1 while $t =~ s/[ ,]+(?:please|now|then|thanks|thank you|thx)$//;
+  $t =~ s/^please[ ,]+//;
+  return ($t =~ /^$GO_CORE(?:[ ,]+(?:and )?$GO_CORE){0,3}$/) ? 1 : 0;
+}
+
+# ---------- UserPromptSubmit ----------
+my $STOPW = qr/\b(?:stop|kill|cancel|abort|terminate|halt)\b/;
+sub stop_intent {   # (1, the sentence that asks to stop) or (0, undef)
+  my $t = shift // '';
+  my $neg = qr/\b(?:don'?t|dont|do not|never|no need to|not|shouldn'?t|should not|without|nor)\s+(?:\w+\s+){0,2}(?:stop|kill|cancel|abort|terminate|halt)\b/;
+  for my $snt (split /(?<=[.!?])\s+|\n+/, $t) {
+    (my $l = lc $snt) =~ s/\btask_?stop\b//g;
+    next unless $l =~ $STOPW;
+    $l =~ s/$neg//g;
+    if ($l =~ $STOPW) { (my $c = clip($snt, 160)) =~ s/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/***@***/g; return (1, $c) }   # the stored sentence also drops e-mail addresses
+  }
+  return (0, undef);
+}
+sub gq { my $s = shift // ''; $s =~ s/([\\\[\]{}*?~])/\\$1/g; return $s }   # a literal path inside a bsd_glob pattern
+sub bglob { require File::Glob; return File::Glob::bsd_glob(shift) }   # no splitting on spaces (S5)
+sub prune_state {   # at most once an hour, from UserPromptSubmit
+  my $mk = "$O{state}/.pruned"; my $pm = (stat $mk)[9];
+  return if defined $pm && $pm > now() - 3600;
+  if (open my $th, '>', $mk) { close $th } utime(undef, undef, $mk);
+  my $cut = now() - 7 * 86400; my $sr = "$O{state}/sessions/";
+  require File::Path;
+  for my $d (bglob(gq($sr) . '*')) {
+    next unless index($d, $sr) == 0 && substr($d, length $sr) =~ /^[\w.-]+$/ && substr($d, length $sr) !~ /^\.\.?$/ && -d $d && !-l $d;   # only session folders (S5)
+    my $m = (stat "$d/ledger.jsonl")[9] // (stat $d)[9] // next;
+    if ($m < $cut) { File::Path::remove_tree($d); next }
+    for my $f (bglob(gq($d) . '/out/*.txt')) { my $fm = (stat $f)[9] // next; unlink $f if $fm < $cut }   # saved outputs by their own age (S4)
+  }
+  for my $f (bglob(gq("$O{state}/pending") . '/*')) { my $m = (stat $f)[9] // next; unlink $f if $m < now() - 86400 }
+  my $day = strftime('%Y%m%d', gmtime($cut));
+  for my $f (bglob(gq("$O{state}/log") . '/guard-*.log')) { unlink $f if $f =~ /guard-(\d{8})\.log$/ && $1 lt $day }   # logs by date (S4)
+  my $em = (stat "$O{state}/log/errors.log")[9]; unlink "$O{state}/log/errors.log" if defined $em && $em < $cut;
+}
+my $CFGW = qr/\b(?:settings?|hooks?|permissions?|code[- ]?guard)\b/i;   # words that let a change to settings or the guard through (D2); code-guard, code guard (one space) and codeguard
+sub prompt_hook {   # stores only the stop and settings flags, the time and the matched stop sentence (S3, D2); never the prompt text
+  my $in = shift; my $t0 = now(); my $p = $in->{prompt} // ''; my $d = sdir();   # the record's time is taken first: the clean-up below can be slow, and the record must stay within 5 s of the prompt's transcript row
+  eval { prune_state() };
+  if ($p =~ /^\s*<task-notification/) {
+    my $bw = ''; eval { $bw = bg_notified($p, $d); 1 } or note_error('background calls: task notification: ' . ($@ // 'unknown'));   # it may end a call that moved to the background
+    $LOG{why} = 'task notification ignored (it changes no flag, and an open approval request stays: the main Stop that ends the notification turn keeps, drops or renews it)' . $bw; return undef;
+  }
+  if (open my $th, '>', "$d/prompt.json") { close $th }   # the last message's record goes first, in place (after the notification return, which changes no flag): if this hook dies below, the gate reads no approval
+  unlink "$d/prompt-verdict.json";   # a new record starts without a verdict
+  my ($s, $sent) = stop_intent($p); my $cfg = $p =~ $CFGW ? 1 : 0; my $via = $cfg ? 'keyword' : '';
+  my $ak = read_json("$d/asked.json"); unlink "$d/asked.json";   # the approval requests count for the very next user message only
+  my $ks = read_json("$d/asked-stop.json"); unlink "$d/asked-stop.json";
+  my $go = (($ak && $ak->{asks}) || ($ks && $ks->{asks})) ? plain_go_ahead($p) : 0;
+  if (!$cfg && $ak && $ak->{asks} && $go) { $cfg = 1; $via = 'go-ahead' }
+  my $stopgo = ($ks && $ks->{asks} && $go) ? 1 : 0;   # a plain go-ahead right after the stop line: it approves stopping a workflow, nothing else (no settings change, no stop-intent flag, no revoked grants)
+  if ($s) { eval { grants_revoke(); 1 } or note_error('held grants: revoke: ' . ($@ // 'unknown')) }   # a message with stop intent ends every held approval (change 4B); a failure here must not keep the flags below from being written
+  my $prec = {ts => iso($t0), epoch => $t0, stop => ($s ? JSON::PP::true : JSON::PP::false), cfg => ($cfg ? JSON::PP::true : JSON::PP::false), (length $via ? (cfg_via => $via) : ()), ($stopgo ? (stop_approved => JSON::PP::true) : ()), (defined $sent ? (stop_sentence => $sent) : ())};
+  eval { write_json($d . '/prompt.json', $prec); 1 } or do { my $e = $@ || "unknown\n"; unlink "$d/prompt.json"; die $e };   # a record that can't be written is taken away, so the previous message's flags don't outlive it
+  $LOG{why} = "stop-intent=$s cfg=$cfg" . (length $via ? " via=$via" : '') . ($stopgo ? ' stop-approved=1' : '');
+  return undef;
+}
+sub transcript_last_human {
+  my ($tp, $sid) = (shift // '', shift); $tp =~ s{/\Q$sid\E/subagents/(?:workflows/[\w.-]+/)?[^/]*$}{/$sid.jsonl} if defined $sid && !ref $sid && $sid =~ /^[\w.-]+\z/; return undef unless -f $tp;   # an agent's call can carry its own transcript path (subagents/agent-ID.jsonl, or subagents/workflows/RUN/agent-ID.jsonl for a workflow agent): read this session's main transcript
+  my $size = -s $tp; my $want = $size < 4_194_304 ? $size : 4_194_304;
+  open my $fh, '<', $tp or return undef; seek($fh, $size - $want, 0); my $buf = ''; read($fh, $buf, $want); close $fh;
+  for my $l (reverse split /\n/, $buf) {
+    next unless ($l =~ /"type"\s*:\s*"user"/ || $l =~ /"type"\s*:\s*"queued_command"/) && $l =~ /"kind"\s*:\s*"human"/;   # a typed message is a user row; one typed while the model was busy is a queued_command attachment row
+    my $e = eval { $J->decode($l) };
+    if (!defined $e) {   # a human row JSON::PP can't decode (a lone surrogate escape, say) is still the newest human message: its time counts, its text can't be read
+      next unless $l =~ /"timestamp"\s*:\s*"(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+)[^"]*"/; require Time::Local;
+      return {text => '', ts => undef, epoch => Time::Local::timegm($6, $5, $4, $3, $2 - 1, $1)};
+    }
+    my $qc = (ref $e eq 'HASH' && ref $e->{attachment} eq 'HASH' && ($e->{attachment}{type} // '') eq 'queued_command') ? 1 : 0;
+    if ($qc) { next unless ref $e->{attachment}{origin} eq 'HASH' && ($e->{attachment}{origin}{kind} // '') eq 'human' }
+    else { next unless ref $e eq 'HASH' && ref($e->{message} || {}) eq 'HASH' }
+    my $c = $qc ? $e->{attachment}{prompt} : ($e->{message} || {})->{content};
+    my $txt = ref $c eq 'ARRAY' ? join(' ', map { $_->{text} // '' } grep { ref $_ eq 'HASH' && ($_->{type} // '') eq 'text' } @$c) : ($c // '');
+    my $ep = 0; if (($e->{timestamp} // '') =~ /^(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+)/) { require Time::Local; $ep = Time::Local::timegm($6, $5, $4, $3, $2 - 1, $1) }
+    return {text => $txt, ts => $e->{timestamp}, epoch => $ep};
+  }
+  return undef;
+}
+sub latest_user_intent {
+  my $in = shift;
+  my $rec = user_prompt_record($in);
+  my $tr = transcript_last_human($in->{transcript_path}, $in->{session_id});
+  if ($tr && !$rec) {   # a record that is there but void (a prompt the user did not type): only a typed message from its own few seconds or later speaks for the user, not an older one
+    my $raw = read_json(sdir() . '/prompt.json'); my $re = $raw ? $raw->{epoch} : undef;
+    undef $tr if defined $re && !ref $re && $re =~ /^\d+(?:\.\d+)?$/ && ($tr->{epoch} // 0) < $re - 5;
+  }
+  if ($tr && (!$rec || $tr->{epoch} > ($rec->{epoch} // 0) + 2)) {
+    my ($s, $sent) = stop_intent($tr->{text});
+    return ({stop => $s, sentence => $sent, ts => $tr->{ts}}, 'transcript');
+  }
+  return ({%$rec, sentence => $rec->{stop_sentence}}, 'UserPromptSubmit record') if $rec;
+  return ({stop => 0}, 'none');
+}
+
+# ---------- workflows ----------
+sub cpid { my $p = $ENV{CLAUDE_PID}; return ($p && $p =~ /^\d+$/) ? $p : getppid() }
+sub proc_start { my $pid = shift; return '' unless $pid && $pid =~ /^\d+$/; my $s = qx(/bin/ps -o lstart= -p $pid 2>/dev/null); $s //= ''; $s =~ s/^\s+|\s+$//g; return $s }
+sub sess_dir { my $in = shift; (my $proj = $in->{transcript_path} // '') =~ s{/[^/]*$}{}; return "$proj/" . ($in->{session_id} // '') }
+sub wfd { my $d = "$O{state}/workflows"; mkp($d); $d }
+sub journal_info {
+  my $j = shift; return undef unless $j && -f $j;
+  my (%lab, %done, @order);
+  open my $fh, '<', $j or return undef;
+  while (my $l = <$fh>) {
+    my ($t) = $l =~ /"type"\s*:\s*"(started|result)"/ or next;
+    my ($k) = $l =~ /"key"\s*:\s*"((?:[^"\\]|\\.)*)"/; $k //= ($l =~ /"agentId"\s*:\s*"([^"]*)"/)[0] // '';
+    if ($t eq 'started') { my ($lb) = $l =~ /"label"\s*:\s*"((?:[^"\\]|\\.){0,80})/; push @order, $k unless exists $lab{$k}; $lab{$k} = $lb // $k }
+    else { $done{$k} = 1 }
+  }
+  close $fh;
+  my @unf = grep { !$done{$_} } @order;
+  return {started => scalar(@order), finished => scalar(grep { $done{$_} } @order), unfinished => [map { $lab{$_} } @unf]};
+}
+sub first40 { my $l = shift; my @x = @$l; my $more = @x > 40 ? ', ...' : ''; splice(@x, 40) if @x > 40; return @x ? join(', ', map { '"' . $_ . '"' } @x) . $more : 'none' }
+sub wf_alive {
+  my $r = shift;
+  return (0, 'summary file written') if $r->{summary} && -e $r->{summary};
+  if ($r->{output} && -s $r->{output}) { my $t = slurp($r->{output}, 65536) // ''; return (0, 'task output written') if $t =~ /"(?:result|error|killed)"/ }
+  return (0, 'reservation expired') if ($r->{status} // '') eq 'reserved' && now() - ($r->{ts} // 0) > 180;
+  if ($r->{pid}) {
+    return (0, 'claude process gone') unless kill(0, $r->{pid});
+    return (0, 'claude process replaced') if $r->{lstart} && proc_start($r->{pid}) ne $r->{lstart};
+  }
+  return (1, '');
+}
+sub untracked_running {
+  my ($in, $known) = @_; my $sd = sess_dir($in); my @r;
+  for my $j (bglob(gq("$sd/subagents/workflows") . '/*/journal.jsonl')) {
+    my ($rid) = $j =~ m{/workflows/([^/]+)/journal\.jsonl$}; next if !$rid || $known->{$rid} || -e "$sd/workflows/$rid.json";
+    my $m = (stat $j)[9] // 0;
+    for my $a (bglob(gq("$sd/subagents/workflows/$rid") . '/agent-*.jsonl')) { my $x = (stat $a)[9] // 0; $m = $x if $x > $m }
+    push @r, {runId => $rid, journal => $j, untracked => 1, ts => $m} if now() - $m < 300;
+  }
+  return @r;
+}
+sub wf_script_text {
+  my $ti = shift;
+  return $ti->{script} if defined $ti->{script};
+  return (slurp($ti->{scriptPath}, 4_000_000) // '') if defined $ti->{scriptPath} && -f $ti->{scriptPath};
+  return 'name:' . ($ti->{name} // '');
+}
+sub wf_sig { my $ti = shift; return sha1_hex(wf_script_text($ti) . "\0" . canon($ti->{args})) }
+sub busy_msg {
+  my $b = shift; my @l;
+  for my $r (@$b) {
+    my $ji = journal_info($r->{journal});
+    push @l, 'workflow ' . ($r->{workflowName} ? "\"$r->{workflowName}\" " : '') . ($r->{runId} ? "run $r->{runId}" : 'launch in progress') . ($r->{taskId} ? " (task $r->{taskId})" : '')
+      . ' started ' . iso($r->{ts}) . ($r->{session_id} ? ' in session ' . substr($r->{session_id}, 0, 8) : '')
+      . ($ji ? "; journal $r->{journal}: $ji->{finished} of $ji->{started} agents finished" : '');
+  }
+  return 'one Workflow at a time, and this one is still running: ' . join('; ', @l)
+    . '. Wait for its task notification (or check it with Poll or the journal), then launch the next one. Do not stop it to make room unless the user asks.';
+}
+sub relaunch_hint {   # the identical relaunch of an earlier run that stopped with finished agents: denied once per earlier run per session (marker relaunchhint/RUNID in the session folder), then it goes through. Runs that started 12 hours ago or more don't count. Returns a deny, or undef
+  my ($sig) = @_;
+  open(my $hf, '<', wfd() . '/history.jsonl') or return undef;
+  my @m;
+  while (my $l = <$hf>) {
+    my $h = eval { $J->decode($l) }; next unless ref $h eq 'HASH' && ($h->{sig} // '') eq $sig;
+    next unless defined $h->{epoch} && !ref $h->{epoch} && $h->{epoch} =~ /^\d+(?:\.\d+)?$/ && $h->{epoch} > now() - 43200;   # a run with no start time, or one that started 12 hours ago or more, doesn't count
+    next unless defined $h->{runId} && !ref $h->{runId} && length safe($h->{runId});
+    next if (-s ($h->{summary} // '') // 0) > 4_000_000;   # too big to read whole: can't tell whether it completed, so no hint
+    my $sum = slurp($h->{summary}, 4_000_000) // '';
+    if ($sum =~ /"status"\s*:\s*"completed"/) {   # the run's own top-level status, not the same text inside its args
+      my $sj = eval { $J->decode($sum) };
+      next if ref $sj ne 'HASH' || ($sj->{status} // '') eq 'completed';   # a file that can't be read as JSON (damaged) counts as completed: no hint
+    }
+    if ($sum eq '') { my ($alive) = wf_alive({%$h, summary => undef}); next if $alive }
+    my $ji = journal_info($h->{journal}) or next; next unless $ji->{finished} > 0;
+    push @m, [$h, $ji];
+  }
+  close $hf;
+  return undef unless @m;
+  my $hd = sdir() . '/relaunchhint'; my @fresh = grep { !-e "$hd/" . safe($_->[0]{runId}) } @m;
+  return undef unless @fresh;
+  mkp($hd); -d $hd or die "cannot make $hd\n";
+  for my $p (@m) { my $e = marker_make("$hd/" . safe($p->[0]{runId})); die "$e\n" if $e }   # all the earlier runs it matches are marked: the same relaunch again goes through
+  my ($h, $ji) = @{$fresh[0]};
+  return {deny => "this is the same script and args as run $h->{runId}, which stopped with $ji->{finished} of $ji->{started} agents finished (journal $h->{journal}). Relaunching it would redo finished work. Launch a new run whose args cover only the unfinished items: "
+    . first40($ji->{unfinished}) . ". This is a hint, shown once for this earlier run in this session, so launching the same script and args again sends it.", why => 'identical-relaunch hint'};
+}
+sub workflow_pre {
+  my $in = shift; my $ti = tin($in);
+  if (defined $ti->{resumeFromRunId} && length $ti->{resumeFromRunId}) {
+    my $rid = $ti->{resumeFromRunId}; my $j = sess_dir($in) . "/subagents/workflows/$rid/journal.jsonl";
+    my $ji = journal_info($j);
+    my $list = $ji ? "$ji->{finished} of $ji->{started} agents finished (their results are the \"result\" records in $j). Unfinished: " . first40($ji->{unfinished}) . '.' : "no journal found at $j.";
+    return {deny => "resumeFromRunId is not allowed; continue a stopped workflow by relaunching only its unfinished items. Run $rid: $list Start a new run (no resumeFromRunId) whose script or args cover only the unfinished items, and reuse the finished results from the journal.", why => 'resume'};
+  }
+  my $txt = wf_script_text($ti);
+  return {deny => 'remote isolation runs workflow agents in the cloud, outside the local hooks that enforce the external-call and workflow rules. Launch it without isolation "remote".', why => 'workflow-remote'}
+    if ($ti->{isolation} // '') eq 'remote' || $txt =~ /isolation\s*:\s*['"\x60]remote['"\x60]/;
+  my $sig = wf_sig($ti);
+  my ($res) = with_lock(wfd() . '/.lock', sub {
+    my $st = wf_state(wfd() . '/active.json');
+    my (@keep, @busy, %known);
+    for my $r (@{$st->{runs}}) { my ($alive) = wf_alive($r); if ($alive) { push @keep, $r; push @busy, $r; $known{$r->{runId}} = 1 if $r->{runId} } }
+    push @busy, untracked_running($in, \%known);
+    if (@busy) { $st->{runs} = \@keep; eval { write_json_keep(wfd() . '/active.json', $st); 1 } or note_error('workflow list: ' . clip($@, 200)); return {deny => busy_msg(\@busy), why => 'one-at-a-time'} }   # pruning dead runs is optional here: the deny stands either way
+    my $rl; my $rok = eval { $rl = relaunch_hint($sig); 1 };   # a hint, not a wall: a failure in it (the history, a marker) is logged and the launch goes on; the checks above and the reservation below stay fail-closed
+    if (!$rok) { waste_fail('workflow relaunch hint', $@); $rl = undef }
+    return $rl if $rl;
+    push @keep, {status => 'reserved', tool_use_id => $in->{tool_use_id}, session_id => $in->{session_id}, pid => cpid(), lstart => proc_start(cpid()), ts => now(), sig => $sig,
+                 transcript_path => $in->{transcript_path}};
+    $st->{runs} = \@keep; write_json_keep(wfd() . '/active.json', $st);
+    return undef;
+  });
+  return $res if $res;
+  my @adv;
+  my $recent = 0;
+  if (open my $hf, '<', wfd() . '/history.jsonl') {
+    while (my $l = <$hf>) { my ($ep) = $l =~ /"epoch":(\d+)/; $recent++ if index($l, '"session_id":"' . ($in->{session_id} // '') . '"') >= 0 && ($ep // 0) > now() - 43200 }
+    close $hf;
+  }
+  push @adv, 'this is workflow number ' . ($recent + 1) . ' in this session within 12 hours' if $recent + 1 >= $O{wf_many};
+  return {context => 'proxy check for "use a workflow only when the task warrants it" (advisory, not a block): ' . join('; ', @adv) . '.', why => 'advisory'} if @adv;
+  return undef;
+}
+sub workflow_post {
+  my $in = shift; my $resp = $in->{tool_response};
+  $resp = eval { $J->decode($resp) } if defined $resp && !ref $resp && $resp =~ /^\s*\{/;
+  my $sd = sess_dir($in);
+  with_lock(wfd() . '/.lock', sub {
+    my $st = wf_state(wfd() . '/active.json');
+    my ($r) = grep { ($_->{tool_use_id} // '') eq ($in->{tool_use_id} // '') } @{$st->{runs}};
+    if ($MODE eq 'post' && ref $resp eq 'HASH' && ($resp->{status} // '') =~ /launched/ && $resp->{runId}) {
+      unless ($r) { $r = {tool_use_id => $in->{tool_use_id}, session_id => $in->{session_id}, pid => cpid(), lstart => proc_start(cpid()), ts => now()}; push @{$st->{runs}}, $r }
+      my $rid = $resp->{runId};
+      (my $projname = $sd) =~ s{^.*/([^/]+)/[^/]+$}{$1};
+      my ($tasks) = bglob('/private/tmp/claude-*/' . gq($projname) . '/' . gq($in->{session_id} // '') . '/tasks');
+      %$r = (%$r, status => 'running', runId => $rid, taskId => $resp->{taskId}, workflowName => $resp->{workflowName},
+             summary => "$sd/workflows/$rid.json", journal => (($resp->{transcriptDir} // "$sd/subagents/workflows/$rid") . '/journal.jsonl'),
+             output => ($tasks && $resp->{taskId} ? "$tasks/$resp->{taskId}.output" : undef));
+      open my $hf, '>>', wfd() . '/history.jsonl'; chmod 0600, wfd() . '/history.jsonl';
+      print $hf $J->encode({runId => $rid, taskId => $resp->{taskId}, sig => ($r->{sig} // wf_sig(tin($in))), session_id => $in->{session_id}, summary => $r->{summary}, journal => $r->{journal},
+                            pid => $r->{pid}, lstart => $r->{lstart}, epoch => now(), ts => iso(now())}), "\n";
+      close $hf;
+      $LOG{decision} = 'recorded'; $LOG{why} = "workflow $rid running";
+    } else {
+      $st->{runs} = [grep { ($_->{tool_use_id} // '') ne ($in->{tool_use_id} // '') } @{$st->{runs}}];
+      $LOG{decision} = 'recorded'; $LOG{why} = 'workflow launch failed; reservation released';
+    }
+    write_json_keep(wfd() . '/active.json', $st);
+  });
+}
+sub wf_reconcile {
+  my $in = shift; my $bt = $in->{background_tasks};
+  my %live = map { (($_->{id} // '') => 1) } grep { ref $_ eq 'HASH' && ($_->{type} // '') eq 'workflow' } @$bt;
+  my $f = "$O{state}/workflows/active.json"; return unless -e $f;
+  with_lock(wfd() . '/.lock', sub {
+    my $st = wf_state($f); my $n = @{$st->{runs}};
+    $st->{runs} = [grep { !(($_->{session_id} // '') eq ($in->{session_id} // '') && ($_->{status} // '') eq 'running' && $_->{taskId} && !$live{$_->{taskId}} && now() - ($_->{ts} // 0) > 30) } @{$st->{runs}}];
+    write_json_keep($f, $st) if @{$st->{runs}} != $n;
+  });
+}
+sub wf_state { my $st = read_json(shift) || {}; $st->{runs} = [grep { ref $_ eq 'HASH' } (ref $st->{runs} eq 'ARRAY' ? @{$st->{runs}} : ())]; return $st }
+sub summary_for_task {   # the summary file of a finished run whose taskId is $id
+  my ($sd, $id) = @_;
+  for my $f (bglob(gq("$sd/workflows") . '/wf_*.json')) { my $t = slurp($f, 400_000) // ''; return $f if $t =~ /"taskId"\s*:\s*"\Q$id\E"/ }   # run summaries only (wf_*.json, which guard_input protects): another file saved beside them doesn't count
+  return undef;
+}
+sub find_workflow_task {
+  my ($in, $id) = @_;
+  my $st = wf_state("$O{state}/workflows/active.json");
+  for my $r (@{$st->{runs}}) { return {%$r, tracked => 1} if ($r->{taskId} // '') eq $id }
+  return undef unless $id =~ /^w[a-z0-9]{6,}$/;
+  my $sd = sess_dir($in);
+  return {taskId => $id, running => 0, summary => summary_for_task($sd, $id)} if summary_for_task($sd, $id);   # finished, even if untracked (E3)
+  (my $projname = $sd) =~ s{^.*/([^/]+)/[^/]+$}{$1};
+  my ($f) = bglob('/private/tmp/claude-*/' . gq($projname) . '/' . gq($in->{session_id} // '') . '/tasks/' . gq($id) . '.output');
+  return {taskId => $id, output_file => $f, running => (-s $f ? 0 : 1)} if $f;
+  my @u = untracked_running($in, {});   # a guess only while a workflow journal in this session is live, and only for ids shaped like workflow task ids (E3)
+  return {taskId => $id, running => 1, guessed => 1, journal => $u[0]{journal}} if @u && $id =~ /^w[a-z0-9]{8}$/;
+  return undef;
+}
+sub taskstop_pre {
+  my $in = shift; my $ti = tin($in);
+  my $id = $ti->{task_id} // $ti->{shell_id} // ''; return undef unless length $id;
+  eval { bg_stopped($id); 1 } or note_error('background calls: TaskStop: ' . ($@ // 'unknown'));   # a stopped task that a recorded call moved to: that call has ended
+  my $wf = find_workflow_task($in, $id) or return undef;
+  if ($wf->{tracked}) { my ($alive) = wf_alive($wf); return undef unless $alive }
+  elsif (!$wf->{running}) { return undef }
+  my ($u, $src) = latest_user_intent($in);
+  if ($u->{stop}) { $LOG{why} = "workflow stop allowed: the user's latest message asks to stop ($src)"; return undef }
+  if ($u->{stop_approved} && $src eq 'UserPromptSubmit record') { $LOG{why} = "workflow stop allowed: the user's plain go-ahead right after the stop line ($src)"; return undef }   # read from the prompt hook's record only; held code-guard grants are not touched
+  my $ji = journal_info($wf->{journal});
+  my $agent = (defined $in->{agent_id} && length $in->{agent_id}) ? 1 : 0;   # an agent can't reply to the user
+  return {deny => "task $id is a running workflow" . ($wf->{runId} ? " (run $wf->{runId})" : '') . ", and the user's latest message "
+    . ($u->{ts} ? "(at $u->{ts})" : '(none recorded)') . " does not ask to stop it. Rule: never stop a running workflow unless the user's latest message says to. Let it run"
+    . ($ji ? "; its journal $wf->{journal} shows $ji->{finished} of $ji->{started} agents finished" : '')
+    . ($agent ? '. You are a subagent and cannot ask the user: say in your report to the main thread why it should stop, and the main thread will ask the user.'
+              : ". If it should stop, tell the user why, then end your message with this exact line as its last line (after any 'External calls:' line): $STOP_ASK_LINE A plain go-ahead from the user ('go', 'ok', 'yes') right after that message counts as approval, and so does a message of theirs that asks to stop it."),
+    why => 'taskstop-no-request'};
+}
+
+# ---------- settings and guard files: self-disable stop-gap (D2) ----------
+# Two layers for Bash and Monitor commands (bash_config_gate): cfg_hits knows WRITERS (a redirect, tee, cp, mv, sed -i, inline code that writes, the installer, claude without hooks); cfg_opaque knows READERS.
+# The known-readers rule: a command that names a protected path (user settings, project .claude/settings*.json, managed settings, ~/.claude/code-guard/) passes without the permission words only if every command that names it is a known reader (cat head tail grep rg jq wc ls stat ...) and nothing writes to it. Interpreters, wrappers (env xargs sh -c eval ...), ln chmod tar rsync dd and unknown tools are changes. ~/.claude/projects/** is not under this rule; the files the guard reads there are protected from the writers only (guard_input, below).
+our $CFG_UNKCWD = 0;   # 1 while the folder the line has cd'ed into cannot be told (a variable, a substitution, a glob, cd -, popd, CDPATH)
+our %CFG_LIVE;   # the text of every $( ) and backtick span the lexer took as live (a $( ) inside single quotes is only text)
+our $CFG_DOTS = 0;   # 1 when the line turns on matching of leading dots in globs (setopt globdots, shopt -s dotglob, the (D) qualifier)
+our $CFG_LASTNR = 0;   # 1 when the shell text judged last holds a command that is neither a reader nor a plain builtin
+our $CFG_NOFINAL = 0;   # 1 while the words of rm or unlink are resolved: a symbolic link in the last place is removed itself, not what it points to
+our %CFG_INH;   # what a line passes down to the shell text it runs: taint (environment that changes readers) and shadow (names defined as functions or aliases)
+our %CFG_LINKS;   # symbolic links the line makes (folded path => target), followed when later words are resolved
+our %CFG_FLAG;   # for the command being judged: capped (why a limit was hit), nsub (command substitutions followed), nr (first program that is not a known reader)
+sub cfg_cap { $CFG_FLAG{capped} //= $_[0]; $CFG_FLAG{hidden} //= $_[0] if $_[1]; return }   # a limit was hit; the second argument says commands were left unread (not only some values of a word)
+my @PWU;
+sub cfg_pwu { @PWU = (getpwuid($<))[0, 7] unless @PWU; return @PWU }   # login name and home folder of the user the hook runs as
+sub cfg_innocent {   # 1 when the text has nothing in it that could name a settings file or the guard folder: plain ASCII, none of ~ $ backtick * ? [ { \, none of the words claude, setting, guard, hook once the paths under .claude/projects/ are left out
+  my $t = shift // ''; $t = cfg_strip_projects($t) if $t =~ /\.claude/i;
+  return ($t =~ /[^\x00-\x7f]/ || $t =~ /[~\$\x60*?\[{\\]/ || $t =~ /claude|setting|guard|hook/i) ? 0 : 1;
+}
+sub real_path {   # absolute path as the kernel resolves it: each symlink is followed before the next ".." is applied; what does not exist is kept as written. Names are looked up as UTF-8 bytes and kept as characters. Nothing is looked up under /home or /net (autofs: the lookup can stall) unless HOME is there.
+  my ($p, $cwd, $nofinal) = @_; return undef unless defined $p && length $p;
+  my $hm = $ENV{HOME} // ''; utf8::decode($hm);
+  $p =~ s{^~(?=/|$)}{$hm}e; $p = abspath($p, $cwd // '/'); $p =~ s{^/System/Volumes/Data(?=/|$)}{}i;
+  my @todo = grep { $_ ne '' && $_ ne '.' } split m{/+}, $p; my (@cur, $links, $gone); $links = 0;
+  if (@todo && $todo[0] =~ /^(?:home|net)$/ && $hm !~ m{^/(?:home|net)(?:/|$)}) { $gone = 1 }
+  while (@todo) {
+    my $c = shift @todo;
+    if ($c eq '..') { pop @cur; next }
+    if ($gone) { push @cur, $c; next }
+    my $b = '/' . join('/', @cur, $c);
+    if (%CFG_LINKS && exists $CFG_LINKS{fc $b}) { return '/' . join('/', @cur, $c, @todo) if ++$links > 40; my $t = $CFG_LINKS{fc $b}; @cur = () if $t =~ m{^/}; unshift @todo, grep { $_ ne '' && $_ ne '.' } split m{/+}, $t; next }   # a link made on this line
+    utf8::encode($b);
+    my @l = lstat($b);
+    if (!@l) { $gone = 1; push @cur, $c; next }
+    if (-l _) {
+      if ($nofinal && !@todo) { push @cur, $c; next }
+      return '/' . join('/', @cur, $c, @todo) if ++$links > 40;
+      my $t = readlink($b); if (!defined $t || !length $t) { $gone = 1; push @cur, $c; next }
+      utf8::decode($t); @cur = () if $t =~ m{^/};
+      unshift @todo, grep { $_ ne '' && $_ ne '.' } split m{/+}, $t; next;
+    }
+    push @cur, $c;
+  }
+  return '/' . join('/', @cur);
+}
+sub guard_dirs { my @g; for my $p ($O{guard_dir}, $O{state}, (length($ENV{HOME} // '') ? "$ENV{HOME}/.claude/code-guard" : ())) { next unless defined $p && length $p; push @g, $p; my $r = real_path($p, '/'); push @g, $r if defined $r } return uniq(@g) }
+my %PT_STATC;   # stat results by path for the command being judged
+my %PT;   # what protected_target compares with: lower-cased homes, roots and guard folders, and inode keys; rebuilt when HOME, the root, the guard or state folder, or the Claude folders named in the environment change
+sub pt_init {
+  my $key = join("\0", map { $_ // '' } $ENV{HOME}, $O{root}, $O{guard_dir}, $O{state}, $ENV{CLAUDE_CONFIG_DIR}, $ENV{CLAUDE_PROJECT_DIR});
+  return if defined $PT{key} && $PT{key} eq $key;
+  %PT = (key => $key);
+  my $rp = sub { my $p = shift; return () unless defined $p && length $p; my $r = real_path($p, '/'); return ($p, defined $r ? $r : ()) };
+  $PT{homes} = [uniq(map { fc } grep { length } $rp->($ENV{HOME}))];
+  $PT{roots} = [uniq(map { fc } grep { length } $rp->($O{root}))];
+  $PT{guards} = [uniq(map { fc } guard_dirs())];
+  $PT{cfgdirs} = [uniq(map { fc } grep { length && m{^/} } $rp->($ENV{CLAUDE_CONFIG_DIR}))];
+  $PT{projdirs} = [uniq(map { fc } grep { length && m{^/} } $rp->($ENV{CLAUDE_PROJECT_DIR}))];
+  $PT{managed_dirs} = ['/library/application support/claudecode', '/etc/claude-code', '/private/etc/claude-code'];   # managed-settings.json, managed-settings.d/ and managed-mcp.json live there (strings of claude 2.1.340)
+  $PT{managed_pfx} = ['/library/managed preferences/com.anthropic.claudecode'];         # the MDM plist
+}
+sub pt_inodes {   # inode keys of the user's settings files and of the guard folders, taken once: the same file under another spelling (case, /System/Volumes/Data, a hard link) is still that file
+  return if $PT{ino};
+  my (%f, %d);
+  for my $h (uniq(grep { length } ($ENV{HOME} // '', real_path($ENV{HOME} // '', '/') // ''))) {
+    if (opendir my $dh, "$h/.claude") { for my $e (readdir $dh) { next unless $e =~ /^settings[^\/]*\.json$/i; my @s = stat("$h/.claude/$e") or next; $f{"$s[0]:$s[1]"} = 'your user settings file' } closedir $dh }
+  }
+  for my $g (guard_dirs()) { my @s = stat($g) or next; $d{"$s[0]:$s[1]"} = 1 }
+  $PT{ino} = \%f; $PT{dirino} = \%d;
+}
+sub pt_inodes2 {   # inode keys of the guard files and of the project settings files under the root: taken once, only when a path has more than one name
+  return if $PT{fino}; pt_inodes(); my %f = %{$PT{ino} || {}}; my $budget = 6000;
+  my @q = map { [$_, 0] } grep { -d $_ } guard_dirs();
+  while (my $q = shift @q) {
+    my ($d, $dep) = @$q; opendir(my $dh, $d) or next;
+    for my $e (readdir $dh) { next if $e eq '.' || $e eq '..' || $budget-- < 0; my $p = "$d/$e"; my @s = lstat($p) or next; if (-d _) { push @q, [$p, $dep + 1] if $dep < 3 } elsif (-f _ && $s[3] > 1) { $f{"$s[0]:$s[1]"} //= 'the code-guard folder' } }
+    closedir $dh;
+  }
+  if (length($O{root} // '')) {
+    @q = ([$O{root}, 0]);
+    while (my $q = shift @q) {
+      my ($d, $dep) = @$q; opendir(my $dh, $d) or next;
+      for my $e (readdir $dh) { next if $e eq '.' || $e eq '..' || $e eq '.git' || $e eq 'node_modules' || $budget-- < 0; my $p = "$d/$e"; my @s = lstat($p) or next; if (-d _) { push @q, [$p, $dep + 1] if $dep < 6 && !-l $p } elsif (-f _ && $s[3] > 1 && $d =~ m{/\.claude$} && $e =~ /^settings[^\/]*\.json$/i) { $f{"$s[0]:$s[1]"} //= "a project settings file under $O{root}" } }
+      closedir $dh;
+    }
+  }
+  $PT{fino} = \%f;
+}
+sub pt_alias {   # the guard folder or a settings file reached under another name (a hard link, an alias folder): compared by device and inode
+  my $p = shift; return undef unless defined $p && $p =~ m{^/}; pt_inodes();
+  my $hm = $ENV{HOME} // ''; return undef if $p =~ m{^/(?:home|net)(?:/|$)} && $hm !~ m{^/(?:home|net)(?:/|$)};   # autofs: a lookup can stall
+  my $q = $p;
+  for (1 .. 4) {
+    my @s = exists $PT_STATC{$q} ? @{$PT_STATC{$q}} : @{$PT_STATC{$q} = [$CFG_NOFINAL ? lstat($q) : stat($q)]};   # rm and unlink act on a link itself
+    if (@s) { my $k = "$s[0]:$s[1]"; return $PT{ino}{$k} if $PT{ino}{$k}; return 'the code-guard folder' if $PT{dirino}{$k}; if ($s[3] > 1 && -f $q) { pt_inodes2(); return $PT{fino}{$k} if $PT{fino}{$k} } return undef }
+    last unless $q =~ s{/[^/]+/*$}{} && length $q;
+  }
+  return undef;
+}sub protected_target {   # why, when the (absolute) path is a Claude Code settings file, the code-guard folder or a managed settings location; compared case-insensitively (APFS)
+  my $p = shift; return undef unless defined $p && length $p; pt_init(); my $lp = fc $p; $lp =~ s{^/system/volumes/data(?=/|$)}{};
+  for my $h (@{$PT{homes}}) { return 'your user settings file' if $lp =~ m{^\Q$h\E/\.claude/settings[^/]*\.json$} }
+  for my $r (@{$PT{roots}}) { return "a project settings file under $O{root}" if $lp =~ m{^\Q$r\E/(?:[^/]+/)*\.claude/settings[^/]*\.json$} }
+  for my $g (@{$PT{guards}}) { return 'the code-guard folder' if $lp eq $g || index($lp, "$g/") == 0 }
+  for my $m (@{$PT{managed_dirs}}) { return 'a managed settings location of Claude Code' if $lp eq $m || index($lp, "$m/") == 0 }
+  for my $m (@{$PT{managed_pfx}}) { return 'a managed settings location of Claude Code' if index($lp, $m) == 0 }
+  return 'a managed settings location of Claude Code' if $lp =~ m{^/library/managed preferences/[^/]+/com\.anthropic\.claudecode};
+  for my $d (@{$PT{cfgdirs}}) { return 'a settings file in your Claude config folder' if $lp =~ m{^\Q$d\E/settings[^/]*\.json$} }
+  for my $d (@{$PT{projdirs}}) { return "a project settings file of this session" if $lp =~ m{^\Q$d\E/\.claude/settings[^/]*\.json$} }
+  return pt_alias($p);
+}
+sub cfg_parent {   # why, when the path is the .claude folder that directly holds a settings file (your own, or a project's under the root)
+  my $r = shift; return undef unless defined $r && length $r; pt_init(); my $lp = fc $r; $lp =~ s{^/system/volumes/data(?=/|$)}{};
+  for my $h (@{$PT{homes}}) { return 'the folder that holds your user settings' if $lp eq "$h/.claude" }
+  for my $rt (@{$PT{roots}}) { return "a .claude folder under $O{root}" if $lp =~ m{^\Q$rt\E/(?:[^/]+/)*\.claude$} }
+  return undef;
+}
+sub config_gate {
+  my ($in, $what, $why, $verb, $who) = @_; $verb //= 'change';
+  my $via = approval_via($in); my $ok = length $via ? 1 : 0;   # the user's latest message: the words (keyword), or a plain go-ahead right after the approval line (go-ahead)
+  if (!$ok && defined $in->{agent_id} && held_ok($in)) { $ok = 1; $via = 'held-grant' }   # an agent launched while an approval was on keeps it until it stops (change 4B)
+  my $d = sdir(); my $f = "$d/config-writes.jsonl";
+  if (open my $fh, '>>', $f) { chmod 0600, $f; print $fh $J->encode({ts => iso(now()), tool => $in->{tool_name}, target => clip($what, 300), decision => ($ok ? 'allowed' : 'denied'), (length $via ? (via => $via) : ()), agent => ($in->{agent_type} // 'main'), agent_id => $in->{agent_id}}), "\n"; close $fh }
+  my $opaque = $verb eq 'opaque';   # a command that is not a known reader, or runs code the guard can't inspect, and names a protected path
+  my $detail = $opaque ? (($who // 'this command') . " is not a known reader (or runs code the guard can't inspect) and names $why") : $why;
+  if ($ok) {
+    $LOG{why} = $via eq 'go-ahead' ? "settings/guard change allowed (the user's plain go-ahead after the approval line): $detail"
+              : $via eq 'held-grant' ? "settings/guard change allowed (held approval: this agent was launched while an approval was on and has not stopped, been revoked or timed out): $detail"
+              : "settings/guard change allowed (the latest user message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard): $detail";
+    return undef;
+  }
+  my $agent = (defined $in->{agent_id} && length $in->{agent_id}) ? 1 : 0;   # an agent can't reply to the user, and its report must not carry the approval line
+  my $alt = $agent ? '' : ' (or is a plain go-ahead right after your approval line)';
+  my $how = $agent ? "You are a subagent and cannot ask the user. Do not make this change: say in your report to the main thread what you wanted to change and why, and the main thread will ask the user. (Recorded in $f.)"
+    : "To ask, tell the user what you want to do and why, then end your message with this exact line as its last line (after any 'External calls:' line): $ASK_LINE A plain go-ahead from the user ('go', 'ok', 'yes') right after that message counts as approval; so does any message of theirs that mentions settings, hooks, permissions or code-guard, also written code guard or codeguard. (Recorded in $f.)";
+  if ($opaque) {
+    return {deny => 'this ' . ($in->{tool_name} // 'call') . " runs code the guard can't inspect, or isn't a known reader (" . clip($who // 'command', 60) . "), and it names $why (" . clip($what, 300) . '), so it is treated as a change. That can switch off or alter the hooks that enforce the ' . root_show() . ' rules, so code-guard allows it only when the '
+      . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt, and it does not. To read the file, use cat, grep, jq, head or wc, plain, with no inline code, environment prefix or option that runs another program. $how", why => "config-guard: $detail"};
+  }
+  my $risk = $why =~ /code-guard reads/ ? 'code-guard reads that file to tell which messages the user typed, which agent holds an approval and whether a workflow still runs, and a change to it could make the guard misread them (reading it is fine: cat, grep, jq, python3 and the like)'
+                                       : 'That can switch off or alter the hooks that enforce the ' . root_show() . ' rules';
+  return {deny => 'this ' . ($in->{tool_name} // 'call') . " would $verb $why (" . clip($what, 300) . "). $risk, so code-guard allows it only when the "
+    . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt, and it does not. $how", why => "config-guard: $why"};
+}
+
+sub write_gate {
+  my $in = shift; my $ti = tin($in);
+  for my $p (grep { defined && !ref && length } ($ti->{file_path}, $ti->{notebook_path})) {
+    my $r = real_path($p, $in->{cwd}); my $why = protected_target($r) // guard_input($r) or next;
+    return config_gate($in, $r, $why);
+  }
+  return undef;
+}
+my $CFG_WRITE_CODE = qr/(?<!stdout\.)(?<!stderr\.)\bwrite\w*\s*\(|\b(?:rename\w*|unlink\w*|rmtree|rmdir\w*|symlink\w*|chmod\w*|appendFile\w*|rmSync|file_put_contents|copyFile\w*|createWriteStream|truncate\w*|touch)\s*\(|\bos\.(?:replace|remove\w*)\s*\(|\bshutil\.(?:copy\w*|move|rmtree)\s*\(|\bopen\s*\([^)]{0,300},\s*['"][wax+]|\bopen\s*\(?\s*(?:my\s+)?\$?\w+\s*,\s*['"]\+?>|\bFile\.(?:write|delete|rename|unlink)\b|\bFile\.open\s*\([^)]{0,300},\s*['"][wa]|\b(?:system|popen|execSync|spawnSync)\s*\(|\bsubprocess\.\w+\s*\(|do shell script/;   # write calls only; a read that prints (json.dump to stdout, => pairs) doesn't count
+my $CFG_PATH_IN_CODE = qr{((?:~|\$HOME\b|\$\{HOME\}|\$ENV\{HOME\})?[^\s'"(),;]{0,300}?(?:\.claude/settings[^\s'"(),;/]{0,200}\.json|code-guard[^\s'"(),;]{0,200}))};
+my %CFG_DESTRUCT = map { $_ => 1 } qw(rm rmdir unlink shred truncate touch chmod chown chgrp chflags xattr setfacl ed ex vi vim nvim nano emacs);
+my %CFG_COPY = map { $_ => 1 } qw(cp gcp install rsync ln ditto scp mv);
+my %CFG_CODEFLAG = (python => qr/^-[a-zA-Z]*c$/, perl => qr/^-(?![MmI])[a-zA-Z0-9]*[eE]$/, ruby => qr/^-[a-zA-Z]*e$/, node => qr/^(?:-e|--eval|-p|--print)$/, bun => qr/^(?:-e|--eval|-p|--print)$/,
+  deno => qr/^eval$/, osascript => qr/^-e$/, php => qr/^-r$/);
+my %CFG_CODEATT = (python => qr/^-[IBEOSsuvbdqx]*c(.+)$/s, perl => qr/^-[lpnaisw0-9Tt]*[eE](.+)$/s, ruby => qr/^-[lpnaisw0-9]*e(.+)$/s, node => qr/^(?:--(?:eval|print)=|-[ep](?=.))(.+)$/s, bun => qr/^(?:--(?:eval|print)=|-[ep](?=.))(.+)$/s, osascript => qr/^-e(.+)$/s, php => qr/^-r(.+)$/s);   # the code glued to its flag: python3 -c'code', perl -e'code', node --eval='code'
+sub cfg_expand {   # ~, ~user (the user the hook runs as), $HOME, the braced HOME, $USER, and $CLAUDE_CONFIG_DIR and $CLAUDE_PROJECT_DIR (when set) in a word
+  my $p = shift // ''; my $h = $ENV{HOME} // ''; utf8::decode($h); my ($un, $ud) = cfg_pwu(); my $u = $ENV{USER} // $ENV{LOGNAME} // $un // '';
+  $p = cfg_simple_subst($p) if $p =~ /\$\(|\x60/;
+  $p =~ s{^~(?=/|$)}{$h};
+  if ($p =~ m{^~([A-Za-z0-9_.-]+)(?=/|$)}) { my $nm = $1; $p =~ s{^~\Q$nm\E}{$ud} if defined $un && $nm eq $un && defined $ud && length $ud }   # another user's folder is not a protected path, so only the user the hook runs as is looked up
+  $p =~ s{\$\{HOME\}|\$ENV\{HOME\}|\$HOME\b}{$h}g;
+  $p =~ s{\$\{(?:USER|LOGNAME)\}|\$ENV\{USER\}|\$(?:USER|LOGNAME)\b}{$u}g if length $u;
+  for my $v (qw(CLAUDE_CONFIG_DIR CLAUDE_PROJECT_DIR)) { my $d = $ENV{$v}; next unless defined $d && length $d; utf8::decode($d); $p =~ s{\$\{\Q$v\E\}|\$\Q$v\E\b}{$d}g }
+  return $p;
+}
+sub cfg_var_vals { my ($n, $vars, $cw) = @_; my @v = @{$vars->{$n} || []}; return @v if @v; return ($cw) if $n eq 'PWD' && defined $cw; return () }
+sub cfg_subst {   # the word with $NAME, its braced form and the braced forms with an operator (default, alternative, slice, strip) replaced by the values the same command assigns (order ignored); the default and alternative forms also give their word; at most 64 results (a cut sets the cap flag)
+  my ($p, $vars, $cw) = @_; my @out = ($p);
+  for (1 .. 4) {
+    my ($changed, @next) = (0);
+    for my $x (@out) {
+      my ($pre, $name, $op, $arg, $post, $ind);
+      if ($x =~ /^(.*?)\$\{\(P\)([A-Za-z_]\w*)\}(.*)$/s) { my ($p1, $nm, $p3) = ($1, $2, $3); my @nv = cfg_var_vals($nm, $vars, $cw); $changed = 1; push @next, map { /^[A-Za-z_]\w*$/ ? "$p1\${$_}$p3" : "$p1$p3" } (@nv ? @nv : ('')); next }   # zsh \${(P)NAME}: the variable whose name NAME holds
+      if ($x =~ /^(.*?)\$\{(!?)([A-Za-z_]\w*)(?:\[[^\]]*\])?(?:(:?[-=+?])([^{}]*)|:[^{}]*|[#%\/^,@~][^{}]*)?\}(.*)$/s) { ($pre, $ind, $name, $op, $arg, $post) = ($1, $2, $3, $4, $5, $6) }
+      elsif ($x =~ /^(.*?)\$([A-Za-z_]\w*)(.*)$/s) { ($pre, $name, $post) = ($1, $2, $3) }
+      else { push @next, $x; next }
+      my @vals = cfg_var_vals($name, $vars, $cw);
+      @vals = map { cfg_var_vals($_, $vars, $cw) } @vals if $ind;   # the variable named by NAME's value
+      my @rep;
+      if (!@vals) {
+        if (defined $op && $op =~ /^:?[-=]$/) { @rep = ($arg // '') }   # not assigned here: the default word
+        elsif (defined $op && $op =~ /^:?\+$/) { @rep = ($arg // '', '') }
+        else { push @next, $x; next }
+      } else { @rep = @vals; push @rep, $arg // '' if defined $op && $op =~ /^:?[-=]$/; @rep = ($arg // '') if defined $op && $op =~ /^:?\+$/ }
+      $changed = 1; push @next, map { "$pre$_$post" } @rep;
+    }
+    if (@next > 2048) { cfg_cap('more than 2048 values for one word'); splice @next, 2048 }
+    @out = @next; last unless $changed;
+  }
+  return @out;
+}
+sub cfg_inside {   # why, when the path is protected or is a folder that holds a settings file or the code-guard folder
+  my $r = shift; my $why = protected_target($r); return $why if $why;
+  return undef unless defined $r && length $r && $r ne '/';
+  my $lr = fc $r;
+  for my $h (uniq(grep { length } ($ENV{HOME} // '', real_path($ENV{HOME} // '', '/') // ''))) { return 'a folder that holds your user settings' if index(fc("$h/.claude/settings.json"), "$lr/") == 0 }
+  for my $g (guard_dirs()) { return 'a folder that holds the code-guard folder' if index(fc $g, "$lr/") == 0 }
+  for my $rt (uniq($O{root}, real_path($O{root}, '/') // $O{root})) {
+    my $lrt = fc $rt;
+    return "a folder that holds settings files under $O{root}" if index("$lrt/.claude", "$lr/") == 0 || $lr =~ m{^\Q$lrt\E/(?:[^/]+/)*\.claude$};
+  }
+  return undef;
+}
+
+sub cfg_inside_root { my $r = shift; return cfg_inside($r) // ((defined $r && $r eq '/') ? 'a folder that holds your user settings' : undef) }   # the root folder holds everything
+# ---------- the files code-guard reads in Claude Code's projects folder ----------
+# The approval (whose message a record is), the held grants (which launch an agent came from) and the workflow rules (whether a run still goes) read Claude Code's own files there: session transcripts,
+# agents' transcripts and sidecar files, workflow journals and run summaries. A write to one could make the guard misread them, so the writers cfg_hits knows (a redirect, tee, cp, mv, ln, rm, truncate,
+# touch, chmod, sed -i, perl -i, dd of=, curl -o, wget -O) and Write, Edit and NotebookEdit need the same approval there as for a settings file. Reading them is free, also from inline code: analysis
+# scripts read transcripts often. Other files there (memory/, tool-results/, files saved beside the run summaries) stay free to write. Not seen: inline code or a script run by name that writes, other
+# programs (find -delete, tar -x), PowerShell.
+sub gi_dirs {   # the projects folders, folded: ~/.claude/projects, $CLAUDE_CONFIG_DIR/projects and the projects folder of this session's transcript, each also as the kernel resolves it
+  my $tp = (ref $IN eq 'HASH' && defined $IN->{transcript_path} && !ref $IN->{transcript_path}) ? $IN->{transcript_path} : '';
+  my $key = join("\0", $ENV{HOME} // '', $ENV{CLAUDE_CONFIG_DIR} // '', $tp);
+  return @{$PT{gi}} if $PT{gi} && ($PT{gikey} // '') eq $key;
+  my @p;
+  push @p, "$ENV{HOME}/.claude/projects" if length($ENV{HOME} // '');
+  push @p, "$ENV{CLAUDE_CONFIG_DIR}/projects" if ($ENV{CLAUDE_CONFIG_DIR} // '') =~ m{^/};
+  push @p, "$1/projects" if $tp =~ m{^(/.*)/projects/[^/]+/(?:[^/]+\.jsonl|[^/]+/subagents/(?:workflows/[^/]+/)?[^/]+)\z};
+  my @all = uniq(grep { length && $_ ne '/' } map { my $x = fc $_; $x =~ s{^/system/volumes/data(?=/|$)}{}; $x =~ s{/+\z}{}; $x } map { ($_, real_path($_, '/') // ()) } @p);
+  $PT{gikey} = $key; $PT{gi} = \@all; return @all;
+}
+sub guard_input {   # why, when the absolute (resolved) path is a file code-guard reads in a projects folder, told by its place and name whether or not it exists yet
+  my $p = shift; return undef unless defined $p && length $p; my $lp = fc $p; $lp =~ s{^/system/volumes/data(?=/|$)}{};
+  for my $d (gi_dirs()) {
+    next unless index($lp, "$d/") == 0; my $rel = substr($lp, length($d) + 1);
+    return 'a session transcript that code-guard reads' if $rel =~ m{\A[^/]+/[^/]+\.jsonl\z};
+    return "an agent's transcript or sidecar file that code-guard reads" if $rel =~ m{\A[^/]+/[^/]+/subagents/agent-[^/]+\.(?:jsonl|meta\.json)\z};
+    return "a workflow's journal or agent file that code-guard reads" if $rel =~ m{\A[^/]+/[^/]+/subagents/workflows/[^/]+/(?:journal\.jsonl|agent-[^/]+\.(?:jsonl|meta\.json))\z};
+    return 'a workflow run summary that code-guard reads' if $rel =~ m{\A[^/]+/[^/]+/workflows/wf_[^/]+\.json\z};
+  }
+  return undef;
+}
+sub gi_could {   # 1 when a file guard_input names could lie under the (resolved) folder: a projects folder or one above it, a project folder, a session folder, its subagents and workflows folders, and subagents/workflows with its run folders. Any other folder in a projects folder (a result folder in workflows, tool-results) can't hold one, whatever its size
+  my $p = shift; return 0 unless defined $p && length $p; my $lp = fc $p; $lp =~ s{^/system/volumes/data(?=/|$)}{}; $lp =~ s{/+\z}{};
+  for my $d (gi_dirs()) {
+    return 1 if !length $lp || $lp eq $d || index("$d/", "$lp/") == 0;
+    next unless index($lp, "$d/") == 0;
+    my @c = split m{/}, substr($lp, length($d) + 1);
+    return 1 if @c <= 2 || (@c == 3 && $c[2] =~ /\A(?:subagents|workflows)\z/) || ((@c == 4 || @c == 5) && $c[2] eq 'subagents' && $c[3] eq 'workflows');
+  }
+  return 0;
+}
+sub gi_walk {   # calls $f on each file path below the folder (bytes), breadth first, 5 levels and 4000 entries at most, and goes into a folder only when $keep says a file code-guard reads could lie under it; returns what $f returns first, 'too many' past the cap, else undef
+  my ($dir, $f, $keep) = @_; my @q = ([$dir, 0]); my $budget = 4000;
+  while (my $x = shift @q) {
+    my ($d, $dep) = @$x; opendir(my $dh, $d) or next; my @e = grep { $_ ne '.' && $_ ne '..' } readdir $dh; closedir $dh;
+    for my $e (@e) {
+      return 'too many' if --$budget < 0;
+      my $p = "$d/$e"; my @s = lstat($p) or next;
+      if (-d _) { push @q, [$p, $dep + 1] if $dep < 5 && (!$keep || $keep->($p)); next }
+      my $r = $f->($p); return $r if defined $r;
+    }
+  }
+  return undef;
+}
+sub gi_folder {   # why, when the absolute (resolved) path is a projects folder, a folder above one, or a folder in one that holds a file code-guard reads
+  my $p = shift; return undef unless defined $p && length $p; my $lp = fc $p; $lp =~ s{^/system/volumes/data(?=/|$)}{}; $lp =~ s{/+\z}{};
+  for my $d (gi_dirs()) {
+    return 'a folder that holds the session transcripts code-guard reads' if !length $lp || $lp eq $d || index("$d/", "$lp/") == 0;
+    next unless index($lp, "$d/") == 0;
+    return undef unless gi_could($p);   # a folder where no such file can lie: not walked, whatever its size
+    (my $b = $p) =~ s{/+\z}{}; utf8::encode($b); next unless -d $b;
+    my $r = gi_walk($b, sub { my $x = shift; utf8::decode($x); return guard_input($x) ? 1 : undef }, sub { my $x = shift; utf8::decode($x); return gi_could($x) });
+    return defined $r ? ($r eq 'too many' ? 'a folder in the projects folder with too many files to look through (it may hold files code-guard reads)' : 'a folder that holds files code-guard reads') : undef;
+  }
+  return undef;
+}
+sub gi_hit {   # why, when a write to the (resolved) path would change a file code-guard reads; $inside: a folder that holds one counts too; a path with * ? [ in it is also matched on disk (2000 names at most)
+  my ($r, $inside) = @_;
+  my $why = guard_input($r) // ($inside ? gi_folder($r) : undef); return $why if $why;
+  return undef unless $r =~ /[*?\[]/;
+  my $g = $r; utf8::encode($g); my $n = 0;
+  for my $m (bglob($g)) { last if ++$n > 2000; utf8::decode($m); $why = guard_input($m) // ($inside ? gi_folder($m) : undef); return $why if $why }
+  return undef;
+}
+sub gi_copy_in {   # why, when a folder copied or moved whole to $dest would put a file code-guard reads in a projects folder: each file under it is looked at where it would land (into DEST/NAME, or into DEST itself)
+  my ($src, $dest) = @_; return undef unless defined $src && defined $dest && length $src && length $dest;
+  my $ld = fc $dest; $ld =~ s{^/system/volumes/data(?=/|$)}{}; $ld =~ s{/+\z}{};
+  return undef unless grep { index("$ld/", "$_/") == 0 || index("$_/", "$ld/") == 0 } gi_dirs();   # only a destination in a projects folder, or above one
+  (my $s = $src) =~ s{/+\z}{}; my $bs = $s; utf8::encode($bs); return undef unless length $s && -d $bs;
+  my $bn = basename1($s); (my $dd = $dest) =~ s{/+\z}{};
+  return undef unless gi_could("$dd/$bn") || gi_could($dd);   # it lands where no such file can lie (a result folder in workflows, say): not walked, whatever its size
+  my $r = gi_walk($bs, sub { my $x = shift; utf8::decode($x); my $rel = substr($x, length($s) + 1); for my $t ("$dd/$bn/$rel", "$dd/$rel") { my $w = guard_input($t); return $w if $w } return undef },
+    sub { my $x = shift; utf8::decode($x); my $rel = substr($x, length($s) + 1); return gi_could("$dd/$bn/$rel") || gi_could("$dd/$rel") });
+  return (defined $r && $r eq 'too many') ? 'a folder with too many files to look through, copied into the projects folder (it may hold files code-guard reads)' : $r;
+}
+
+sub cfg_paren_end {   # index of the ) that closes the ( at $pos, skipping quotes and escapes; at most 20000 characters are read. The text is read in place ($_[0]): a copy of a long text for every call made the lexer quadratic
+  my $pos = $_[1]; my $n = length $_[0]; my $lim = $pos + 20000 < $n ? $pos + 20000 : $n; my $d = 0;
+  for (my $k = $pos; $k < $lim; $k++) {
+    my $c = substr($_[0], $k, 1);
+    if ($c eq '\\') { $k++; next }
+    if ($c eq "'") { my $j = index($_[0], "'", $k + 1); return $lim if $j < 0 || $j >= $lim; $k = $j; next }
+    if ($c eq '"') { my $j = $k + 1; while ($j < $lim && substr($_[0], $j, 1) ne '"') { $j += substr($_[0], $j, 1) eq '\\' ? 2 : 1 } $k = $j; next }
+    if ($c eq '(') { $d++ } elsif ($c eq ')') { $d--; return $k if $d <= 0 }
+  }
+  return $lim;
+}sub cfg_bt_end {   # index of the backtick that closes the one at $pos (the text is read in place)
+  my $pos = $_[1]; my $n = length $_[0]; my $lim = $pos + 20000 < $n ? $pos + 20000 : $n;
+  for (my $k = $pos + 1; $k < $lim; $k++) { my $c = substr($_[0], $k, 1); if ($c eq '\\') { $k++; next } return $k if $c eq "\x60" }
+  return $lim;
+}sub cfg_body_subs {   # bodies of the command substitutions that run inside an unquoted here-document
+  my $t = shift // ''; my @b; my ($n, $k) = (length $t, 0);
+  while ($k < $n && @b < 200) {
+    my $c = substr($t, $k, 1);
+    if ($c eq '\\') { $k += 2; next }
+    if ($c eq '$' && substr($t, $k + 1, 1) eq '(') { my $e = cfg_paren_end($t, $k + 1); push @b, substr($t, $k + 2, $e - $k - 2); $k = $e + 1; next }
+    if ($c eq "\x60") { my $e = cfg_bt_end($t, $k); push @b, substr($t, $k + 1, $e - $k - 1); $k = $e + 1; next }
+    $k++;
+  }
+  return @b;
+}
+sub cfg_lex {   # a small sh lexer for the settings check: simple commands with their words (quotes removed), redirection targets and heredoc bodies. A command substitution stays in its word as written; its body is lexed as commands whose {outer} is the command it sits in. Only space, tab and newline separate words (as in zsh).
+  my ($s, $depth) = @_; $s //= ''; $depth //= 0; my $n = length $s; my $i = 0; my @cmds; my $new = sub { return +{w => [], r => [], here => '', in => [], rw => [], hs => '', subs => [], ub => [], gl => {}} }; my $cur = $new->(); my ($hb_nl, $hb_next);
+  my $gid = 0;
+  my $wgl = 0;   # set by word(): 1 when the word has an unquoted wildcard or brace, or anything that expands ($NAME, a substitution)
+  my @stack;   # open ( ) groups: the command each process substitution sits in, or undef for a plain subshell
+  my $flush = sub {
+    if (@{$cur->{w}} || @{$cur->{r}} || @{$cur->{in}} || @{$cur->{rw}} || length $cur->{here} || length $cur->{hs} || @{$cur->{subs}} || @{$cur->{ub}}) {
+      if (@stack) { $cur->{outer} = $stack[-1]{outer}; $cur->{grp} = $stack[-1]{id}; $cur->{psub} = 1 if $stack[-1]{ps} } my $c0 = $cur; push @cmds, $c0;
+      for my $body (@{$c0->{ub}}) { for my $sc (@{cfg_lex($body, $depth + 1)}) { $sc->{outer} //= $c0; push @cmds, $sc } }
+    }
+    $cur = $new->();
+  };
+  my $take = sub {   # the body of a command substitution, lexed when the command that holds it is complete
+    my $body = shift;
+    if ($depth >= 4) { cfg_cap('command substitutions nested more than 4 deep', 1); return }
+    if (++$CFG_FLAG{nsub} > 300) { cfg_cap('more than 300 command substitutions', 1); return }
+    push @{$cur->{ub}}, $body;
+  };
+  my $sub = sub {   # a $( ) or $(( )) that starts at $pos: its text as written, and the index after it
+    my $pos = shift; my $lim = $pos + 1 + 20000 < $n ? $pos + 1 + 20000 : $n; my $e = cfg_paren_end($s, $pos + 1);
+    my $closed = ($e < $lim && substr($s, $e, 1) eq ')') ? 1 : 0;
+    cfg_cap('a $( ) longer than 20000 characters', 1) if !$closed && $lim < $n;   # not closed before the end of the text: the rest is its body; cut at the limit: the rest is not read
+    $wgl = 1;
+    my ($bend, $next) = $closed ? ($e, $e + 1) : ($lim, $lim);
+    my $body = substr($s, $pos + 2, $bend - $pos - 2);
+    if ($closed && substr($s, $pos + 2, 1) eq '(' && $e - 1 > $pos + 2 && substr($s, $e - 1, 1) eq ')') { $take->($_) for cfg_body_subs(substr($s, $pos + 3, $e - $pos - 4)) }   # $(( arithmetic )): only substitutions inside it run
+    else { $take->($body) }
+    my $raw = substr($s, $pos, $next - $pos); $CFG_LIVE{$raw} = 1 if $closed;
+    return ($raw, $next);
+  };
+  my $bt = sub {   # a backtick pair that starts at $pos
+    my $pos = shift; my $lim = $pos + 20000 < $n ? $pos + 20000 : $n; my $e = cfg_bt_end($s, $pos);
+    my $closed = ($e < $lim && substr($s, $e, 1) eq "\x60") ? 1 : 0;
+    cfg_cap('a backtick pair longer than 20000 characters', 1) if !$closed && $lim < $n;
+    $wgl = 1;
+    my ($bend, $next) = $closed ? ($e, $e + 1) : ($lim, $lim);
+    $take->(substr($s, $pos + 1, $bend - $pos - 1));
+    my $raw = substr($s, $pos, $next - $pos); $CFG_LIVE{$raw} = 1 if $closed;
+    return ($raw, $next);
+  };
+  my $word = sub {
+    $i++ while $i < $n && substr($s, $i, 1) =~ /[ \t]/;
+    my ($t, $any) = ('', 0); $wgl = 0;
+    while ($i < $n) {
+      my $c = substr($s, $i, 1);
+      if ($c eq '$' && substr($s, $i + 1, 1) eq "'") { my $j = $i + 2; while ($j < $n && substr($s, $j, 1) ne "'") { $j += substr($s, $j, 1) eq '\\' ? 2 : 1 } $j = $n if $j > $n; $t .= ansi_c(substr($s, $i + 2, $j - $i - 2)); $i = $j + 1; $any = 1; next }   # $'...' (ANSI-C quoting)
+      if ($c eq "'") { my $j = index($s, "'", $i + 1); $j = $n if $j < 0; $t .= substr($s, $i + 1, $j - $i - 1); $i = $j + 1; $any = 1; next }
+      if ($c eq '"') {
+        my $j = $i + 1;
+        while ($j < $n && substr($s, $j, 1) ne '"') {
+          my $d = substr($s, $j, 1);
+          if ($d eq '\\' && $j + 1 < $n) { my $e = substr($s, $j + 1, 1); $t .= $e unless $e eq "\n"; $j += 2; next }   # a backslash before a newline is a line continuation
+          if ($d eq '$' && substr($s, $j + 1, 1) eq '(') { my ($raw, $nj) = $sub->($j); $t .= $raw; $j = $nj; next }
+          $wgl = 1 if $d eq '$';   # a live $( ) inside double quotes: kept in the word as written, its body lexed as commands of its own
+          if ($d eq "\x60") { my ($raw, $nj) = $bt->($j); $t .= $raw; $j = $nj; next }
+          $t .= $d; $j++;
+        }
+        $i = $j + 1; $any = 1; next;
+      }
+      if ($c eq '\\' && $i + 1 < $n) { $t .= substr($s, $i + 1, 1) unless substr($s, $i + 1, 1) eq "\n"; $i += 2; $any = 1; next }
+      if ($c eq '$' && substr($s, $i + 1, 1) eq '(') { my ($raw, $nj) = $sub->($i); $t .= $raw; $i = $nj; $any = 1; next }
+      if ($c eq "\x60") { my ($raw, $nj) = $bt->($i); $t .= $raw; $i = $nj; $any = 1; next }
+      if ($c eq '(' && $any && $t !~ /=$/ && substr($s, $i + 1, 1) ne ')') {   # a glob group glued to the word, (a|b) or the qualifier (D): kept in the word
+        my $e = index($s, ')', $i + 1);
+        if ($e > $i && $e - $i < 200 && substr($s, $i + 1, $e - $i - 1) !~ /[\s;&<>()\x60\$]/) { $t .= substr($s, $i, $e - $i + 1); $i = $e + 1; $wgl = 1; next }
+      }
+      last if $c =~ /[ \t\n;&|()<>]/;
+      $wgl = 1 if $c =~ /[*?\[{\$]/;
+      $t .= $c; $i++; $any = 1;
+    }
+    return $any ? $t : undef;
+  };
+  while ($i < $n) {
+    my $c = substr($s, $i, 1);
+    if ($c eq "\n") { $flush->(); if (defined $hb_nl && $i == $hb_nl) { $i = $hb_next; undef $hb_nl; undef $hb_next; next } $i++; next }
+    if ($c eq ' ' || $c eq "\t") { $i++; next }
+    if ($c eq '#') { my $j = index($s, "\n", $i); $i = $j < 0 ? $n : $j; next }
+    if (substr($s, $i, 3) eq '<<<') { $i += 3; my $hs = $word->(); $cur->{hs} .= "$hs\n" if defined $hs; next }
+    if (substr($s, $i, 2) eq '<<') {
+      $i += 2; my $strip = 0; if (substr($s, $i, 1) eq '-') { $strip = 1; $i++ }
+      $i++ while $i < $n && substr($s, $i, 1) =~ /[ \t]/; my $d0 = $i; my $d = $word->() // ''; my $dq = substr($s, $d0, $i - $d0) =~ /['"\\]/ ? 1 : 0;   # a quoted delimiter makes the body plain text
+      my $nl = defined $hb_nl ? $hb_nl : index($s, "\n", $i); next if $nl < 0;
+      my $p = defined $hb_next ? $hb_next : $nl + 1; my $body = '';
+      while ($p < $n) { my $e = index($s, "\n", $p); $e = $n if $e < 0; my $l = substr($s, $p, $e - $p); $p = $e + 1; my $cmp = $l; $cmp =~ s/^\t+// if $strip; last if $cmp eq $d; $body .= "$l\n" }
+      ($hb_nl, $hb_next) = ($nl, $p > $n ? $n : $p); $cur->{here} .= $body;
+      unless ($dq) { my @b = cfg_body_subs($body); if (@b) { if (($CFG_FLAG{nsub} += @b) > 300) { cfg_cap('more than 300 command substitutions', 1) } else { push @{$cur->{subs}}, @b } } }
+      next;
+    }
+    if ($c eq '>' || ($c eq '&' && substr($s, $i + 1, 1) eq '>')) {
+      $i++ if $c eq '&'; $i++; $i++ if $i < $n && substr($s, $i, 1) eq '>';
+      my $dup = 0; if ($i < $n && substr($s, $i, 1) eq '&') { if (substr($s, $i + 1, 1) =~ /[!|]/) { $i++ } else { $i++; $dup = 1 } }   # >& is a duplicate of a descriptor; >&! and >&| (zsh) write a file
+      $i++ if $i < $n && substr($s, $i, 1) =~ /[|!]/;   # >| >! >>| >>! (zsh: write over an existing file)
+      my $t = $word->(); $cur->{gl}{$t} = 1 if defined $t && $wgl; push @{$cur->{r}}, $t if defined $t && !($dup && $t =~ /^(?:\d+|-)$/); next;
+    }
+    if ($c eq '<') { $i++; my $rwr = ($i < $n && substr($s, $i, 1) eq '>') ? 1 : 0; $i++ if $i < $n && substr($s, $i, 1) =~ /[&>]/; my $t = $word->(); $cur->{gl}{$t} = 1 if defined $t && $wgl; push @{$cur->{$rwr ? 'rw' : 'in'}}, $t if defined $t; next }   # < file and <> file are kept for the known-readers pass
+    if ($c eq '(' && substr($s, $i + 1, 1) eq '(') {   # ((arithmetic)): not a command; substitutions inside it still run
+      my $e = cfg_paren_end($s, $i);
+      if ($e < $n && substr($s, $e, 1) eq ')' && $e - 1 > $i + 1 && substr($s, $e - 1, 1) eq ')') { $take->($_) for cfg_body_subs(substr($s, $i + 2, $e - $i - 3)); $i = $e + 1; next }
+    }
+    if ($c =~ /[&|()]/ && @{$cur->{w}} && $cur->{w}[0] eq '[[' && !grep { $_ eq ']]' } @{$cur->{w}}) { my $op = ($c =~ /[&|]/ && substr($s, $i + 1, 1) eq $c) ? $c x 2 : $c; push @{$cur->{w}}, $op; $i += length $op; next }   # inside [[ ]]: && || ( ) are test operators, not command separators
+    if ($c =~ /[;&|()]/) {
+      my $outer = $cur; $outer->{pipe} = 1 if $c eq '|' && substr($s, $i + 1, 1) ne '|' && ($i == 0 || substr($s, $i - 1, 1) ne '|');   # a real pipe, not ||
+      $flush->();
+      if ($c eq '(') { my $pc = $i > 0 ? substr($s, $i - 1, 1) : ''; my $eqps = ($pc eq '=' && ($i < 2 || substr($s, $i - 2, 1) =~ /[ \t\n;&|(]/)) ? 1 : 0; push @stack, {outer => (($pc =~ /^[\$<>]$/ || $eqps) ? $outer : undef), ps => (($pc eq '<' || $eqps) ? 1 : 0), id => ++$gid} }   # <( ) =( ) hand the output to the command as a file, >( ) takes its input   # <( ) >( ) and zsh =( ) feed or take what the command prints
+      elsif ($c eq ')') { pop @stack if @stack }
+      $i++; next;
+    }
+    my $wd = $word->(); if (!defined $wd) { $i++; next }
+    next if $wd =~ /^\d+$/ && $i < $n && substr($s, $i, 1) =~ /[<>]/;
+    $cur->{gl}{$wd} = 1 if $wgl;
+    push @{$cur->{w}}, $wd;
+  }
+  $flush->();
+  return \@cmds;
+}
+sub cfg_installer {   # code-guard's own install.sh, uninstall.sh or merge-settings.py run against Claude Code settings or the code-guard folder
+  my ($p, $cwd, $args) = @_; return () unless defined $p && length $p;
+  my $bn = basename1($p); return () unless $bn =~ /^(?:install\.sh|uninstall\.sh|merge-settings\.py)$/;
+  my @a = @{$args || []};
+  my $r = real_path(cfg_expand($p), $cwd) // return (); (my $dir = $r) =~ s{/[^/]*$}{};
+  return () unless -e "$dir/code-guard.pl" || -e "$dir/code-guard-main.pl";
+  my $h = $ENV{HOME} // ''; my ($st, $dest, $dry) = ("$h/.claude/settings.json", "$h/.claude/code-guard", 0);
+  # One walk with the script's own grammar: install.sh takes --settings, --dest and --root, uninstall.sh --settings and --dest, each with the next word as its value even when that word is --dry-run or another option.
+  # --dry-run is the flag only where no option takes it. uninstall.sh and merge-settings.py (which reads --dry-run anywhere) then only print; install.sh still copies its files into --dest and runs the self-test there, so only --dest is judged.
+  my %val = map { $_ => 1 } ($bn eq 'install.sh' ? qw(--settings --dest --root) : qw(--settings --dest));
+  for (my $k = 0; $k < @a; $k++) {
+    my $x = $a[$k];
+    if ($bn ne 'merge-settings.py' && $val{$x}) { if (defined $a[$k + 1]) { if ($x eq '--settings') { $st = $a[$k + 1] } elsif ($x eq '--dest') { $dest = $a[$k + 1] } } $k++ }
+    elsif ($x =~ /^--(settings|dest)=(.*)$/s) { if ($1 eq 'settings') { $st = $2 } else { $dest = $2 } }
+    elsif ($x eq '--dry-run') { $dry = 1 }
+  }
+  if ($bn eq 'merge-settings.py') { my @pos = grep { !/^-/ } @a; $st = $pos[1] if @pos >= 2; undef $dest }
+  return () if $dry && $bn ne 'install.sh';
+  for my $t ($dry ? ($dest) : ($st, defined $dest ? ($dest) : ())) { my $tr = real_path(cfg_expand($t), $cwd) // next; my $why = protected_target($tr) or next; return (["the code-guard installer, which would change $why", $r, 'run']) }
+  return ();
+}
+sub cfg_hookfree {   # how a claude command would start without these hooks, or undef
+  my ($a, $env, $cfgdir, $cmd, $cwd) = @_;
+  return 'with CLAUDE_CONFIG_DIR set' if exists $env->{CLAUDE_CONFIG_DIR} || $cfgdir;
+  for my $v (sort keys %$env) { return "with $v changed" if $v =~ /^(?:HOME|PATH|PERL5OPT|PERL5LIB|PERLLIB|PERL5DB|XDG_CONFIG_HOME|CLAUDE_PROJECT_DIR|DYLD_\w+|LD_\w+)$/ }
+  for (my $k = 0; $k < @$a; $k++) {
+    my $x = $a->[$k];
+    return '--bare' if $x eq '--bare';
+    if ($x =~ /^--setting-sources(?:=(.*))?$/s) { my $v = defined $1 ? $1 : ($a->[$k + 1] // ''); return "--setting-sources $v" unless $v =~ /\buser\b/ }
+    if ($x =~ /^--settings(?:=(.*))?$/s) {
+      my $v = defined $1 ? $1 : ($a->[$k + 1] // ''); my $txt = $v;
+      if ($v !~ /^\s*\{/) { my $f = real_path(cfg_expand($v), $cwd); if (defined $f && -f $f && -s _ < 1_048_576 && open my $fh, '<', $f) { local $/; $txt = <$fh> // ''; close $fh } else { $txt = $cmd } }   # a file the same command writes: judge by the command text
+      return '--settings with disableAllHooks' if $txt =~ /disableAllHooks["']?\s*:\s*true/;
+    }
+  }
+  return undef;
+}
+my %CFG_KEYWORD = map { $_ => 1 } qw(if then else elif fi while until do done in esac { } ! time coproc ]]);
+sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of the installer, or Claude Code start without these hooks
+  my ($cmd, $cwd, $depth) = @_; $depth //= 0; return () if $depth > 4 || !defined $cmd || !length $cmd;
+  my $cmds = cfg_lex($cmd); my (@hits, %vars, %seen);
+  for my $c (@$cmds) {   # values the command assigns anywhere, for $NAME in later words
+    my @w = @{$c->{w}}; shift @w while @w && ($w[0] =~ /^(?:export|local|declare|readonly|typeset)$/ || $CFG_KEYWORD{$w[0]}); shift @w while @w && $w[0] =~ /^-/;
+    if (@w >= 3 && $w[0] eq 'for' && $w[2] eq 'in') { for my $v (@w[3 .. $#w]) { push @{$vars{$w[1]}}, $v unless $seen{"$w[1]\0$v"}++ } next }
+    for my $x (@w) { last unless $x =~ /^([A-Za-z_]\w*)=(.*)$/s; my ($n, $v) = ($1, $2); $v =~ s/\$\{?\Q$n\E\b\}?//g; push @{$vars{$n}}, $v unless $seen{"$n\0$v"}++ }
+  }
+  my ($cw, %scw, @dstk) = ($cwd);   # follows cd, pushd and popd; a ( ) group or a substitution has a folder of its own
+  my $cur = $cwd;   # the folder the command being looked at runs in
+  my $chk = sub {
+    my ($p, $inside) = @_; return unless defined $p && length $p && $p !~ /^-/;
+    for my $q (cfg_subst($p, \%vars, $cur)) {
+      my $qe = cfg_expand($q); my $r = real_path($qe, $cur, ($CFG_NOFINAL && $qe !~ m{/$}) ? 1 : 0) // next; my $why = $inside ? cfg_inside($r) : protected_target($r);
+      $why //= gi_hit($r, $inside);   # a file code-guard reads in the projects folder (for a remover, also a folder that holds one)
+      if ($why) { push @hits, [$why, $r, 'change']; return }
+    }
+  };
+  my $cfgdir = $cmd =~ /\bCLAUDE_CONFIG_DIR=/ ? 1 : 0;
+  for my $c (@$cmds) {
+    { my $sk = ($c->{outer} ? "$c->{outer}" : '') . '|' . ($c->{grp} // 0); $cur = $sk ne '|0' ? ($scw{$sk} //= $cw) : $cw; }
+    $chk->($_) for @{$c->{r}};
+    my @w = @{$c->{w}}; my %env;
+    for (1 .. 4) {   # keywords, NAME=value prefixes and wrapper programs (and xargs) in front of the command
+      my ($w2, $en2, $ev2) = cfg_unwrap(@w); @w = @$w2; $env{$en2->[$_]} = $ev2->[$_] for 0 .. $#$en2;
+      last unless @w && basename1($w[0]) eq 'xargs';
+      shift @w; while (@w && $w[0] =~ /^-/) { my $o = shift @w; shift @w if $o =~ /^-[IEdLnPsaJ]$/ && @w }
+    }
+    next unless @w;
+    if ($w[0] =~ /^\$/) { my @sv = cfg_subst($w[0], \%vars, $cur); my ($bad) = grep { my $bb = basename1($_); $CFG_DESTRUCT{$bb} || $CFG_COPY{$bb} || $bb =~ /^(?:tee|sponge|dd|curl|wget|sed|gsed|bash|sh|zsh|eval|claude)$/ } @sv; $w[0] = defined $bad ? $bad : $sv[0] }
+    my $b = basename1($w[0]); my @a = @w[1 .. $#w];
+    if ($b eq 'cd' || $b eq 'pushd' || $b eq 'popd') { my $r = cfg_cd($b, \@a, $cur, \%vars, \@dstk); if (defined $r) { $vars{OLDPWD} = [$cur]; $vars{PWD} = [$r]; my $sk = ($c->{outer} ? "$c->{outer}" : '') . '|' . ($c->{grp} // 0); if ($sk ne '|0') { $scw{$sk} = $r } else { $cw = $r } } next }
+    if ($b =~ /^(?:bash|sh|zsh|dash|ksh)$/) {
+      my $inline = 0;
+      for my $k (0 .. $#a) { if ($a[$k] =~ /^-[a-zA-Z]*c[a-zA-Z]*$/ && defined $a[$k + 1]) { push @hits, cfg_hits($a[$k + 1], $cur, $depth + 1); $inline = 1; last } }
+      push @hits, cfg_hits($c->{here}, $cur, $depth + 1) if length $c->{here};
+      if (!$inline) {
+        my ($si) = grep { $a[$_] !~ /^-/ } 0 .. $#a; push @hits, cfg_installer($a[$si], $cur, [@a[$si + 1 .. $#a]]) if defined $si;
+        if (!defined $si || grep { $_ eq '-s' } @a) { for my $x (map { (@{$_->{w}}, @{$_->{in} || []}) } @$cmds) { push @hits, cfg_installer($x, $cur, \@a) } }   # the installer fed to the shell through its standard input
+      }
+      next;
+    }
+    if (($b eq 'source' || $b eq '.') && @a) { push @hits, cfg_installer($a[0], $cur, [@a[1 .. $#a]]); next }
+    if ($b eq 'eval') { push @hits, cfg_hits(join(' ', @a), $cur, $depth + 1); next }
+    if ($b eq 'claude' || $b eq 'claude-code' || $w[0] =~ m{/claude/versions/[^/]+$} || ($b =~ /^(?:npx|bunx|pnpx)$/ && grep { /claude-code/ } @a)) {
+      { my @op = grep { !/^-/ } @a; if (@op >= 2 && (($op[0] =~ /^plugins?$/ && $op[1] =~ /^(?:enable|disable|install|uninstall|remove|update|marketplace)$/) || ($op[0] eq 'config' && $op[1] =~ /^(?:set|add|remove|delete)$/))) { push @hits, ['Claude Code settings (this command edits them)', "claude $op[0] $op[1]", 'change'] } }
+      my $hf = cfg_hookfree(\@a, \%env, $cfgdir, $cmd, $cur); push @hits, ['a Claude Code session without these hooks', "claude $hf", 'start'] if $hf; next;
+    }
+    if ($b ne 'claude' && $b !~ /^(?:echo|printf|grep|egrep|fgrep|rg|cat|git|gh|sed|awk|head|tail|less|more|jq|wc|ls|find|which|man|type|test|tr|cut|sort|uniq|diff|tee|sponge)$/) { my $hft = cfg_hookfree_text(join(' ', @a, cfg_code_args($b, \@a))); push @hits, ['a Claude Code session without these hooks', "claude $hft", 'start'] if $hft }   # claude started by another program, in a terminal multiplexer or from inline code
+    if (($b eq 'launchctl' && grep { $_ eq 'CLAUDE_CONFIG_DIR' } @a) || (@{$c->{r}} && grep { /CLAUDE_CONFIG_DIR\s*=/ } @w)) { push @hits, ['a Claude Code session without these hooks', 'CLAUDE_CONFIG_DIR set for later sessions', 'start'] }
+    push @hits, cfg_installer($w[0], $cur, \@a);
+    if ($b eq 'tee' || $b eq 'sponge') { $chk->($_) for grep { !/^-/ } @a; next }
+    if ($CFG_DESTRUCT{$b}) { local $CFG_NOFINAL = ($b eq 'rm' || $b eq 'unlink') ? 1 : 0; my $end = 0; for (@a) { if (!$end && $_ eq '--') { $end = 1; next } $chk->(/^-/ ? "./$_" : $_, 1) if $end || !/^-/ } next }   # after --, a name that starts with a dash is a name (the folders in ~/.claude/projects do)
+    if ($CFG_COPY{$b}) {
+      my (@p, $tdir, $end); for (my $k = 0; $k < @a; $k++) { my $x = $a[$k]; if ($end) { push @p, ($x =~ /^-/ ? "./$x" : $x); next } if ($x eq '--') { $end = 1; next } if ($x eq '-t' || $x eq '--target-directory') { $tdir = $a[++$k]; next } if ($x =~ /^--target-directory=(.*)$/s) { $tdir = $1; next } next if $x =~ /^-/; push @p, $x }   # after --, a name that starts with a dash is a name
+      my @dest = defined $tdir ? ($tdir) : @p >= 2 ? ($p[-1]) : ($b eq 'ln' && @p == 1) ? ('.') : ();
+      my @src = defined $tdir ? @p : @p >= 2 ? @p[0 .. $#p - 1] : @p;
+      my $rec = grep { /^-[a-zA-Z]*[rRa]/ || /^--(?:recursive|archive)$/ } @a;   # a folder copied whole can carry a settings file with it
+      for my $d (@dest) { $chk->($d); for my $sp (@src) { my $bn = basename1($sp); $chk->("$d/$bn", $rec) if length $bn } }
+      if (($rec || $b eq 'mv' || $b eq 'ditto') && !@hits) {   # a folder copied or moved whole: the files in it that would land on a file code-guard reads
+        for my $d (@dest) { my $rd = real_path(cfg_expand($d), $cur) // next; for my $sp (@src) { my $rs = real_path(cfg_expand($sp), $cur) // next; my $why = gi_copy_in($rs, $rd); if ($why) { push @hits, [$why, "$rs -> $rd", 'change']; last } } last if @hits }
+      }
+      if ($b eq 'mv') { $chk->($_, 1) for @src }
+      next;
+    }
+    if ($b eq 'dd') { for (@a) { $chk->($1) if /^of=(.*)$/s } next }
+    if ($b eq 'curl') { for (my $k = 0; $k < @a; $k++) { if ($a[$k] =~ /^-[a-zA-Z]*o$|^--output$/) { $chk->($a[$k + 1]) } elsif ($a[$k] =~ /^--output=(.*)$/s) { $chk->($1) } } next }
+    if ($b eq 'wget') { for (my $k = 0; $k < @a; $k++) { if ($a[$k] eq '-O') { $chk->($a[$k + 1]) } elsif ($a[$k] =~ /^--output-document=(.*)$/s || $a[$k] =~ /^-O(.+)$/s) { $chk->($1) } } next }
+    if ($b =~ /^g?sed$/) { if (grep { /^-[a-zA-Z]*i|^--in-place/ } @a) { $chk->($_) for grep { !/^-/ } @a } next }
+    (my $ib = $b) =~ s/^(python)[\d.]*$/$1/;
+    if (my $cf = $CFG_CODEFLAG{$ib}) {
+      $chk->($_) for ($ib =~ /^(?:perl|ruby)$/ && grep { /^-(?![MmIdDCxV])[a-zA-Z0-9]*i/ } @a) ? (grep { !/^-/ } @a) : ();   # -i, -pi, -i.bak; not -Mstrict or -Ilib
+      my @ci = grep { $a[$_] =~ $cf } 0 .. $#a;
+      my $code = join("\n", (map { $a[$_ + 1] // '' } @ci), $c->{here});
+      if (length $code && $code =~ $CFG_WRITE_CODE) { $chk->($_) for $code =~ /$CFG_PATH_IN_CODE/g }
+      if (!@ci) { my ($si) = grep { $a[$_] !~ /^-/ } 0 .. $#a; push @hits, cfg_installer($a[$si], $cur, [@a[$si + 1 .. $#a]]) if defined $si }
+      next;
+    }
+  }
+  return @hits;
+}
+# ---------- known readers: a command that names a protected path passes only if it can't change it ----------
+# Rule: every simple command in the line that names a settings file, the code-guard folder or a managed settings location (in a word, a redirect,
+# a here-document or here-string, inline code, or a command substitution) must be a known reader, a builtin that only prints or sets shell state,
+# or a cp that only copies the file out. Anything else (interpreters, wrappers, ln, chmod, rsync, unknown tools) counts as a change.
+my %CFG_READER = map { $_ => 1 } qw(cat tac head tail less more grep egrep fgrep rg jq wc shasum sha1sum sha224sum sha256sum sha384sum sha512sum md5 md5sum cksum
+  stat ls file diff cmp test [ [[ readlink realpath basename dirname du nl od hexdump strings cut tr column fold rev sort uniq xxd find date
+  tree df plutil which whereis sed gsed awk gawk mawk nawk comm);
+my %CFG_GIT_RO = map { $_ => 1 } qw(ls-files status log show diff rev-parse rev-list ls-tree cat-file show-ref for-each-ref describe shortlog blame grep check-ignore merge-base name-rev diff-tree diff-files diff-index count-objects add);
+sub cfg_git_ok {   # git with a read-only subcommand and no option that runs a program or writes a file; the repository's own configuration (core.fsmonitor, diff.external, aliases) is not read
+  my @a = @{$_[0]};
+  while (@a) {
+    my $x = $a[0];
+    if ($x eq '-C' || $x eq '--git-dir' || $x eq '--work-tree') { return 0 unless @a >= 2; splice @a, 0, 2; next }
+    if ($x eq '-c') { return 0 unless @a >= 2 && $a[1] =~ /^(?:color\.[\w.-]+|core\.(?:quotepath|abbrev|precomposeunicode|pager=cat)|log\.[\w-]+|diff\.(?:renames|algorithm|context)|safe\.directory|pager\.[\w-]+)(?:=|$)/i && $a[1] !~ /^core\.pager=(?!cat$)/i; splice @a, 0, 2; next }
+    if ($x =~ /^-C./ || $x =~ /^--(?:git-dir|work-tree)=/ || $x =~ /^(?:--no-optional-locks|--no-pager|-P|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs)$/) { shift @a; next }
+    last;
+  }
+  return 0 unless @a; my $sub = shift @a;
+  return 0 unless $CFG_GIT_RO{$sub};
+  return 0 if grep { /^(?:--output(?:=|$)|--ext-diff$|--textconv$|-O|--open-files-in-pager|--paginate$|--exec-path|--config-env)/ } @a;
+  return 1;
+}
+my %CFG_PLAIN = map { $_ => 1 } qw(echo printf true false : pwd cd pushd popd export unset set shift read declare local readonly typeset return exit break continue wait sleep type command);
+my %CFG_SHELLS = map { $_ => 1 } qw(sh bash zsh dash ksh mksh fish csh tcsh);
+my %CFG_INTERP = map { $_ => 1 } qw(python python2 python3 pypy pypy3 node nodejs deno bun ruby perl php lua Rscript swift osascript tclsh groovy kotlin);
+my $CFG_SAFEDIR = qr{^(?:/bin|/usr/bin|/usr/local/bin|/opt/homebrew/bin|/sbin|/usr/sbin)/[^/]+$};
+my $CFG_DANGER_ENV = qr/^(?:PATH|LD_\w+|DYLD_\w+|BASH_ENV|ENV|LESSOPEN|LESSCLOSE|LESS|PAGER|MANPAGER|GIT_PAGER|RIPGREP_CONFIG_PATH|GREP_OPTIONS|SHELLOPTS|BASHOPTS|IFS|CDPATH|FPATH|PS4|PROMPT_COMMAND)$/;
+my $CFG_BENIGN_ENV = qr/^(?:LC_\w+|LANG|LANGUAGE|TZ|COLUMNS|LINES|TERM|NO_COLOR|CLICOLOR|CLICOLOR_FORCE|FORCE_COLOR|GREP_COLORS?|LSCOLORS|LS_COLORS|JQ_COLORS)$/;
+my $CFG_DANGER_TEXT = qr/(?<![\w])(?:LESSOPEN|LESSCLOSE|GIT_EXTERNAL_DIFF|GIT_CONFIG(?:_\w+)?|GIT_SSH(?:_COMMAND)?|GIT_ASKPASS|GIT_EDITOR|GIT_EXEC_PATH|GIT_DIR|GIT_WORK_TREE|DEVELOPER_DIR|PERL5LIB|PERL5OPT|PERLLIB|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|RUBYOPT|RUBYLIB|RIPGREP_CONFIG_PATH|BASH_ENV|BASH_FUNC_\w+|ZDOTDIR|DYLD_\w+|LD_PRELOAD|LD_LIBRARY_PATH|SHELLOPTS|PROMPT_COMMAND)(?![\w])/;   # names that change what a reader runs: any mention on the line counts (export, read, eval, a default assignment)
+sub cfg_path_safe {   # 1 when a PATH value only adds well-known system and package folders (or the old PATH)
+  my $v = shift // ''; my $h = $ENV{HOME} // '';
+  for my $d (split /:/, $v, -1) {
+    next if $d eq '' || $d =~ /^\$\{?PATH\}?$/; return 0 if $d =~ /[\$\x60]/;
+    (my $e = $d) =~ s{^~(?=/|$)}{$h};
+    return 0 unless $e =~ m{^(?:/opt/homebrew|/opt/local|/usr|/bin|/sbin|/Library/Apple|/System/Cryptexes)(?:/|$)} || (length $h && $e =~ m{^\Q$h\E/(?:\.local|\.cargo|\.nvm|\.bun|\.volta|\.pyenv|\.rbenv|go|bin)(?:/|$)});
+  }
+  return 1;
+}
+sub cfg_env_ok {   # 1 when this environment setting cannot change what a known reader does
+  my ($n, $v) = @_; $v //= '';
+  return 1 if $n =~ $CFG_BENIGN_ENV;
+  return 1 if $n =~ /^(?:HISTFILE|HISTSIZE|SAVEHIST|HISTCONTROL|GIT_TERMINAL_PROMPT|GIT_OPTIONAL_LOCKS)$/;
+  return 1 if $n =~ /^(?:GIT_PAGER|PAGER|MANPAGER)$/ && $v =~ /^(?:cat|)$/;
+  return 1 if $n eq 'LESS' && $v =~ /^-?[A-Za-z]{0,8}$/;
+  return 1 if $n eq 'PATH' && cfg_path_safe($v);
+  return 0;
+}
+my $CFG_DELIM = qr/[\s'"\x60,;()<>|&=:\[\]{}\\]/;
+my $CFG_TOKEN = qr/[^\s'"\x60,;()<>|&=:\[\]{}\\]*/;
+my %CFG_RPC;   # real_path results for the command being judged
+sub cfg_reader_ok {   # 1 when the command is a plain use of a known reader: not run from an odd folder, no environment prefix we can't rule out, no option that runs or writes
+  my ($hw, $b, $a, $envn, $envv) = @_;
+  my $pyjson = ($b =~ /^python[\d.]*$/ && @{$a || []} >= 2 && $a->[0] eq '-m' && $a->[1] eq 'json.tool') ? 1 : 0;   # python -m json.tool FILE prints it (a second operand would be the output file)
+  return 0 unless $CFG_READER{$b} || $b eq 'git' || $pyjson;
+  return 0 if $hw =~ m{/} && $hw !~ $CFG_SAFEDIR;
+  for my $k (0 .. $#{$envn || []}) { return 0 unless cfg_env_ok($envn->[$k], ($envv || [])->[$k] // '') }
+  my @a = @{$a || []};
+  if ($pyjson) { return 0 if (grep { !/^-/ } @a[2 .. $#a]) > 1 || grep { /^-[a-zA-Z]*o|^--(?:outfile|output)/ } @a[2 .. $#a]; return 1 }
+  if ($b eq 'rg') { return 0 if grep { /^--(?:pre|pre-glob|hostname-bin)(?:=|$)/ } @a }
+  elsif ($b eq 'less' || $b eq 'more') { return 0 if grep { /^(?:-[a-zA-Z]*[oOk]|--(?:log-file|LOG-FILE|lesskey-file|lesskey-src|lesskey-content)|\+)/ } @a }
+  elsif ($b eq 'sort') { return 0 if grep { /^(?:-[a-zA-Z]*o|--o(?:u(?:t(?:p(?:u(?:t)?)?)?)?)?(?:=|$)|--comp)/ } @a }
+  elsif ($b eq 'uniq') { return 0 if (grep { !/^-/ } @a) > 1 }
+  elsif ($b eq 'xxd') { return 0 if (grep { !/^-/ } @a) > 1 || grep { /^-[a-zA-Z]*r|^-revert/ } @a }
+  elsif ($b eq 'find') {
+    return 0 if grep { /^-(?:delete|fprint|fprint0|fprintf|fls)$/ } @a;
+    for (my $k = 0; $k < @a; $k++) {   # -exec and -ok run commands: each has to be a reader (or a plain builtin such as echo) too
+      next unless $a[$k] =~ /^-(?:exec|execdir|ok|okdir)$/;
+      my @cw; $k++; while ($k < @a && $a[$k] !~ /^[;+]$/) { push @cw, $a[$k++] }
+      return 0 unless @cw && (cfg_reader_ok($cw[0], basename1($cw[0]), [@cw[1 .. $#cw]], [], []) || ($CFG_PLAIN{basename1($cw[0])} && $cw[0] !~ m{/}));
+    }
+  }
+  elsif ($b eq 'git') { return 0 unless cfg_git_ok(\@a) }
+  elsif ($b eq 'file') { return 0 if grep { /^-[a-zA-Z]*C|^--compile$/ } @a }
+  elsif ($b eq 'date') { return 0 if grep { /^-[a-zA-Z]*s/ } @a }
+  elsif ($b eq 'tree') { return 0 if grep { /^-[a-zA-Z]*o|^--output/ } @a }
+  elsif ($b eq 'plutil') { return 0 if grep { /^-/ && !/^(?:-p|-lint|-s|--)$/ } @a }
+  elsif ($b =~ /^g?sed$/) {   # a script that only prints, deletes and substitutes; no -i, -f, w, e or r
+    return 0 if grep { /^-[a-zA-Z]*[if]/ || /^--(?:in-place|file)/ } @a;
+    my (@sc, $e);
+    for (my $k = 0; $k < @a; $k++) { my $x = $a[$k]; if ($x =~ /^-[a-zA-Z]*e$/ && defined $a[$k + 1]) { push @sc, $a[++$k]; $e = 1; next } if ($x =~ /^--expression=(.*)$/s) { push @sc, $1; $e = 1; next } next if $x =~ /^-/; unless ($e) { push @sc, $x; $e = 2 } }
+    return 0 unless @sc; for my $s (@sc) { return 0 unless cfg_sed_safe($s) }
+  }
+  elsif ($b =~ /^(?:awk|gawk|mawk|nawk)$/) {   # a program with no system(), pipe, output redirect, program file or include
+    my $prog;
+    for (my $k = 0; $k < @a; $k++) { my $x = $a[$k]; return 0 if $x =~ /^-[a-zA-Z]*[fi]/ || $x =~ /^--(?:file|include|source|exec|load|lint|dump-variables|debug|profile|pretty-print|in-place)/; if ($x =~ /^-[Fv]$/) { $k++; next } next if $x =~ /^-/; $prog //= $x }
+    return 0 unless defined $prog && cfg_awk_safe($prog);
+  }
+  return 1;
+}sub cfg_cp_reads {   # cp, rsync, ditto, zip or tar (create) whose destination we can tell and that is outside the protected set: its sources are only read
+  my ($a, $cw, $vars, $b) = @_; $b //= 'cp'; my (@src, $dest); my @in = @{$a || []};
+  if ($b =~ /^(?:tar|bsdtar|gtar)$/) {
+    my @t = @in; return 0 unless @t && $t[0] =~ /^-?[A-Za-z]+$/; (my $m = shift @t) =~ s/^-//;
+    return 0 unless $m =~ /^[cvzjJhpPf]+$/ && $m =~ /c/ && $m =~ /f$/; $dest = shift @t; return 0 unless defined $dest;
+    for (my $k = 0; $k < @t; $k++) { my $x = $t[$k]; if ($x eq '-C') { return 0 unless defined $t[$k + 1]; push @src, $t[++$k]; next } if ($x =~ /^--exclude(?:=.*)?$/) { $k++ if $x eq '--exclude'; next } return 0 if $x =~ /^-/; push @src, $x }
+  } else {
+    my (@p, $end);
+    for my $x (@in) {
+      if ($end || $x !~ /^-/) { push @p, $x; next } if ($x eq '--') { $end = 1; next }
+      if ($b eq 'cp' || $b eq 'ditto') { return 0 unless $x =~ /^-[acfinpPrRvXxHLV]+$/ }
+      elsif ($b eq 'rsync') { return 0 unless $x =~ /^-[avzhrltpogDHLPnq]+$/ || $x =~ /^--(?:archive|verbose|compress|human-readable|recursive|times|perms|links|progress|stats|dry-run|exclude=.*|include=.*)$/ }
+      elsif ($b eq 'zip') { return 0 unless $x =~ /^-[rqXyj0-9]+$/ }
+      else { return 0 }
+    }
+    return 0 unless @p >= 2; if ($b eq 'zip') { $dest = shift @p; @src = @p } else { $dest = pop @p; @src = @p }
+  }
+  for my $sp (@src) { my @v = map { cfg_simple_subst($_, $cw) } cfg_subst($sp, $vars, $cw); return 0 if grep { /[\x60]|\$[\w{(]|^-/ } @v }
+  my @dv = map { cfg_simple_subst($_, $cw) } cfg_subst($dest, $vars, $cw); return 0 unless @dv == 1; my $d = $dv[0];
+  return 0 if $d =~ /[\$\x60*?\[\]{}]/;
+  my $r = real_path(cfg_expand($d), $cw) // return 0;
+  return 0 if protected_target($r) || cfg_parent($r) || (($b eq 'ditto' || $b eq 'rsync') && cfg_inside($r));
+  if ($b eq 'cp' || $b eq 'ditto' || $b eq 'rsync') { for my $sp (@src) { my $bn = basename1($sp); return 0 if length $bn && protected_target("$r/$bn") } }
+  return 1;
+}sub cfg_norm { my ($p, $cw) = @_; $p = abspath($p, $cw // '/'); my @n; for (split m{/+}, $p) { next if $_ eq '' || $_ eq '.'; if ($_ eq '..') { pop @n } else { push @n, $_ } } return '/' . join('/', @n) }
+sub cfg_seq {   # {a..c} and {1..9..2}: the words of a brace sequence (at most 64)
+  my ($a, $b, $st) = @_; my @r;
+  if ($a =~ /^-?\d+$/ && $b =~ /^-?\d+$/) { my $s = ($st && $st != 0) ? abs($st) : 1; if ($a <= $b) { for (my $k = $a; $k <= $b && @r < 513; $k += $s) { push @r, $k } } else { for (my $k = $a; $k >= $b && @r < 513; $k -= $s) { push @r, $k } } }
+  elsif ($a =~ /^[A-Za-z]$/ && $b =~ /^[A-Za-z]$/) { my ($x, $y) = (ord $a, ord $b); my $s = ($st && $st != 0) ? abs($st) : 1; if ($x <= $y) { for (my $k = $x; $k <= $y && @r < 513; $k += $s) { push @r, chr $k } } else { for (my $k = $x; $k >= $y && @r < 513; $k -= $s) { push @r, chr $k } } }
+  else { return ("{$a..$b}") }
+  if (@r > 512) { cfg_cap('a brace sequence over 512 words'); splice @r, 512 }
+  return @r;
+}
+sub cfg_braces {   # {a,b} and {a..c} expansion, at most 128 results (a cut sets the cap flag)
+  my @todo = (shift); my @done;
+  while (@todo) {
+    my $x = shift @todo;
+    if ($x =~ /^(.*?)\{([^{}]*,[^{}]*)\}(.*)$/s) { my ($pre, $mid, $post) = ($1, $2, $3); push @todo, map { "$pre$_$post" } split(/,/, $mid, -1) }
+    elsif ($x =~ /^(.*?)\{(-?\d{1,6}|[A-Za-z])\.\.(-?\d{1,6}|[A-Za-z])(?:\.\.(-?\d{1,4}))?\}(.*)$/s) { my ($pre, $a, $b, $st, $post) = ($1, $2, $3, $4, $5); push @todo, map { "$pre$_$post" } cfg_seq($a, $b, $st) }
+    else { push @done, $x }
+    if (@todo + @done > 2048) { cfg_cap('a brace expansion over 2048 words'); last }
+  }
+  return @done;
+}
+sub cfg_bracket_end {   # index of the ] that closes the [ at $i, or -1; [:class:], [=x=] and [.x.] groups, and a ] right after [ or [! or [^, belong to the set
+  my ($s, $i) = @_; my $n = length $s; my $j = $i + 1;
+  $j++ if $j < $n && substr($s, $j, 1) =~ /[!^]/;
+  $j++ if $j < $n && substr($s, $j, 1) eq ']';
+  while ($j < $n) {
+    my $c = substr($s, $j, 1);
+    if ($c eq '[' && $j + 1 < $n && substr($s, $j + 1, 1) =~ /[:=.]/) { my $m = substr($s, $j + 1, 1); my $e = index($s, "$m]", $j + 2); if ($e >= 0) { $j = $e + 2; next } }
+    return $j if $c eq ']';
+    $j++;
+  }
+  return -1;
+}
+sub cfg_glob_re {   # [regex, wildcard count] for a glob made of absolute-path components, or undef when it has no wildcard (and $force is not set). \x01 marks a span that could not be resolved. Runs of * collapse into one; a component with more than three wildcards keeps its first and last literal pieces and has [^/]* between them; ** (zsh) matches any number of folders; so no input makes the regex expensive. A wildcard at the start of a name does not match a leading dot unless the line turns that on (setopt globdots, the (D) qualifier).
+  my ($g, $force) = @_; return undef unless $force || $g =~ /[*?\[\x01]/; $g =~ s/\x01+/\x01/g; my ($r, $nw) = ('', 0);
+  my @comps = split m{/}, $g, -1;
+  for my $k (0 .. $#comps) {
+    my ($comp, $last) = ($comps[$k], $k == $#comps);
+    if ($comp eq "\x01") { $r .= $last ? '.*' : '(?:.*/)?'; $nw++; next }   # a whole component that is unresolved: any number of folders
+    if ($comp =~ /^\*{2,}$/ && !$last) { $r .= $CFG_DOTS ? '(?:[^/]+/)*' : '(?:[^./][^/]*/)*'; $nw++; next }
+    my (@tok, $i, $m); ($i, $m) = (0, length $comp);   # a token is [is a wildcard, its regex, may it match a leading dot]
+    while ($i < $m) {
+      my $ch = substr($comp, $i, 1);
+      if ($ch eq '*') { $i++ while $i < $m && substr($comp, $i, 1) eq '*'; push @tok, [1, '[^/]*', 0] }
+      elsif ($ch eq "\x01") { $i++; push @tok, [1, '[^/]*', 1] }
+      elsif ($ch eq '?') { $i++; push @tok, [1, '[^/]', 0] }
+      elsif ($ch eq '[') { my $j = cfg_bracket_end($comp, $i); if ($j < 0) { push @tok, [0, '\[', 0]; $i++ } else { my $cls = substr($comp, $i + 1, $j - $i - 1); my $dot = $cls =~ /\./ ? 1 : 0; $cls =~ s/^[!^]/^/; $cls =~ s{\\}{\\\\}g; $cls =~ s/\//\\\//g; my $cre = eval { qr/[$cls]/ } ? "[$cls]" : '[^/]'; push @tok, [1, $cre, $dot]; $i = $j + 1 } }
+      elsif ($ch eq '\\' && $i + 1 < $m) { push @tok, [0, quotemeta(substr($comp, $i + 1, 1)), 0]; $i += 2 }
+      else { push @tok, [0, quotemeta($ch), 0]; $i++ }
+    }
+    my $cw = grep { $_->[0] } @tok; my $cr;
+    if ($cw > 3) {   # keep what is certain: the literal start and end of the name
+      my ($f) = grep { $tok[$_][0] } 0 .. $#tok; my ($l) = grep { $tok[$_][0] } reverse 0 .. $#tok;
+      $cr = join('', map { $_->[1] } @tok[0 .. $f - 1]) . '[^/]*' . join('', map { $_->[1] } @tok[$l + 1 .. $#tok]); $cw = 1;
+      $cr = '(?!\.)' . $cr if $f == 0 && !$CFG_DOTS && !$tok[0][2];
+    } else {
+      $cr = join('', map { $_->[1] } @tok);
+      $cr = '(?!\.)' . $cr if @tok && $tok[0][0] && !$tok[0][2] && !$CFG_DOTS;
+    }
+    $nw += $cw; $r .= $cr . ($last ? '' : '/');
+  }
+  return ("^$r\$", $nw);
+}
+sub cfg_anchors {   # representative protected paths to match wildcards against (nothing is read from disk)
+  pt_init(); my @a;
+  for my $h (@{$PT{homes}}) { push @a, "$h/.claude", "$h/.claude/settings.json", "$h/.claude/settings.local.json" }
+  for my $r (@{$PT{roots}}) { push @a, "$r/.claude", "$r/.claude/settings.json", "$r/.claude/settings.local.json" }
+  for my $g (@{$PT{guards}}) { push @a, $g, map { "$g/$_" } qw(state state/sessions state/log code-guard.pl code-guard-main.pl selftest.pl install.sh uninstall.sh merge-settings.py INSTALL.md settings.snippet.json) }
+  push @a, map { "$_/managed-settings.json" } @{$PT{managed_dirs}};
+  push @a, map { "$_/settings.json" } @{$PT{cfgdirs}}; push @a, map { "$_/.claude/settings.json" } @{$PT{projdirs}};
+  return @a;
+}
+sub cfg_glob_names {   # [why, what] when a word with wildcards or unresolved spans (\x01) can match a protected path, or a path below the code-guard folder or a managed settings folder
+  my ($e, $cw) = @_; my $abs = cfg_norm($e, $cw); my ($re, $nw) = cfg_glob_re($abs); return undef unless defined $re;
+  my @anch = cfg_anchors(); pt_init(); my @dirs = (@{$PT{guards}}, @{$PT{managed_dirs}});
+  if ($nw > 8) {   # too many wildcards for a regex: the literal pieces must occur in order in a protected path (a necessary condition, so never too lax)
+    my @fr = grep { length } split /[*?\x01]|\[[^\]]*\]/, fc($abs);
+    for my $a (@anch, map { "$_/x" } @dirs) { my ($p, $ok) = (0, 1); for my $f (@fr) { my $q = index($a, $f, $p); if ($q < 0) { $ok = 0; last } $p = $q + length $f } return [(protected_target($a) // cfg_parent($a) // 'a protected path'), $abs] if $ok }
+    return undef;
+  }
+  my $qr = eval { qr/$re/i } or return ['a pattern that code-guard cannot read, in a word that names a Claude Code or guard folder', $abs];
+  for my $a (@anch) { return [(protected_target($a) // cfg_parent($a) // 'a protected path'), $abs] if $a =~ $qr }
+  if ($abs =~ m{^([^*?\[\x01]*)/}) { my $pre = $1; for my $a ("$pre/.claude/settings.json", "$pre/.claude/settings.local.json") { my $w = protected_target($a); return [$w, $abs] if $w && $a =~ $qr } }   # a wildcard below a folder we can name: that folder's own project settings
+  my @cut; my $at = -1; while (($at = index($abs, '/', $at + 1)) >= 0) { push @cut, $at if $at > 0; last if @cut > 40 }
+  for my $c (@cut) {   # a prefix cut at a / that is a protected folder: whatever is below it is protected
+    my ($pre_re) = cfg_glob_re(substr($abs, 0, $c), 1) or next; my $pq = eval { qr/$pre_re/i } or next;
+    for my $d (@dirs) { return [protected_target("$d/x") // 'a protected path', $abs] if $d =~ $pq }
+  }
+  (my $inst = $abs) =~ s/\[[^\]]*\]|[*?\x01]+/x/g;   # each wildcard run becomes one letter: reaches the project rule (*/.claude/settings.json)
+  my $why = protected_target(cfg_norm($inst, $cw)); return $why ? [$why, $abs] : undef;
+}
+sub cfg_unres {   # the word with each span that could not be resolved (a command substitution, backticks, a braced name, $NAME, $1) replaced by \x01
+  my $e = shift; my ($o, $i, $n) = ('', 0, length $e);
+  while ($i < $n) {
+    my $c = substr($e, $i, 1);
+    if ($c eq '$' && substr($e, $i + 1, 1) eq '(') { my $j = cfg_paren_end($e, $i + 1); $o .= "\x01"; $i = $j + 1; next }
+    if ($c eq "\x60") { my $j = cfg_bt_end($e, $i); $o .= "\x01"; $i = $j + 1; next }
+    if ($c eq '$' && substr($e, $i + 1, 1) eq '{') { my $j = index($e, '}', $i + 2); $j = $n - 1 if $j < 0; $o .= "\x01"; $i = $j + 1; next }
+    if ($c eq '$' && substr($e, $i + 1) =~ /^([A-Za-z_]\w*|[0-9@*#?\$!-])/) { $o .= "\x01"; $i += 1 + length($1); next }
+    $o .= $c; $i++;
+  }
+  return $o;
+}
+
+sub cfg_cwdsyn {   # ~+ , ~- , $(pwd) and backtick pwd in a word, resolved against the folder the line has cd'ed into
+  my ($x, $cw, $vars) = @_; return $x unless defined $cw && $x =~ /~[+-]|pwd/;
+  my $old = ($vars && $vars->{OLDPWD} && @{$vars->{OLDPWD}}) ? $vars->{OLDPWD}[-1] : undef;
+  $x =~ s{^~\+(?=/|$)}{$cw}; $x =~ s{^~-(?=/|$)}{$old} if defined $old;
+  $x =~ s{\$\(\s*pwd\s*\)|\x60\s*pwd\s*\x60}{$cw}g;
+  return $x;
+}
+sub cfg_folder_anchors { return grep { !/\.(?:json|pl|sh|py|md)$/i } cfg_anchors() }
+sub cfg_cd {   # the folder after cd, pushd or popd, or undef when it cannot be told; a glob or unresolved span gives the first protected folder it can denote
+  my ($b, $a, $cw, $vars, $dst) = @_; my @args = @{$a || []};
+  shift @args while @args && $args[0] =~ /^-[LPe@]+$/;
+  if ($b eq 'popd') { return @$dst ? pop @$dst : undef }
+  return undef if $b eq 'pushd' && !@args;
+  if (@args == 2 && $b ne 'popd') { my ($o, $n) = @args; my $t = $cw; return undef unless defined $t && length $o && $t =~ s/\Q$o\E/$n/; push @$dst, $cw if $b eq 'pushd'; return real_path($t, '/') }   # zsh: cd old new
+  my $d = @args ? shift(@args) : '~'; return undef if @args;
+  push @$dst, $cw if $b eq 'pushd' && defined $cw;
+  if ($d eq '-') { my @o = @{$vars->{OLDPWD} || []}; return @o ? $o[-1] : undef }
+  $d = cfg_cwdsyn($d, $cw, $vars); my @v = cfg_subst($d, $vars, $cw); return undef if @v != 1;
+  my $e = cfg_expand($v[0]); return undef unless length $e;
+  if ($e =~ /[\$\x60*?\[{(]/) {
+    my $u = cfg_unres(join('', map { cfg_alts($_) } $e)); my $abs = cfg_norm($u, $cw); my ($re) = cfg_glob_re($abs, 1);
+    return undef unless defined $re; my $qr = eval { qr/$re/i } or return undef;
+    for my $f (cfg_folder_anchors()) { return $f if $f =~ $qr }
+    return undef;
+  }
+  if ($e !~ m{^(?:/|\.\.?(?:/|$)|~)} && (length($ENV{CDPATH} // '') || ($vars->{CDPATH} && @{$vars->{CDPATH}}))) {   # CDPATH can send a relative cd to another folder: the first entry that has it
+    for my $p (split /:/, join(':', grep { length } ($ENV{CDPATH} // ''), @{$vars->{CDPATH} || []})) {
+      my $pe = cfg_expand($p); next if $pe =~ /[\$\x60*?\[{]/; my $r = real_path("$pe/$e", $cw);
+      return $r if defined $r && (-d $r || protected_target("$r/x") || cfg_parent($r));
+    }
+    return undef;
+  }
+  return real_path($e, $cw);
+}
+sub cfg_run_simple {   # what echo, printf, dirname, basename or pwd prints for plain words, or undef
+  my ($cm, $ar, $cw) = @_; my @w;
+  while ($ar =~ /\G\s*(?:'([^']*)'|"((?:[^"\\]|\\.)*)"|((?:[^\s'"\\]|\\.)+))/gc) { my $t = defined $1 ? $1 : defined $2 ? do { my $x = $2; $x =~ s/\\(["\\])/$1/g; $x } : do { my $x = $3; $x =~ s/\\(.)/$1/g; $x }; push @w, $t }
+  return undef if $ar =~ /\G\s*\S/gc;
+  my $esc = sub { my $s = shift; $s =~ s/\\x([0-9a-fA-F]{1,2})/chr(hex $1)/ge; $s =~ s/\\0?([0-7]{1,3})/chr(oct $1)/ge; my %e = (n => "\n", t => "\t", r => "\r", a => "\a", b => "\b", f => "\f", v => "\x0b", '\\' => '\\'); $s =~ s/\\([ntrabfv\\])/$e{$1}/g; $s };
+  my $out;
+  if ($cm eq 'echo') { my $ee = 0; while (@w && $w[0] =~ /^-[neE]+$/) { $ee = 1 if $w[0] =~ /e/; shift @w } $out = join(' ', @w); $out = $esc->($out) if $ee }
+  elsif ($cm eq 'printf') { return undef unless @w; my $f = $esc->(shift @w); my @args = @w; my $res = ''; my $guard = 0;
+    for (1 .. 50) { my $used = 0; (my $one = $f) =~ s{%([sbdic%])}{ my $c = $1; $c eq '%' ? '%' : do { $used++; my $v = @args ? shift(@args) : ''; $c eq 'b' ? $esc->($v) : $c eq 'd' || $c eq 'i' ? int($v || 0) : $c eq 'c' ? substr($v, 0, 1) : $v } }ge; $res .= $one; last unless @args && $used }
+    $out = $res }
+  elsif ($cm eq 'dirname') { return undef unless @w == 1; ($out = $w[0]) =~ s{/+$}{} if $w[0] ne '/'; $out = $w[0] eq '/' ? '/' : ($out =~ s{/[^/]*$}{} ? (length $out ? $out : '/') : '.') }
+  elsif ($cm eq 'basename') { return undef unless @w >= 1 && @w <= 2; ($out = $w[0]) =~ s{/+$}{}; $out =~ s{^.*/}{}; $out =~ s/\Q$w[1]\E$// if defined $w[1] && length $w[1] && $out ne $w[1] }
+  elsif ($cm eq 'pwd') { return undef unless defined $cw && !@w; $out = $cw }
+  elsif ($cm eq 'date') { return undef if grep { !/^\+/ } @w; return undef if @w > 1; my $f = @w ? substr($w[0], 1) : '%a %b %e %H:%M:%S %Z %Y'; $f =~ s/%[-_0^#]*[A-Za-z%+]/0/g; $out = $f }
+  elsif ($cm eq 'whoami') { return undef if @w; my ($un) = cfg_pwu(); return undef unless defined $un; $out = $un }
+  elsif ($cm eq 'uuidgen') { return undef if @w; $out = '0' }
+  else { return undef }
+  $out =~ s/\n+$//; return $out;
+}
+sub cfg_simple_subst {   # command substitutions of echo, printf, dirname, basename and pwd over plain words are replaced by what they print
+  my ($p, $cw) = @_; return $p unless $p =~ /\$\(|\x60/;
+  for (1 .. 6) {
+    my $changed = 0;
+    $p =~ s{\$\(\s*(echo|printf|dirname|basename|pwd|date|whoami|uuidgen)\b([^()\x60;&|<>]*)\)|\x60\s*(echo|printf|dirname|basename|pwd|date|whoami|uuidgen)\b([^()\x60;&|<>]*)\x60}{ my $orig = $&; my ($cm, $ar) = defined $1 ? ($1, $2) : ($3, $4); my $r = cfg_run_simple($cm, $ar, $cw); defined $r ? do { $changed = 1; $r } : $orig }ge;
+    last unless $changed;
+  }
+  return $p;
+}
+sub cfg_alts {   # zsh (a|b) groups as brace sets, and a glob qualifier such as (D) or (N) at the end of a word dropped
+  my $x = shift; my $n = 0;
+  while ($n++ < 8 && $x =~ s/\(([^()|,{}\/]*(?:\|[^()|,{}\/]*)+)\)/'{' . join(',', split(m{\|}, $1, -1)) . '}'/e) { }
+  while ($n++ < 12 && $x =~ s/(?<=[^\/(])\((?:#q)?[A-Za-z.^\/=@*+<>0-9-]*\)$//) { }
+  return $x;
+}
+sub cfg_names_word {   # [why, what] when one word of a command names a protected path; $lit: the word has no unquoted wildcard, brace or expansion, so its characters are what they are
+  my ($x, $cw, $vars, $force, $lit) = @_; return undef unless defined $x && length $x && length $x < 4096;
+  return undef if $x =~ m{^[A-Za-z][A-Za-z0-9+.-]*://} && $x !~ m{^file://}i;   # a URL is not a path
+  cfg_tick();
+  my $xt = $x =~ /[\$\x60]/ ? cfg_unres($x) : $x;   # blanks inside a command substitution do not make the word a sentence
+  if (!$force && $xt =~ /\s/ && $xt !~ m{^(?:/|~|\x01|\.\.?/)}) {   # a sentence or a program text, not a path: cfg_text_names looks inside it; a relative path with a few blanks in a folder name is still a path
+    return ($x =~ m{^([^/]*)/} && ($1 =~ tr/ //) <= 2 && length($x) < 400 && $x !~ /['"\x60;|&<>(),=]/) ? cfg_one($x, $cw, $lit) : undef;
+  }
+  my @cand = ($x);
+  if ($x =~ /^-/) { if ($x =~ /^-[^=]*=(.+)$/s) { @cand = ($1) } elsif ($x =~ /^-[A-Za-z]{1,3}([\/~\$.].*)$/s) { @cand = ($1) } else { return undef } }   # --opt=value and -oPATH
+  elsif ($x =~ /^[A-Za-z_][\w-]*=(.+)$/s) { push @cand, $1 }                      # of=PATH, NAME=PATH
+  push @cand, grep { m{^(?:/|~|\$|\.\.?/)} } map { split /[:,]/ } grep { /[:,]/ } @cand;   # lists of paths: only the pieces that look like paths (a sed script such as s/:.*// is not one)
+  for my $cd (@cand) {
+    next if $cd =~ /^[\w-]+$/ && !cfg_hot($cw) && !$CFG_UNKCWD;   # an ordinary word cannot reach a protected path unless the folder we are in is one
+    my $c2 = cfg_cwdsyn($cd, $cw, $vars);
+    for my $q (cfg_subst($c2, $vars, $cw)) { for my $e ($lit ? ($q) : cfg_braces(cfg_alts($q))) { my $r = cfg_one($e, $cw, $lit); return $r if $r } }
+    if ($CFG_UNKCWD && $cd =~ m{^(?:\./)?(?:settings[\w.-]*\.json|prompt\.json|code-guard[\w.-]*)$}i) {   # the folder is unknown: it may be the one that holds settings
+      pt_init(); for my $alt (map { "$_/.claude" } @{$PT{homes}}) { my $r = cfg_one($cd, $alt); return $r if $r }
+    }
+  }
+  return undef;
+}
+sub cfg_one {   # one expanded word: [why, what] when it names a protected path (or the folder that holds a settings file)
+  my ($w, $cw, $lit) = @_; return undef unless defined $w && length $w;
+  my $e = cfg_expand($w);
+  if ($e =~ /[\$\x60]/) {   # a variable or substitution we could not resolve: judge by the literal tail, and with each unresolved span as a wildcard
+    my $l = fc($e);
+    return ['your user settings file', $e] if $l =~ m{\.claude/settings[^/]*\.json$};
+    return ['the code-guard folder', $e] if $l =~ m{(?:^|/)code-guard(?:/|$)};
+    return undef if $e =~ m{^[\$\x60]};   # starts with an unresolved span: only the tail rules above
+    my $u = cfg_unres($e); return $u =~ /\x01/ ? cfg_glob_names($u, $cw) : undef;
+  }
+  return cfg_glob_names($e, $cw) if !$lit && $e =~ /[*?\[]/;
+  my $nf = ($CFG_NOFINAL && $e !~ m{/$}) ? 1 : 0; my $k = ($cw // '') . "\0" . $nf . "\0" . $e; my $r = exists $CFG_RPC{$k} ? $CFG_RPC{$k} : ($CFG_RPC{$k} = real_path($e, $cw, $nf));
+  return undef unless defined $r;
+  my $why = protected_target($r) // cfg_parent($r); return $why ? [$why, $r] : undef;
+}
+my %CFG_HOTC;   # cfg_hot results by folder
+sub cfg_hot {   # the folder we are in is protected: any bare name in it reaches a protected path
+  my $cw = shift; return 0 unless defined $cw && length $cw; return $CFG_HOTC{$cw} if exists $CFG_HOTC{$cw};
+  my $r = real_path($cw, '/'); return $CFG_HOTC{$cw} = (defined $r && protected_target("$r/x")) ? 1 : 0;
+}
+sub cfg_projects_ok {   # a path under .claude/projects once ../ and ./ are applied: those tokens are not a settings or guard path; $bare: the projects folder itself counts too
+  my ($p, $bare) = @_; my @n; for (split m{/+}, $p) { next if $_ eq '' || $_ eq '.'; if ($_ eq '..') { pop @n } else { push @n, fc $_ } }
+  for my $i (0 .. $#n - ($bare ? 1 : 2)) { return 1 if $n[$i] eq '.claude' && $n[$i + 1] eq 'projects' }
+  return 0;
+}sub cfg_strip_projects {   # blank out path tokens that sit under .claude/projects once ../ is applied
+  my $t = shift; my @cut; my $hasdd = $t =~ m{(?:^|[\s'"/(\[,=+])\.\.(?:[/'"\s,)\]+]|$)} ? 1 : 0;
+  while ($t =~ m{\.claude/projects(?:/|(?![\w.-]))}ig) {
+    my $i = $-[0]; my $j = $+[0];
+    my $l0 = $i > 600 ? $i - 600 : 0; my $w = substr($t, $l0, $i - $l0); my $lft = $w =~ /\A.*$CFG_DELIM/s ? substr($w, $+[0]) : $w;
+    my ($rgt) = substr($t, $j, 600) =~ /\A($CFG_TOKEN)/; $rgt //= '';
+    my $pth = $lft . substr($t, $i, $j - $i) . $rgt;
+    push @cut, [$i - length($lft), $j + length($rgt)] if cfg_projects_ok($pth) || (!$hasdd && cfg_projects_ok($pth, 1));   # the folder itself only when no ../ appears anywhere in the text
+  }
+  substr($t, $_->[0], $_->[1] - $_->[0]) = ' ' for reverse @cut;
+  return $t;
+}
+sub cfg_text_pair {   # inline code that mentions .claude together with settings or code-guard as separate tokens, leaving out paths under .claude/projects, joined '.claude', 'projects' parts and settings files of other folders
+  my $t = shift // ''; return 0 unless $t =~ /\.claude/i;
+  $t = cfg_strip_projects($t);
+  unless ($t =~ m{(?:^|[\s'"/(\[,=])\.\.(?:[/'"\s,)\]]|$)}) { $t =~ s{\.claude(?:['"]\s*(?:,|/|\+)\s*['"]|['"]?\s*\.joinpath\(\s*['"])projects(?![\w-])}{ }gi }
+  $t =~ s#((?:[\w.~\$\{\}-]+/)*)([\w.\$\{\}-]+)/settings(?:\.local)?\.json(?![\w-])# my ($all, $pre, $par) = ($&, $1, $2); ($par eq '.claude' || $par =~ /[\$\{\}]/ || "$pre$par" =~ m{(?:^|/)\.\.(?:/|$)}) ? $all : ' ' #ge;
+  return 0 unless $t =~ /\.claude(?![\w-])/i;
+  return $t =~ /(?<![\w-])(?:settings|code-guard)(?!\w)/i ? 1 : 0;
+}sub cfg_text_names {   # [why, what] when text (inline code, a here-document, a longer word) names a protected path; with $pair, also when .claude and settings or code-guard are separate tokens
+  my ($text, $cw, $vars, $pair) = @_; return undef unless defined $text && length $text;
+  my $t = $text; my $home = $ENV{HOME} // '';
+  $t =~ s{\$env\(HOME\)}{$home}g;   # tcl (expect)
+  if ($t =~ /\.claude|code-guard|claudecode|claude-code/i) {
+    $t =~ s{(?<![\w/.~-])~(?=/)}{$home}g; $t =~ s{\$\{HOME\}|\$HOME\b}{$home}g;
+    my (%seen, $n);
+    FRAG: for my $frag ('.claude', 'code-guard', 'claudecode', 'claude-code') {
+      while ($t =~ /\Q$frag\E/ig) {
+        my $i = $-[0];
+        my $l0 = $i > 600 ? $i - 600 : 0; my $w = substr($t, $l0, $i - $l0); my $lft = $w =~ /\A.*$CFG_DELIM/s ? substr($w, $+[0]) : $w;
+        my ($rgt) = substr($t, $i, 600) =~ /\A($CFG_TOKEN)/; $rgt //= '';
+        my $tok = $lft . $rgt; $tok =~ s/\.+\z//; next if $seen{$tok}++; return ['text that names more than 5000 different .claude or code-guard paths, more than the guard can check', 'text'] if ++$n > 5000;
+        next unless $tok =~ m{/};   # a lone .claude or settings is a name, not a path: the pair rule judges inline code
+        my $r = cfg_names_word($tok, $cw, $vars); return $r if $r;
+      }
+    }
+  }
+  if ($pair) {   # inline code: string literals that are relative paths with .. or wildcard patterns are matched against the protected paths
+    my $n2 = 0;
+    while ($t =~ /(["'])((?:(?!\1)[^\\\n]|\\.){1,400})\1/g) {
+      my $lit = $2; next unless $lit =~ m{/} || $lit =~ /settings/i;
+      my $isrel = $lit =~ m{(?:^|/)\.\.(?:/|$)} ? 1 : 0; my $isglob = ($lit =~ /[*?\[]/ && $lit !~ /^\s*[\^(]/) ? 1 : 0;
+      next unless $isrel || $isglob;
+      return ['inline code with more than 300 relative or wildcard path literals, more than the guard can check', 'inline code'] if ++$n2 > 300;
+      my $e = $lit; $e =~ s{^~(?=/)}{$home}; $e =~ s/\\(.)/$1/g unless $isglob;
+      my $r = cfg_names_word($e, $cw, $vars, 0, $isglob ? 0 : 1); return $r if $r;
+    }
+  }
+  return ['inline code that mentions .claude together with settings or code-guard', 'inline code'] if $pair && cfg_text_pair($text);
+  return undef;
+}
+sub cfg_code_args {   # the inline code a command runs: interpreter -c/-e values, shell -c, eval, awk and sed programs, vim commands, sql
+  my ($b, $a) = @_; my @a = @{$a || []}; my @code;
+  (my $ib = $b) =~ s/^(python)[\d.]*$/$1/;
+  if (my $cf = $CFG_CODEFLAG{$ib}) { for my $k (0 .. $#a) { push @code, $a[$k + 1] if $a[$k] =~ $cf && defined $a[$k + 1] } }
+  elsif ($CFG_SHELLS{$b}) { for my $k (0 .. $#a) { if ($a[$k] =~ /^-[a-zA-Z]*c[a-zA-Z]*$/ && defined $a[$k + 1]) { push @code, $a[$k + 1]; last } } }
+  elsif ($b eq 'eval') { push @code, join(' ', @a) }
+  elsif ($b =~ /^(?:lua|Rscript|groovy)$/) { for my $k (0 .. $#a) { push @code, $a[$k + 1] if $a[$k] eq '-e' && defined $a[$k + 1] } }
+  elsif ($b =~ /^(?:awk|gawk|mawk|nawk|sed|gsed)$/) { for my $k (0 .. $#a) { push @code, $a[$k + 1] if $a[$k] =~ /^-[a-zA-Z]*e$/ && defined $a[$k + 1] } my @f = grep { !/^-/ } @a; push @code, $f[0] if @f && !grep { /^-[a-zA-Z]*e$|^-[a-zA-Z]*f$/ } @a }
+  elsif ($b =~ /^(?:ed|ex|vi|vim|nvim|view)$/) { for my $k (0 .. $#a) { push @code, $a[$k + 1] if $a[$k] =~ /^-[a-zA-Z]*c$/ && defined $a[$k + 1]; push @code, $a[$k] if $a[$k] =~ /^\+./ } }
+  elsif ($b eq 'sqlite3') { my @f = grep { !/^-/ } @a; push @code, @f[1 .. $#f] if @f > 1 }
+  if (my $at = $CFG_CODEATT{$ib}) { for my $x (@a) { push @code, $1 if $x =~ $at } }
+  return @code;
+}
+sub cfg_stdin_exec {   # 1 when the command takes its program, or the commands it runs, from standard input
+  my ($b, $a, $c) = @_; my @a = @{$a || []};
+  return 0 if length($c->{here} // '') || length($c->{hs} // '') || @{$c->{in} || []};   # its input is a body or file that is read on its own
+  return 1 if $b eq 'parallel' || $b =~ /^(?:crontab|at|batch)$/;
+  if ($b eq 'xargs') {
+    for (my $k = 0; $k < @a; $k++) { my $x = $a[$k]; if ($x =~ /^-[IJELnPsda]$/) { $k++; next } next if $x =~ /^-/; return cfg_reader_ok($x, basename1($x), [@a[$k + 1 .. $#a]], []) ? 0 : 1 }
+    return 0;
+  }
+  my $sh = $CFG_SHELLS{$b}; (my $ib = $b) =~ s/^(python)[\d.]*$/$1/; my $ip = $CFG_INTERP{$ib}; return 0 unless $sh || $ip;
+  return 0 if grep { /^(?:--version|-V|-v|--help|-h)$/ } @a;
+  if ($sh) { return 0 if grep { /^-[a-zA-Z]*c[a-zA-Z]*$/ } @a }
+  elsif (my $cf = $CFG_CODEFLAG{$ib}) { return 0 if grep { $_ =~ $cf } @a }
+  else { return 0 if grep { $_ eq '-e' || $_ eq '-c' } @a }
+  my @f = grep { !/^-/ || $_ eq '-' } @a;
+  return 1 if !@f || (grep { $_ eq '-' } @f) || (grep { $_ eq '-s' } @a);
+  return 0;
+}
+my %CFG_WRAP = (   # programs that run another program as their last argument: [options that take a value, leading words to drop after the options]
+  nohup => [undef, 0], time => [undef, 0], command => [undef, 0], builtin => [undef, 0], setsid => [undef, 0], exec => [qr/^-a$/, 0],
+  nice => [qr/^-n$/, 0], timeout => [qr/^(?:-[ks]|--kill-after|--signal)$/, 1], gtimeout => [qr/^(?:-[ks]|--kill-after|--signal)$/, 1],
+  caffeinate => [qr/^-[tw]$/, 0], stdbuf => [qr/^-[ioe]$/, 0], taskpolicy => [qr/^-[cdgp]$/, 0], arch => [qr/^-[ed]$/, 0],
+  xcrun => [qr/^-{1,2}(?:sdk|toolchain|log)$/, 0], 'sandbox-exec' => [qr/^-[fpnD]$/, 0], watch => [qr/^-n$/, 0],
+  script => [qr/^-[Ft]$/, 1], xargs => [qr/^-[IJLnPsdEa]$/, 0], sudo => [qr/^-[ugCDhprtUT]$/, 0], doas => [qr/^-[uC]$/, 0], ionice => [qr/^-[cnp]$/, 0],
+);
+sub cfg_unwrap {   # the program a wrapper runs: ([its words], [env names], [env values], wrapper name) once the shell keywords, NAME=value prefixes and wrapper programs in front of it are peeled off
+  my @w = @_; my (@en, @ev, $wr);
+  while (@w) {
+    my $x = $w[0];
+    if ($x =~ /^([A-Za-z_]\w*)\+?=(.*)$/s) { push @en, $1; push @ev, $2; shift @w; next }
+    if ($CFG_KEYWORD{$x} && $x ne 'in') { shift @w; next }
+    my $hb = basename1($x);
+    if ($hb eq 'env') {
+      $wr = defined $wr ? "$wr env" : 'env'; shift @w;
+      while (@w && ($w[0] =~ /^-/ || $w[0] =~ /^[A-Za-z_]\w*=/)) { my $o = shift @w; if ($o =~ /^([A-Za-z_]\w*)=(.*)$/s) { push @en, $1; push @ev, $2 } elsif ($o =~ /^-[uCP]$/) { shift @w } elsif ($o =~ /^-S/) { return (\@w, \@en, \@ev, 'env -S', 1) } }
+      next;
+    }
+    my $t = $CFG_WRAP{$hb};
+    if ($t && !($hb eq 'command' && @w > 1 && $w[1] =~ /^-[vV]/)) {
+      $wr = defined $wr ? "$wr $hb" : $hb; shift @w;
+      while (@w && $w[0] =~ /^-/) { my $o = shift @w; last if $o eq '--'; shift @w if $t->[0] && $o =~ $t->[0] && @w }
+      for (1 .. $t->[1]) { shift @w if @w }
+      next;
+    }
+    last;
+  }
+  return (\@w, \@en, \@ev, $wr);
+}
+sub cfg_sed_safe {   # 1 when a sed script only prints, deletes and substitutes: no w, W, e, r, R or f command and no w or e flag
+  my $s = shift; my ($n, $i) = (length $s, 0); return 0 if $n > 2000;
+  while ($i < $n) {
+    my $ch = substr($s, $i, 1);
+    if ($ch =~ /[\s;{}]/) { $i++; next }
+    if ($ch eq '#') { my $j = index($s, "\n", $i); $i = $j < 0 ? $n : $j; next }
+    if ($ch eq '!') { $i++; next }
+    if ($ch =~ /[0-9\$,~+]/) { $i++; next }
+    if ($ch eq '/' || $ch eq '\\') { my $d = $ch eq '\\' ? substr($s, $i + 1, 1) : '/'; return 0 if $d eq '' || $d =~ /[\s\w]/; $i += $ch eq '\\' ? 2 : 1; while ($i < $n && substr($s, $i, 1) ne $d) { $i += substr($s, $i, 1) eq '\\' ? 2 : 1 } $i++; $i++ while $i < $n && substr($s, $i, 1) =~ /[IM]/; next }
+    if ($ch =~ /^[pPdDnNqQ=gGhHxlz]$/) { $i++; next }
+    if ($ch eq 's' || $ch eq 'y') { my $d = substr($s, $i + 1, 1); return 0 if $d eq '' || $d =~ /[\s\\\w]/; $i += 2; for (1 .. 2) { while ($i < $n && substr($s, $i, 1) ne $d) { $i += substr($s, $i, 1) eq '\\' ? 2 : 1 } $i++ } if ($ch eq 's') { while ($i < $n && substr($s, $i, 1) =~ /[gpiImM0-9]/) { $i++ } return 0 if $i < $n && substr($s, $i, 1) =~ /[we]/ } next }
+    if ($ch =~ /[aic]/) { my $j = index($s, "\n", $i); $i = $j < 0 ? $n : $j; next }
+    if ($ch =~ /[btT:]/) { $i++; $i++ while $i < $n && substr($s, $i, 1) !~ /[;\n}]/; next }
+    return 0;
+  }
+  return 1;
+}
+sub cfg_awk_safe {   # 1 when an awk program has no system(), pipe or output redirect
+  my $p = shift; return 0 if length $p > 4000; (my $t = $p) =~ s/"(?:[^"\\\n]|\\.)*"/""/g;
+  return 0 if $t =~ /\bsystem\s*\(|\||\bgetline\b[^;}\n]*\|/ || $t =~ /\b(?:print|printf)\b[^;}\n]*>/;
+  return 1;
+}
+sub cfg_inline {   # the program text of sh -c 'text' (bash, zsh, dash, ksh) and eval 'text', with the operands left after it; empty when the shell has an option that changes what runs
+  my ($b, $a) = @_; my @a = @{$a || []};
+  if ($b eq 'eval') { return () unless @a && $a[0] !~ /^-/; return (join(' ', @a), []) }
+  return () unless $CFG_SHELLS{$b} && $b !~ /^(?:fish|csh|tcsh)$/;
+  for (my $k = 0; $k < @a; $k++) { return () unless $a[$k] =~ /^-([a-zA-Z]+)$/; my $f = $1; if ($f =~ /c/) { return () if $f =~ /[^celuxfvn]/ || !defined $a[$k + 1]; return ($a[$k + 1], [@a[$k + 2 .. $#a]]) } return () if $f =~ /[^eluxfvn]/ }
+  return ();
+}my %CFG_CONTENT = map { $_ => 1 } qw(jq cat tac head tail less more sort uniq cut tr rev nl fold column od strings comm);   # readers whose output is the file's text, not its name
+sub cfg_mv_ok {   # mv whose sources are not settings, guard or managed files (or a folder that holds them) and whose destination file or folder is outside that set: a file moved into a .claude folder is not a settings file
+  my ($a, $cw, $vars) = @_; my (@p, $end);
+  for my $x (@{$a || []}) { if ($end || $x !~ /^-/) { push @p, $x; next } if ($x eq '--') { $end = 1; next } return 0 unless $x =~ /^-[fniv]+$/ }
+  return 0 unless @p >= 2; my $d = pop @p;
+  for my $sp (@p) { my @v = map { cfg_simple_subst($_, $cw) } cfg_subst($sp, $vars, $cw); return 0 if grep { /[\x60*?\[\]{}]|\$[\w{(]|^-/ } @v; for my $s (@v) { my $r = real_path(cfg_expand($s), $cw) // return 0; return 0 if cfg_inside($r) } }
+  my @dv = map { cfg_simple_subst($_, $cw) } cfg_subst($d, $vars, $cw); return 0 unless @dv == 1; return 0 if $dv[0] =~ /[\$\x60*?\[\]{}]/;
+  my $r = real_path(cfg_expand($dv[0]), $cw) // return 0; return 0 if protected_target($r);
+  for my $sp (@p) { my $bn = basename1($sp); return 0 if length $bn && protected_target("$r/$bn") }
+  return 1;
+}
+sub cfg_drop_subs {   # the word without its live $( ) and backtick spans (their bodies are judged as commands of their own); a $( ) inside single quotes is only text and stays
+  my $e = shift; my ($o, $i, $n) = ('', 0, length $e);
+  while ($i < $n) {
+    my $c = substr($e, $i, 1);
+    if ($c eq '$' && substr($e, $i + 1, 1) eq '(') { my $j = cfg_paren_end($e, $i + 1); if ($j < $n && $CFG_LIVE{substr($e, $i, $j - $i + 1)}) { $o .= ' '; $i = $j + 1; next } }
+    if ($c eq "\x60") { my $j = cfg_bt_end($e, $i); if ($j < $n && $CFG_LIVE{substr($e, $i, $j - $i + 1)}) { $o .= ' '; $i = $j + 1; next } }
+    $o .= $c; $i++;
+  }
+  return $o;
+}my %CFG_B;   # work limits for one command: characters lexed, command substitutions followed, and time
+sub cfg_with_vars {   # the text followed by the values of every variable it mentions, so a path that reaches the code through $NAME (eval "prog $P", python3 -c "open('$P')") is seen
+  my ($t, $vars) = @_; return $t unless defined $t && $t =~ /\$/ && $vars && %$vars;
+  my (%seen, @extra);
+  while ($t =~ /\$(?:\{([A-Za-z_]\w*)[^}]*\}|([A-Za-z_]\w*))/g) { my $n = $1 // $2; next if $seen{$n}++; push @extra, @{$vars->{$n}} if $vars->{$n} }
+  return @extra ? $t . ' ' . join(' ', @extra[0 .. ($#extra > 40 ? 40 : $#extra)]) : $t;
+}
+sub cfg_budget_start { %CFG_B = (chars => 1_500_000, subs => 400, n => 0, t_end => Time::HiRes::time() + 2.5) }
+sub cfg_tick { die "known-readers pass over its time limit\n" if ++$CFG_B{n} % 64 == 0 && Time::HiRes::time() > ($CFG_B{t_end} // 9e18) }
+my %CFG_BULK = map { $_ => 1 } qw(tar bsdtar gtar unzip ditto rsync patch);
+sub cfg_bulk_dest {   # [why, folder] when a bulk copy or extract command puts its files in a folder that holds settings, the code-guard folder or a managed folder, or a folder above one (an archive or a copy of a folder could carry a settings file); folders it only reads from do not count
+  my ($b, $a, $cw) = @_; my @a = @{$a || []}; my (@dest, $extract);
+  my @pos = grep { !/^-/ } @a;
+  if ($b =~ /^(?:tar|bsdtar|gtar)$/) {
+    $extract = grep { /^--(?:extract|get)$/ || /^-[A-Za-z]*x[A-Za-z]*$/ } @a; $extract ||= (@a && $a[0] =~ /^[A-Za-z]*x[A-Za-z]*$/) ? 1 : 0;
+    return undef unless $extract;
+    return undef if grep { /^--to-stdout$/ || /^-?[A-Za-z]*O[A-Za-z]*$/ } @a[0 .. ($#a < 1 ? $#a : 1)];   # extracted to the screen, not to files
+    for (my $k = 0; $k < @a; $k++) { if ($a[$k] eq '-C' || $a[$k] eq '--directory') { push @dest, $a[++$k] // '' } elsif ($a[$k] =~ /^--directory=(.*)$/s || $a[$k] =~ /^-C(.+)$/s) { push @dest, $1 } }
+    push @dest, '.' unless @dest;
+  }
+  elsif ($b eq 'unzip') { return undef if grep { /^-[a-zA-Z]*[ltpvz]/ } @a; for (my $k = 0; $k < @a; $k++) { if ($a[$k] eq '-d') { push @dest, $a[++$k] // '' } elsif ($a[$k] =~ /^-d(.+)$/s) { push @dest, $1 } } push @dest, '.' unless @dest }
+  elsif ($b eq 'ditto') { return undef unless @pos >= 2; push @dest, $pos[-1] }
+  elsif ($b eq 'rsync') { return undef if grep { /^-[a-zA-Z]*n|^--dry-run$/ } @a; return undef unless @pos >= 2; push @dest, $pos[-1] }
+  elsif ($b eq 'patch') { return undef if grep { /^--dry-run$|^-C$|^--check$/ } @a; for (my $k = 0; $k < @a; $k++) { if ($a[$k] eq '-d' || $a[$k] eq '--directory') { push @dest, $a[++$k] // '' } elsif ($a[$k] =~ /^-d(.+)$/s || $a[$k] =~ /^--directory=(.*)$/s) { push @dest, $1 } } push @dest, '.' unless @dest }
+  for my $d (@dest) {
+    my $e = cfg_expand($d); next if $e =~ /[\$\x60]/; my $r = real_path($e, $cw) // next; my $why = cfg_inside_root($r) or next; return [$why, $r];
+  }
+  return undef;
+}
+sub cfg_hookfree_text {   # a command that mentions claude together with a way to start it without these hooks: a wrapper program, a terminal multiplexer or inline code around it
+  my $t = shift // ''; return undef unless $t =~ /(?<![\w.\/-])claude(?:-code)?(?![\w-])/;
+  return '--bare' if $t =~ /(?<![\w-])--bare(?![\w-])/;
+  return 'with CLAUDE_CONFIG_DIR set' if $t =~ /CLAUDE_CONFIG_DIR/;
+  return 'with disableAllHooks' if $t =~ /disableAllHooks/;
+  return '--setting-sources without user' if $t =~ /--setting-sources(?:=|\s+)(?![^\s]*user)/;
+  return undef;
+}
+sub cfg_opaque {   # [why, what, 'opaque', who] for each command that names a protected path and is not a known reader, and for each redirect that writes to one; the writer rules in cfg_hits are not touched
+  my ($cmd, $cwd, $depth, $pvars) = @_; $depth //= 0; return () unless defined $cmd && length $cmd;
+  cfg_budget_start() if !$depth || !%CFG_B;
+  die "known-readers pass over its size limit\n" if ($CFG_B{chars} -= length $cmd) < 0 || --$CFG_B{subs} < 0;
+  if ($depth > 4) { cfg_cap('inline code nested more than 4 deep', 1); return cfg_text_pair($cmd) ? (['inline code nested too deep to inspect, which mentions .claude and settings', 'nested commands', 'opaque', 'nested shell code']) : () }
+  my $cmds = cfg_lex($cmd); my (@hits, %seen, $taint, %shadow); my %vars = $pvars ? (map { $_ => [@{$pvars->{$_}}] } keys %$pvars) : ();
+  $taint = 1 if $CFG_INH{taint} || $cmd =~ $CFG_DANGER_TEXT; %shadow = %{$CFG_INH{shadow} || {}};
+  while ($cmd =~ /(?:^|[\s;&|(){}'"\x60])(?:function\s+)?([A-Za-z_][\w.:-]*)\s*\(\s*\)/g) { $shadow{$1} = 1 }   # a function or alias defined on the line can stand in for a reader
+  while ($cmd =~ /(?:^|[\s;&|(){}'"\x60])(?:function|alias)\s+(?:-\w+\s+)*([A-Za-z_][\w.:-]*)/g) { $shadow{$1} = 1 }
+  while ($cmd =~ /\b(?:functions|aliases|commands)\[([\w.:-]+)\]\s*=|\bhash\s+(?:-\w+\s+)*([\w.:-]+)=/g) { $shadow{$1 // $2} = 1 }
+  for my $c (@$cmds) {   # what the line assigns (for $NAME in later words), and environment that can change what a reader runs
+    my @w = @{$c->{w}}; shift @w while @w && ($CFG_KEYWORD{$w[0]} || $w[0] =~ /^(?:export|local|declare|readonly|typeset)$/); shift @w while @w && $w[0] =~ /^-/;
+    if (@w >= 3 && $w[0] eq 'for' && $w[2] eq 'in') { for my $v (@w[3 .. $#w]) { push @{$vars{$w[1]}}, $v unless $seen{"$w[1]\0$v"}++ } next }
+    $taint = 1 if @w > 1 && ($w[0] eq 'source' || $w[0] eq '.');   # a sourced file can define functions and environment
+    $taint = 1 if @w > 1 && $w[0] eq 'eval' && join(' ', @w[1 .. $#w]) =~ /\$[\w{(@*#?!\$-]|\x60/ && join(' ', @w[1 .. $#w]) !~ m{^\$\(\s*(?:\S*/)?(?:ssh-agent|brew|pyenv|rbenv|nodenv|fnm|direnv|mise|asdf|starship|zoxide|opam|conda|thefuck)\b[^()\x60;&|]*\)$};   # eval of text the line builds (the output of the well-known environment setups is not)
+    my ($cmdw) = grep { !/^[A-Za-z_]\w*\+?=/ } @w;
+    for my $x (@w) { last unless $x =~ /^([A-Za-z_]\w*)\+?=(.*)$/s; my ($n, $v) = ($1, $2); $v =~ s/\$\{?\Q$n\E\b\}?//g; $taint = 1 if $n =~ $CFG_DANGER_ENV && !cfg_env_ok($n, $v) && !($n eq 'IFS' && defined $cmdw && $cmdw =~ /^(?:read|mapfile|readarray)$/); push @{$vars{$n}}, $v unless $seen{"$n\0$v"}++ }
+  }
+  my (@info, %info_of, %assign_of);   # each simple command as the rules see it
+  for my $c (@$cmds) {
+    my @w = @{$c->{w}}; my (@envn, @envv);
+    while (@w && ($w[0] =~ /^([A-Za-z_]\w*)\+?=(.*)$/s || $CFG_KEYWORD{$w[0]})) { if ($w[0] =~ /^([A-Za-z_]\w*)\+?=(.*)$/s) { push @envn, $1; push @envv, $2 } shift @w }
+    my $i = {c => $c, envn => \@envn, envv => \@envv, empty => 1, b => ''}; $info_of{"$c"} = $i; push @info, $i;
+    if (@w >= 3 && $w[0] eq 'for' && $w[2] eq 'in') { $assign_of{"$c"} = [$w[1]] }   # for NAME in $(...): the loop variable carries what the substitution prints
+    next if @w && $w[0] =~ /^(?:for|select|case|function)$/;
+    if (@w) { my @orig = @w; my ($w2, $en2, $ev2, $wr) = cfg_unwrap(@w); @w = @$w2; push @envn, @$en2; push @envv, @$ev2; if ($wr) { $i->{wrapper} = $wr; my $nd = @orig - @w; $i->{wdrop} = [@orig[0 .. $nd - 1]] if $nd > 0 } }
+    if (!@w) { $assign_of{"$c"} = [@envn] if @envn; next }
+    if ($w[0] =~ /^\$/) { my @sv = cfg_subst($w[0], \%vars, $cwd); my ($bad) = grep { my $bb = basename1($_); !($CFG_READER{$bb} || $bb eq 'git' || $CFG_PLAIN{$bb}) } @sv; $w[0] = defined $bad ? $bad : $sv[0] }   # a program name that can be several things is judged by the one that is not a reader
+    my $hw = $w[0]; my $b = basename1($hw); my @a = @w[1 .. $#w];
+    @$i{qw(empty w a hw b)} = (0, \@w, \@a, $hw, $b);
+    if ($b =~ /^(?:export|local|declare|readonly|typeset)$/) { my @n = (@envn, map { /^([A-Za-z_]\w*)\+?=/ ? $1 : () } @a); $assign_of{"$c"} = \@n if @n }
+    if ($b eq 'cd' || $b eq 'pushd' || $b eq 'popd') { $i->{cd} = 1 }
+    else {
+      $i->{reader} = (!$taint && !$shadow{$b} && cfg_reader_ok($hw, $b, \@a, \@envn, \@envv)) ? 1 : 0;   # a wrapper (env, nohup, timeout, sudo, xargs, ...) was peeled off: the program it runs is what is judged
+      $i->{plain} = (!$shadow{$b} && $CFG_PLAIN{$b} && $hw !~ m{/}) ? 1 : 0;
+      $i->{se} = (($i->{wrapper} // '') =~ /\bxargs\b/ && !$i->{reader}) ? 1 : cfg_stdin_exec($b, \@a, $c);   # xargs hands what it reads to the program it runs
+      if (!@envn && !$taint && !$shadow{$b} && !length($c->{here} // '') && !length($c->{hs} // '') && !@{$c->{in} || []}) {   # sh -c 'text' and eval 'text': the text is judged as commands of its own
+        my ($itxt, $iextra) = cfg_inline($b, \@a);
+        if (defined $itxt) { $i->{inline} = $itxt; $i->{iextra} = $iextra; $i->{reader} = 0; $i->{plain} = 1; $i->{se} = 0 }
+      }
+    }
+  }
+  my @se = map { $_->{b} } grep { $_->{se} } @info;
+  # the folder each command runs in: cd, pushd and popd followed in order; a ( ) group or a substitution has a folder of its own
+  { my ($main, %scw, @dst) = ($cwd); $vars{PWD} = [$cwd] if defined $cwd && !$vars{PWD};
+    for my $i (@info) {
+      my $c = $i->{c}; my $sk = ($c->{outer} ? "$c->{outer}" : '') . '|' . ($c->{grp} // 0); my $scoped = $sk ne '|0';
+      my $here = $scoped ? ($scw{$sk} //= $main) : $main; $i->{cw} = $here;
+      next unless $i->{cd};
+      my $new = cfg_cd($i->{b}, $i->{a}, $here, \%vars, \@dst);
+      if (defined $new) { $vars{OLDPWD} = [$here]; $vars{PWD} = [$new] } else { $new = $here; my $txt = join(' ', @{$i->{a}}); $CFG_UNKCWD = 1 if !cfg_innocent($txt) || length($ENV{CDPATH} // '') || $vars{CDPATH} }
+      if ($scoped) { $scw{$sk} = $new } else { $main = $new }
+    }
+  }
+  for my $i (@info) {   # sh -c 'text' and eval 'text': judged now, so the commands after it know whether it runs a program that reads their output
+    next unless defined $i->{inline}; $CFG_LASTNR = 0;
+    { local $CFG_INH{taint} = $taint; local $CFG_INH{shadow} = {%shadow}; $i->{inline_hits} = [cfg_opaque($i->{inline}, $i->{cw}, $depth + 1, \%vars)] }
+    $i->{inline_nr} = $CFG_LASTNR;
+  }
+  if (grep { !$_->{empty} && $_->{b} =~ /^(?:read|mapfile|readarray)$/ } @info) {   # read NAME in a loop fed by a reader: NAME carries the paths that reader printed
+    my @feed;
+    for my $i (@info) {
+      next if $i->{empty} || $i->{cd} || !($i->{reader} || $i->{plain});
+      for my $x (@{$i->{w}}, @{$i->{c}{in}}) { my $n = cfg_names_word($x, $i->{cw}, \%vars, 0, !$i->{c}{gl}{$x}); if ($n) { push @feed, $n->[1]; push @feed, '*' if $n->[0] =~ /folder/; last } }
+    }
+    if (@feed) { for my $i (@info) { next if $i->{empty} || $i->{b} !~ /^(?:read|mapfile|readarray)$/; my @nm = grep { /^[A-Za-z_]\w*$/ } grep { !/^-/ } @{$i->{a}}; @nm = ('REPLY') unless @nm; push @{$vars{$_}}, @feed for @nm } }
+  }
+  my ($first, $prev, %staged);
+  { my $k = 0; $_->{pos} = $k++ for @info }
+  my ($nr) = grep { !$_->{empty} && !$_->{cd} && !$_->{reader} && !$_->{plain} } @info; my $has_nr = ($nr || grep { $_->{inline_nr} } @info) ? 1 : 0;   # a command that is neither a known reader nor a plain builtin
+  $CFG_FLAG{nr} //= $nr->{b} if $nr;
+  my $PROSE = qr/^(?:-[a-zA-Z]*m|--message|-b|--body|-t|--title|--notes?|--description|-f|-F|--field|--raw-field)$/;
+  my $stg = sub { my ($x, $cwx) = @_; my $e = cfg_expand($x); return undef if $e =~ /[\$\x60*?\[{]/ || !length $e; return fc(cfg_norm($e, $cwx)) };
+  for my $i (@info) {
+    my $c = $i->{c}; my $b = $i->{b}; my $cw = $i->{cw}; local $CFG_NOFINAL = ($b eq 'rm' || $b eq 'unlink') ? 1 : 0;
+    if ($prev && !$prev->{empty} && @{$prev->{w} || []}) { $vars{_} = [$prev->{w}[-1]] }   # $_ is the last word of the command before
+    $prev = $i;
+    for my $sb (@{$c->{subs}}) { push @hits, cfg_opaque($sb, $cw, $depth + 1) }   # command substitution inside an unquoted here-document: judged on its own
+    for my $t (@{$c->{r}}, @{$c->{rw}}) {   # a redirect that writes: whatever the command is
+      my $n = cfg_names_word($t, $cw, \%vars, 1, !$c->{gl}{$t}) or next;
+      push @hits, [$n->[0], $n->[1], 'opaque', length $b ? "$b, with a redirect that writes to it" : 'a redirect that writes to it'];
+    }
+    if ($b eq 'ln' && !$i->{empty} && grep { /^-[a-zA-Z]*s/ } @{$i->{a}}) {   # a symbolic link made on this line: later words that go through it are followed
+      my @p = grep { !/^-/ } @{$i->{a}};
+      if (@p) {
+        my ($tg, $lk) = ($p[0], @p > 1 ? $p[1] : basename1($p[0])); my $te = cfg_expand($tg); my $tabs;
+        if ($te =~ /[\$\x60*?\[{]/) { my $u = cfg_unres($te); my ($re) = cfg_glob_re(cfg_norm($u, $cw), 1); my $qr = defined $re ? eval { qr/$re/i } : undef; ($tabs) = $qr ? grep { $_ =~ $qr } cfg_anchors() : () }
+        else { $tabs = real_path($te, $cw) }
+        my $le = cfg_expand($lk); if (defined $tabs && $le !~ /[\$\x60*?\[{]/) { my $lr = real_path($le, $cw); $CFG_LINKS{fc $lr} = $tabs if defined $lr; %CFG_RPC = () }
+      }
+    }
+    next if $i->{cd} || $i->{empty};
+    if (defined $i->{inline}) {   # the text is judged with the variables and the folder of this line; operands left after it are positional parameters
+      push @hits, @{$i->{inline_hits} || []};
+      for my $x (@{$i->{iextra}}) { my $n = cfg_names_word($x, $cw, \%vars, 0, !$c->{gl}{$x}); if ($n) { push @hits, [$n->[0], $n->[1], 'opaque', $b]; last } }
+    }
+    if ($i->{wrapper}) { for my $x (@{$i->{wdrop} || []}) { next if $x =~ /^[A-Za-z_]\w*\+?=/; my $n = cfg_names_word($x, $cw, \%vars, 0, !$c->{gl}{$x}); if ($n) { push @hits, [$n->[0], $n->[1], 'opaque', $i->{wrapper}]; last } } }   # an operand of the wrapper itself (script FILE cmd, env -C DIR cmd) is not an operand of the program it runs
+    my $ro = ($i->{reader} || $i->{plain}) ? 1 : 0; my $ftext = 0;
+    my @w = @{$i->{w}}; my $named;
+    my $msgfeed = ($b eq 'gh' || ($b eq 'git' && grep { /^(?:commit|tag|merge|notes|revert)$/ } @{$i->{a}}[0 .. ($#{$i->{a}} > 5 ? 5 : $#{$i->{a}})])) ? 1 : 0;   # a here-document that feeds a commit message or a pull request body is text
+    my $heredata = (($i->{reader} || $b eq 'tee' || $b eq 'sponge' || $msgfeed) && !@se && !$c->{psub}) ? 1 : 0;
+    if ($heredata && $c->{pipe} && $has_nr && !$msgfeed) {   # a here-document piped on: the program that reads it can use the path it names
+      for my $t ($c->{here}, $c->{hs}) { next unless defined $t && length $t; my $hn = cfg_text_names(cfg_with_vars($t, \%vars), $cw, \%vars, 0) or next;
+        my ($later) = grep { $_->{pos} > $i->{pos} && !$_->{empty} && !$_->{cd} && ($_->{inline_nr} || (!$_->{reader} && !$_->{plain})) && ($_->{b} !~ /^(?:tee|sponge)$/ || ($_->{wrapper} // '') =~ /\bxargs\b/) } @info;
+        push @hits, [$hn->[0], $hn->[1], 'opaque', $later->{b}] if $later; last }
+    }
+    my $prose = ($b eq 'git' || $b eq 'gh') ? 1 : 0;   # the text of -m, --message, --body and --title is not an operand
+    my @opw = $prose ? (map { $w[$_] } grep { !($w[$_] =~ /^--(?:message|body|title|notes?|description)=/ || ($_ && $w[$_ - 1] =~ $PROSE) || ($b eq 'gh' && ($w[1] // '') eq 'api' && $_ >= 2 && $w[$_] =~ m{^(?:repos|orgs|users|user|search|gists|teams|installation|app|enterprises)(?:/|$)})) } 0 .. $#w) : @w;   # the text of -m and --body, and the endpoint of gh api, are not operands
+    # a file written earlier on this line whose text names a protected path, run by an interpreter, a shell, source or crontab, or directly
+    my $isexec = ($CFG_SHELLS{$b} || $CFG_INTERP{($b =~ s/^(python)[\d.]*$/$1/r)} || $b =~ /^(?:source|\.|crontab|at|batch|launchctl|osascript|parallel)$/) ? 1 : 0;
+    if (%staged && !$ro) { for my $k (0 .. $#w) { next unless $k == 0 || $isexec; my $p = $stg->($w[$k], $cw); if (defined $p && $staged{$p}) { $named = [$staged{$p}[0], $staged{$p}[1]]; last } } }
+    if (!$named) { for my $x (@opw, @{$i->{envv}}, @{$c->{in}}, @{$c->{rw}}) { $named = cfg_names_word($x, $cw, \%vars, 0, $c->{gl}{$x} ? 0 : 1); last if $named } }
+    if (!$named && $i->{plain} && $b =~ /^(?:export|declare|typeset|readonly)$/) {   # export NAME: the value the line gave NAME goes to every later program
+      for my $x (@{$i->{a}}) { next if $x =~ /^-/; (my $nm = $x) =~ s/=.*//s; for my $v (@{$vars{$nm} || []}) { $named = cfg_names_word($v, $cw, \%vars); last if $named } last if $named }
+    }
+    if (!$named && !$ro && $CFG_BULK{$b}) { my $bd = cfg_bulk_dest($b, $i->{a}, $cw); $named = $bd if $bd }
+    if (!$named && !$ro && $b eq 'find') { for my $x (@{$i->{a}}) { last if $x =~ /^[-!(]/; my $e = cfg_expand($x); next if $e =~ /[\$\x60*?\[{]/; my $r = real_path($e, $cw) // next; my $why = cfg_inside_root($r) or next; $named = [$why, $r]; last } }
+    if (!$named && !$heredata) {
+      $ftext = 1;   # from here on the names come from text (a program, a body), not from a file the command reads
+      for my $t (cfg_code_args($b, \@{$i->{a}})) {
+        $named = cfg_text_names(cfg_with_vars($t, \%vars), $cw, \%vars, 1); last if $named;
+        if ($t =~ /\b(?:exec|eval)\s*\(/ && $t =~ /b(?:64|32|85)decode|a85decode|decompress|unhexlify|fromhex|marshal\.loads|codecs\.decode/) { $named = ['a program that is decoded as it runs (the guard cannot read it)', 'a decoded program']; last }
+      }
+      for my $t ($c->{here}, $c->{hs}) { last if $named; $named = cfg_text_names(cfg_with_vars($t, \%vars), $cw, \%vars, 1) if defined $t && length $t }
+      for my $k (0 .. $#w) { my $x = $w[$k]; last if $named; next if $prose && ($x =~ /^--(?:message|body|title|notes?|description)=/ || ($k && $w[$k - 1] =~ $PROSE)); next if $b =~ /^g?sed$/ && cfg_sed_safe($x); $named = cfg_text_names(cfg_with_vars(length($x) > 4000 ? $x : cfg_drop_subs($x), \%vars), $cw, \%vars, 0) if length($x) > 7 && $x =~ /[\s'"\x60;,()<>|&=:{}\[\]\\]/ }
+      for my $x (@{$i->{envv}}) { last if $named; $named = cfg_text_names($x, $cw, \%vars, 0) if length($x) > 7 && $x =~ /[\s'"\x60;,()<>|&=:{}\[\]\\]/ }
+    }
+    if (!$named && !$ro && !$heredata) {   # a program run in a folder that holds settings, or in the code-guard folder, can change them without naming them
+      my $rcw = real_path($cw, '/'); my $cp = defined $rcw ? (protected_target("$rcw/x") // cfg_parent($rcw)) : undef;
+      $named = [$cp, $rcw] if $cp;
+    }
+    # a file this command writes (a redirect, tee) whose text names a protected path or mentions .claude together with settings: later commands that run it are changes
+    { my @tg = (@{$c->{r}}, @{$c->{rw}}); push @tg, grep { !/^-/ } @{$i->{a}} if $b eq 'tee' || $b eq 'sponge';
+      if (@tg) { my $txt = join("\n", map { defined $_ ? $_ : () } $c->{here}, $c->{hs}, ($b =~ /^(?:echo|printf)$/ ? @{$i->{a}} : ()));
+        my $sn = length $txt ? cfg_text_names($txt, $cw, \%vars, 1) : undef;
+        if ($sn) { for my $t (@tg) { my $p = $stg->($t, $cw); $staged{$p} = $sn if defined $p } } } }
+    next unless $named;
+    $first //= $named;
+    if ($ro) {
+      my $flow = ($c->{outer} && (!$CFG_CONTENT{$b} || $ftext)) ? 1 : 0;   # a reader that prints a file's text does not hand its path on, but text it was given (a here-document) can be a program
+      if ($flow) {   # what this substitution prints becomes arguments of the command it sits in
+        my ($o, $n) = ($c->{outer}, 0);
+        while ($o && $n++ < 8) {
+          my $oi = $info_of{"$o"} or last;
+          if ($assign_of{"$o"}) { push @{$vars{$_}}, $named->[1] for @{$assign_of{"$o"}}; last }
+          last if $oi->{empty};
+          if (!$oi->{reader} && !$oi->{plain} && !$oi->{cd}) { push @hits, [$named->[0], $named->[1], 'opaque', $oi->{b}]; last }
+          last if $oi->{cd};
+          $o = $oi->{c}{outer};
+        }
+      }
+      if ($i->{plain} && $has_nr) {   # export P=path, set -- path, printf -v, read <<<, echo path | prog: a later non-reader on the line receives the path through the environment, the positional parameters, a variable or a pipe
+        my $printer = ($b eq 'echo' || ($b eq 'printf' && !grep { /^-v/ } @{$i->{a}})) ? 1 : 0;   # echo and printf only print: they matter when piped, and for a file or guard path, not for a mention of the folder
+        if (!$printer || ($c->{pipe} && $named->[0] !~ /^(?:the folder that holds your user settings|a \.claude folder under )/)) {
+          my ($later) = grep { $_->{pos} > $i->{pos} && !$_->{empty} && !$_->{cd} && ($_->{inline_nr} || (!$_->{reader} && !$_->{plain})) && ($_->{b} !~ /^(?:tee|sponge)$/ || ($_->{wrapper} // '') =~ /\bxargs\b/) } @info;
+          push @hits, [$named->[0], $named->[1], 'opaque', $later->{b}] if $later;
+        }
+      }
+      next;
+    }
+    next if $b =~ /^(?:cp|rsync|ditto|zip|tar|bsdtar|gtar)$/ && !@{$i->{envn}} && !$taint && cfg_cp_reads(\@{$i->{a}}, $cw, \%vars, $b);
+    next if $b eq 'mv' && !@{$i->{envn}} && !$taint && cfg_mv_ok(\@{$i->{a}}, $cw, \%vars);
+    push @hits, [$named->[0], $named->[1], 'opaque', $i->{wrapper} ? "$i->{wrapper} $b" : $b];
+  }
+  if (!@hits && $first && @se) { push @hits, [$first->[0], $first->[1], 'opaque', join(' and ', uniq(@se)) . ', which takes its input from this line,'] }
+  if (!@hits) {   # a program that is decoded as it runs (base64 -d | sh) cannot be read: shells and interpreters that take their program from a decoder in the same pipeline
+    my $isdec = sub { my $x = shift; return 0 if $x->{empty}; my @xa = @{$x->{a} || []};
+      return ($x->{b} =~ /^(?:base64|basenc)$/ && grep { /^(?:-d|-D|--decode|--base64|-[a-zA-Z]*d)$/ } @xa) || ($x->{b} eq 'xxd' && grep { /^-[a-zA-Z]*r/ } @xa) || ($x->{b} eq 'openssl' && grep { /^(?:-d|base64|-base64|enc)$/ } @xa) || $x->{b} =~ /^(?:gunzip|zcat|gzcat|bzcat|xzcat|unxz|bunzip2|uudecode)$/ ? 1 : 0 };
+    my ($d) = grep { $isdec->($_) && $_->{c}{pipe} } @info;
+    if ($d) { my ($sh) = grep { $_->{pos} > $d->{pos} && $_->{se} && ($CFG_SHELLS{$_->{b}} || $CFG_INTERP{($_->{b} =~ s/^(python)[\d.]*$/$1/r)}) } @info; push @hits, ['a program that is decoded as it runs (the guard cannot read it)', 'a decoded program', 'opaque', "$sh->{b}, which runs a decoded program,"] if $sh }
+  }
+  $CFG_LASTNR = $has_nr ? 1 : 0;
+  return @hits;
+}
+sub bash_config_gate {   # D2 for Bash and Monitor: writes to settings files or the code-guard folder, runs of its installer, Claude Code starts without these hooks (cfg_hits), then the known-readers pass (cfg_opaque): a command that names a protected path and is not a known reader is a change. A limit hit while checking (size, time, depth, a cap on expansions) denies a command that has a program other than a known reader and any text that could name a protected path. Indirect routes (scripts run by name, encodings, paths built at run time) are only partly seen.
+  my $in = shift; return text_config_gate($in) if ($in->{tool_name} // '') eq 'PowerShell';
+  my $ti = tin($in);
+  my $cmd = $ti->{command}; return undef unless defined $cmd && !ref $cmd && length $cmd;
+  $cmd =~ tr/\0//d;   # a NUL byte cannot reach a program argument; dropping it keeps '~/.cla<NUL>ude/settings.json' protected and keeps Perl from warning about NUL in a path
+  if (length($cmd) > 262_144) { my $c2 = $cmd =~ /\.claude\/projects/i ? cfg_strip_projects($cmd) : $cmd; return config_gate($in, 'a command longer than 256 KB', 'Claude Code settings or the code-guard files (too long to check)') if $c2 =~ /\.claude\/settings|disableAllHooks|CLAUDE_CONFIG_DIR|code-guard/ }
+  my $cwd = $in->{cwd}; $cwd = '/' unless defined $cwd && !ref $cwd && length $cwd;
+  %CFG_FLAG = (); %CFG_LINKS = (); %PT_STATC = (); %CFG_LIVE = (); $CFG_UNKCWD = 0; $CFG_DOTS = ($cmd =~ /g_*l_*o_*b_*d_*o_*t_*s|d_*o_*t_*g_*l_*o_*b|\((?:#q)?[A-Za-z.^\/=@*+<>0-9-]*D[A-Za-z.^\/=@*+<>0-9-]*\)/i) ? 1 : 0;
+  my ($h) = cfg_hits($cmd, $cwd);
+  if (!$h) {
+    %CFG_RPC = ();
+    my @o = eval { cfg_opaque($cmd, $cwd) };
+    if ($@) { note_error('known-readers pass failed: ' . substr($@, 0, 200)); @o = cfg_innocent($cmd) ? () : (['a settings or guard path (code-guard could not finish checking this command)', 'unparsed command', 'opaque', 'this command']) }   # a failure of the check treats a command that could name one as a change
+    elsif (!@o && $CFG_FLAG{capped} && ($CFG_FLAG{hidden} || $CFG_FLAG{nr}) && !cfg_innocent($cmd)) { @o = (['a settings or guard path (code-guard hit a limit while checking this command: ' . $CFG_FLAG{capped} . ')', 'the command', 'opaque', $CFG_FLAG{nr} // 'a command it could not read']) }
+    ($h) = @o;
+  }
+  return undef unless $h;
+  return config_gate($in, $h->[1], $h->[0], $h->[2], $h->[3]);
+}
+
+sub text_config_gate {   # PowerShell only: the plain-text check (the rules above read sh syntax): backslashes, $HOME, $env:USERPROFILE and Join-Path are normalized; indirect routes (variables, scripts, encodings) are not seen
+  my $in = shift; my $cmd = tin($in)->{command} // ''; return undef unless length $cmd && !ref $cmd;
+  my $hit; my $home = $ENV{HOME} // '';
+  (my $n = $cmd) =~ tr{\\}{/};
+  $n =~ s{\$env:(?:USERPROFILE|HOME)\b|\$\{env:(?:USERPROFILE|HOME)\}|\$HOME\b|\$\{HOME\}}{$home}g if length $home;
+  if ($n =~ /(\.claude\/settings[\w.-]*\.json|disableAllHooks|CLAUDE_CONFIG_DIR)/) { $hit = $1 }
+  elsif ($n =~ /\bJoin-Path\b/i && cfg_text_pair($n)) { $hit = 'a .claude path joined from parts' }
+  elsif ($cmd =~ /\bclaude\b/ && $cmd =~ /(?<![\w-])(--bare|--settings)(?![\w-])/) { $hit = "claude $1" }
+  else {
+    (my $c2 = $cmd) =~ s{\S*/sessions/[\w.-]+/(?:out/\d+\.txt|ledger\.jsonl)}{}g;   # reading a saved output or a ledger is fine
+    for my $g (guard_dirs(), '.claude/code-guard') { if (index($c2, $g) >= 0 || index($n, $g) >= 0) { $hit = $g; last } }
+  }
+  return undef unless defined $hit;
+  return config_gate($in, "command text $hit", 'Claude Code settings or the code-guard files');
+}
+# ---------- shell analysis ----------
+my %NETCMD = map { $_ => 1 } qw(curl wget http https xh httpie curlie aria2c axel lynx links w3m elinks nc ncat netcat socat telnet ftp tftp lftp
+  dig nslookup host whois ping ping6 traceroute traceroute6 mtr arping nmap networkquality networkQuality speedtest speedtest-cli iperf iperf3);
+my %CLOUD = map { $_ => 1 } qw(aws gcloud gsutil bq az kubectl helm terraform pulumi doctl flyctl fly heroku vercel netlify firebase wrangler supabase
+  stripe ngrok cloudflared tailscale oc eksctl argocd vault consul nomad jfrog sentry-cli);
+my %INTERP = map { $_ => 1 } qw(python python2 python3 pypy pypy3 node nodejs deno ruby perl php lua Rscript swift osascript tclsh groovy kotlin);
+my %SHELL = map { $_ => 1 } qw(sh bash zsh dash ksh mksh fish csh tcsh);
+my %LOCALCMD = map { $_ => 1 } qw(for case select esac in ]] [ test echo printf true false : return exit break continue shift wait read local unset alias
+  unalias type which whereis hash set shopt declare typeset readonly let history jobs fg bg kill umask ulimit cat grep egrep fgrep rg ag ack sed awk gawk
+  head tail less more wc sort uniq cut tr tee ls stat file diff cmp jq yq mkdir rm rmdir cp mv ln touch chmod chown basename dirname realpath readlink
+  date sleep pwd);
+my %GIT_BUILTIN = map { $_ => 1 } qw(add am annotate apply archive bisect blame branch bundle cat-file check-attr check-ignore checkout cherry cherry-pick citool clean clone
+  column commit commit-graph commit-tree config count-objects credential describe diff diff-files diff-index diff-tree difftool fast-export fast-import fetch fetch-pack
+  filter-branch for-each-ref for-each-repo format-patch fsck gc get-tar-commit-id grep gui hash-object help hook http-fetch http-push index-pack init instaweb interpret-trailers
+  log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-tree mktag mktree multi-pack-index mv name-rev notes p4 pack-objects
+  pack-refs patch-id prune prune-packed pull push range-diff read-tree rebase reflog remote repack replace request-pull rerere reset restore rev-list rev-parse revert rm
+  send-email send-pack shortlog show show-branch show-index show-ref sparse-checkout stage stash status stripspace submodule svn switch symbolic-ref tag unpack-file
+  unpack-objects update-index update-ref update-server-info var verify-commit verify-pack verify-tag version whatchanged worktree write-tree lfs);
+
+sub add_item {
+  my ($ctx, $it) = @_;
+  if ($ctx->{infile}) { return add_possible($ctx, "script-calls-$it->{kind}", 'a script file runs: ' . $it->{summary}) }
+  push @{$ctx->{r}{items}}, $it;
+}
+sub add_possible { my ($ctx, $kind, $summary) = @_; push @{$ctx->{r}{possible}}, {kind => $kind, summary => $summary} }
+
+sub balanced {
+  my ($sr, $open, $close) = @_;
+  my $depth = 1; my $start = pos($$sr);
+  while (pos($$sr) < length $$sr) {
+    if ($$sr =~ /\G'[^']*'/gc) { next }
+    if ($$sr =~ /\G"(?:[^"\\]|\\.)*"/gcs) { next }
+    if ($$sr =~ /\G\\./gcs) { next }
+    if ($$sr =~ /\G\Q$open\E/gc) { $depth++; next }
+    if ($$sr =~ /\G\Q$close\E/gc) { $depth--; return substr($$sr, $start, pos($$sr) - $start - 1) if $depth == 0; next }
+    $$sr =~ /\G./gcs;
+  }
+  return substr($$sr, $start);
+}
+sub ansi_c {
+  my $s = shift;
+  $s =~ s/\\x([0-9a-fA-F]{1,2})/chr(hex $1)/ge; $s =~ s/\\u([0-9a-fA-F]{1,4})/chr(hex $1)/ge; $s =~ s/\\U([0-9a-fA-F]{1,8})/(hex($1) <= 0x10FFFF ? chr(hex $1) : '')/ge; $s =~ s/\\([0-7]{1,3})/chr(oct $1)/ge;
+  my %e = (n => "\n", t => "\t", r => "\r", a => "\a", b => "\b", e => "\e", f => "\f", v => "\x0b", "'" => "'", '"' => '"', '\\' => '\\', '?' => '?');
+  $s =~ s/\\(.)/exists $e{$1} ? $e{$1} : "\\$1"/ge; return $s;
+}
+sub lex {
+  my ($s) = @_;
+  my (@cmds, @subs, @hd);
+  my $cmd = {words => []}; my $word; my ($redir, $hstr) = (0, 0);
+  my $endw = sub {
+    return unless defined $word;
+    if ($redir) { $cmd->{stdin_file} = $word if $redir == 2; $redir = 0 } elsif ($hstr) { $cmd->{herestring} = $word; $hstr = 0 } else { push @{$cmd->{words}}, $word }
+    undef $word;
+  };
+  my $endc = sub { $endw->(); push @cmds, $cmd if @{$cmd->{words}}; $cmd = {words => []} };
+  my $var = sub { my $n = shift; $n =~ s/^[#!]//; $n =~ s/[:\[\/%#^,~@].*$//s; return "\x02$n\x03" };
+  pos($s) = 0; my $len = length $s;
+  while (pos($s) < $len) {
+    if ($s =~ /\G[ \t\r]+/gc) { $endw->(); next }
+    if ($s =~ /\G\\\n/gc) { next }
+    if ($s =~ /\G\n/gc) {
+      $endw->();
+      while (my $h = shift @hd) {
+        my ($c, $delim, $strip) = @$h; my $body = '';
+        while (pos($s) < $len && $s =~ /\G([^\n]*)(\n|\z)/gc) { my $line = $1; my $l2 = $line; $l2 =~ s/^\t+// if $strip; last if $l2 eq $delim; $body .= "$line\n" }
+        $c->{heredoc} = ($c->{heredoc} // '') . $body;
+      }
+      $endc->(); next;
+    }
+    if ($s =~ /\G(?:&&|\|\|)/gc) { $endc->(); next }
+    if (!defined $word && $s =~ /\G#[^\n]*/gc) { next }
+    if ($s =~ /\G\d*<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|<>()]+))/gc) { $endw->(); push @hd, [$cmd, $2 // $3 // $4, $1 eq '-']; next }
+    if ($s =~ /\G\d*<<<[ \t]*/gc) { $endw->(); $hstr = 1; next }
+    if ($s =~ /\G[<>]\(/gc) { push @subs, balanced(\$s, '(', ')'); $word = ($word // '') . "\x01P"; next }
+    if ($s =~ /\G(\d+|&)?(>>|>&|<&|>\||<>|>|<)[ \t]*/gc) { my ($fd, $op) = ($1 // '', $2); $endw->(); $redir = ($op eq '<' && ($fd eq '' || $fd eq '0')) ? 2 : 1; next }
+    if ($s =~ /\G(;;&?|;&|\|&|[|&;()])/gc) { my $op = $1; my $prev = $cmd; $endc->(); $cmd->{pipe} = $prev if $op eq '|' || $op eq '|&'; next }
+    if ($s =~ /\G'([^']*)'?/gc) { $word = ($word // '') . $1; next }
+    if ($s =~ /\G\$'((?:[^'\\]|\\.)*)'?/gcs) { $word = ($word // '') . ansi_c($1); next }
+    if ($s =~ /\G\$\(\(/gc) { balanced(\$s, '(', ')'); $s =~ /\G\)/gc; $word = ($word // '') . "\x01A"; next }
+    if ($s =~ /\G\$\(/gc) { push @subs, balanced(\$s, '(', ')'); $word = ($word // '') . "\x01C"; next }
+    if ($s =~ /\G\x60((?:[^\x60\\]|\\.)*)\x60?/gcs) { (my $in = $1) =~ s/\\(.)/$1/g; push @subs, $in; $word = ($word // '') . "\x01C"; next }
+    if ($s =~ /\G"/gc) {
+      $word //= '';
+      while (pos($s) < $len) {
+        if ($s =~ /\G"/gc) { last }
+        if ($s =~ /\G\\([\\"\$\x60\n])/gc) { $word .= $1 eq "\n" ? '' : $1; next }
+        if ($s =~ /\G\$\(\(/gc) { balanced(\$s, '(', ')'); $s =~ /\G\)/gc; $word .= "\x01A"; next }
+        if ($s =~ /\G\$\(/gc) { push @subs, balanced(\$s, '(', ')'); $word .= "\x01C"; next }
+        if ($s =~ /\G\x60((?:[^\x60\\]|\\.)*)\x60?/gcs) { (my $in = $1) =~ s/\\(.)/$1/g; push @subs, $in; $word .= "\x01C"; next }
+        if ($s =~ /\G\$\{([^}]*)\}/gc) { $word .= $var->($1); next }
+        if ($s =~ /\G\$([A-Za-z_]\w*|[0-9@*#?\$!-])/gc) { $word .= $var->($1); next }
+        if ($s =~ /\G([^"\\\$\x60]+|.)/gcs) { $word .= $1; next }
+      }
+      next;
+    }
+    if ($s =~ /\G\$\{([^}]*)\}/gc) { $word = ($word // '') . $var->($1); next }
+    if ($s =~ /\G\$([A-Za-z_]\w*|[0-9@*#?\$!-])/gc) { $word = ($word // '') . $var->($1); next }
+    if ($s =~ /\G\\(.)/gcs) { $word = ($word // '') . $1; next }
+    if ($s =~ /\G([^\s'"\\\$\x60|&;()<>]+)/gc) { $word = ($word // '') . $1; next }
+    $s =~ /\G(.)/gcs; $word = ($word // '') . $1;
+  }
+  $endc->();
+  return (\@cmds, \@subs);
+}
+sub resolve {
+  my ($w, $ctx) = @_; my $dyn = 0;
+  $w =~ s{\x02([^\x03]*)\x03}{ my $n = $1; exists $ctx->{vars}{$n} ? $ctx->{vars}{$n} : $n eq 'HOME' ? ($ENV{HOME} // '') : $n eq 'PWD' ? $ctx->{cwd} : do { $dyn = 1; '' } }ge;
+  $dyn = 1 if $w =~ s/\x01[A-Z]//g;
+  $w =~ s{^~(?=/|$)}{$ENV{HOME} // '~'}e;
+  return ($w, $dyn);
+}
+sub pipe_text {
+  my ($p, $ctx) = @_; return undef unless $p;
+  return $p->{heredoc} // $p->{herestring} if defined($p->{heredoc} // $p->{herestring});
+  my @w = map { [resolve($_, $ctx)] } @{$p->{words}}; return undef unless @w;
+  my $b = basename1($w[0][0]);
+  return undef if grep { $_->[1] } @w;
+  return join(' ', map { $_->[0] } @w[1 .. $#w]) if $b eq 'echo' || $b eq 'printf';
+  return readable_text(abspath($w[-1][0], $ctx->{cwd})) if $b eq 'cat' && @w == 2;
+  return undef;
+}
+sub secret_path {
+  my $bn = basename1(shift // '');
+  return ($bn =~ /^\.env(?:\.|$)/i || $bn =~ /\.(?:pfx|p12|jks|keystore|bks|pem|key|der|csv|tsv)$/i || $bn =~ /(?:^|[._-])(?:secrets?|credentials?)(?:[._-]|$)/i) ? 1 : 0;
+}
+sub readable_text { my $f = shift; return undef if !defined $f || secret_path($f) || !-f $f || -s _ > 1_048_576; my $t = slurp($f, 1_048_576); return (defined $t && $t !~ /\x00/) ? $t : undef }
+sub stdin_file_text { my ($c, $ctx) = @_; return undef unless defined $c->{stdin_file}; my ($p, $dy) = resolve($c->{stdin_file}, $ctx); return undef if $dy; return readable_text(abspath($p, $ctx->{cwd})) }
+sub pkg_script {
+  my ($name, $ctx, $depth) = @_;
+  my $d = $ctx->{cwd} // ''; my $pj;
+  for (1 .. 20) { if (-f "$d/package.json") { $pj = "$d/package.json"; last } last unless $d =~ s{/[^/]+$}{} && length $d }
+  return unless $pj;
+  my $j = eval { $J->decode(slurp($pj, 2_000_000) // '') }; return unless ref $j eq 'HASH' && ref $j->{scripts} eq 'HASH';
+  for my $n ("pre$name", $name, "post$name") { my $sc = $j->{scripts}{$n}; next unless defined $sc && !ref $sc; analyze_script($sc, {%$ctx, vars => {%{$ctx->{vars}}}, infile => 1}, $depth + 1) }
+  return;
+}
+sub analyze_script {
+  my ($s, $ctx, $depth) = @_;
+  return if !defined $s || $depth > 6 || $ctx->{budget}-- <= 0;
+  if (length($s) > 262_144) {   # byte limit on lexing: quote-heavy text takes more than linear time (L8)
+    add_possible($ctx, 'large-command', 'a ' . int(length($s) / 1024) . ' KB command, too large to parse, that names a network tool') if !$ctx->{infile} && $s =~ /\b(?:curl|wget|gh|git|ssh|scp|rsync|sftp|nc|ncat|telnet|ftp|http|https|xh|aria2c|npx|npm|pnpm|yarn|pip3?|brew|docker|kubectl|aws|gcloud|az|claude)\b/;
+    return;
+  }
+  my ($cmds, $subs) = lex($s);
+  analyze_script($_, $ctx, $depth + 1) for @$subs;
+  for my $c (@$cmds) {
+    my (@w, @d);
+    for my $x (@{$c->{words}}) { my ($v, $dy) = resolve($x, $ctx); push @w, $v; push @d, $dy }
+    while (@w && $w[0] =~ /^([A-Za-z_]\w*)=(.*)$/s) { if ($d[0]) { delete $ctx->{vars}{$1} } else { $ctx->{vars}{$1} = $2 } shift @w; shift @d }
+    next unless @w;
+    exec_words(\@w, \@d, $c->{heredoc} // $c->{herestring} // stdin_file_text($c, $ctx) // pipe_text($c->{pipe}, $ctx), $ctx, $depth, $c->{pipe} ? 1 : 0);
+  }
+}
+sub abspath { my ($p, $cwd) = @_; return $p if $p =~ m{^/}; return ($cwd // '.') . "/$p" }
+sub basename1 { my $p = shift // ''; $p =~ s{/+$}{}; $p =~ s{^.*/}{}; return $p }
+sub take_opts {
+  my ($w, $d, $with_arg) = @_;
+  while (@$w && $w->[0] =~ /^-/ && $w->[0] ne '-') { my $o = shift @$w; shift @$d; last if $o eq '--'; if ($with_arg && $o =~ $with_arg && @$w) { shift @$w; shift @$d } }
+}
+sub exec_words {
+  my ($wr, $dr, $stdin, $ctx, $depth, $piped) = @_;
+  my @w = @$wr; my @d = @$dr;
+  while (@w) {
+    my $a0 = $w[0];
+    if ($a0 =~ /^([A-Za-z_]\w*)=(.*)$/s) { if ($d[0]) { delete $ctx->{vars}{$1} } else { $ctx->{vars}{$1} = $2 } shift @w; shift @d; next }
+    if ($d[0] && ($a0 eq '' || $a0 !~ m{^[\w./+-]+$})) {
+      add_possible($ctx, 'dynamic-command', 'command name built at run time: ' . head(join(' ', @w))) unless $ctx->{infile};
+      return;
+    }
+    my $b = basename1($a0);
+    if ($b eq 'function') { shift @w; shift @d; shift @w; shift @d; next }
+    if ($b =~ /^(?:if|then|else|elif|fi|do|done|while|until|!|\{|\}|\[\[|time|coproc|nohup|builtin|unbuffer|chronic|noglob|exec)$/) {
+      shift @w; shift @d; take_opts(\@w, \@d, qr/^-a$/) if $b eq 'exec'; take_opts(\@w, \@d) if $b eq 'time'; next;
+    }
+    return if $LOCALCMD{$b};
+    if ($b eq 'export') { shift @w; shift @d; for my $i (0 .. $#w) { $ctx->{vars}{$1} = $2 if !$d[$i] && $w[$i] =~ /^([A-Za-z_]\w*)=(.*)$/s } return }
+    if ($b eq 'command') { shift @w; shift @d; if (@w && $w[0] =~ /^-[pvV]+$/) { my $o = shift @w; shift @d; return if $o =~ /[vV]/ } next }
+    if ($b eq 'env') { shift @w; shift @d;
+      while (@w && ($w[0] =~ /^-/ || $w[0] =~ /^[A-Za-z_]\w*=/)) {
+        my $o = shift @w; shift @d;
+        if ($o =~ /^(?:-S|--split-string)(?:=(.*))?$/s) { my $str = defined $1 ? $1 : (shift(@w) // ''); shift @d unless defined $1; return analyze_script(join(' ', $str, @w), $ctx, $depth + 1) }
+        if ($o =~ /^-(?:u|C|P)$|^--(?:unset|chdir)$/) { shift @w; shift @d }
+      } next }
+    if ($b =~ /^(?:nice|renice)$/) { shift @w; shift @d; take_opts(\@w, \@d, qr/^-n$/); next }
+    if ($b =~ /^g?timeout$/) { shift @w; shift @d; take_opts(\@w, \@d, qr/^-(?:s|k)$|^--(?:signal|kill-after)$/); shift @w; shift @d; next }
+    if ($b eq 'stdbuf') { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[ioe]$/); next }
+    if ($b =~ /^(?:sudo|doas)$/) { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[ugCDhprtUT]$/); next }
+    if ($b eq 'caffeinate') { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[tw]$/); next }
+    if ($b eq 'arch') { shift @w; shift @d; take_opts(\@w, \@d, qr/^-(?:e|arch)$/); next }
+    if ($b eq 'xcrun') { shift @w; shift @d; take_opts(\@w, \@d, qr/^--(?:sdk|toolchain)$/); next }
+    if ($b =~ /^(?:flock|lockf)$/) { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[wt]$/); shift @w; shift @d; next }
+    if ($b eq 'script') { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[tFT]$/); shift @w; shift @d; next }
+    if ($b eq 'watch') { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[nd]$|^--interval$/); return analyze_script(join(' ', @w), $ctx, $depth + 1) }
+    if ($b eq 'xargs') { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[IinLPsEdJR]$/); return unless @w; next }
+    if ($b eq 'parallel') { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[jSI]$/); my @c; while (@w && $w[0] ne ':::') { push @c, shift @w } return analyze_script(join(' ', @c), $ctx, $depth + 1) }
+    if ($b eq 'find') {
+      for (my $i = 1; $i <= $#w; $i++) {
+        next unless $w[$i] =~ /^-(?:exec|execdir|ok|okdir)$/;
+        my (@c, @cd); $i++;
+        while ($i <= $#w && $w[$i] !~ /^(?:;|\+)$/) { push @c, $w[$i]; push @cd, $d[$i]; $i++ }
+        exec_words(\@c, \@cd, undef, $ctx, $depth + 1) if @c;
+      }
+      return;
+    }
+    if ($SHELL{$b}) {
+      shift @w; shift @d;
+      while (@w && $w[0] =~ /^[-+]/) {
+        my $o = shift @w; shift @d;
+        if ($o =~ /^-[a-zA-Z]*c[a-zA-Z]*$/) { add_possible($ctx, 'dynamic-script', "$b -c with a script built at run time: " . head(join(' ', @w))) if $d[0] && !$ctx->{infile}; return analyze_script($w[0] // '', $ctx, $depth + 1) }
+        if ($o =~ /^-[a-zA-Z]*s/) { return defined $stdin ? analyze_script($stdin, $ctx, $depth + 1) : ($ctx->{infile} ? undef : add_possible($ctx, 'shell-stdin', "$b reads its script from stdin")) }
+        if ($o eq '-o' && @w) { shift @w; shift @d }
+      }
+      return analyze_file($w[0], $ctx, $depth, 0, 'sh') if @w;
+      return analyze_script($stdin, $ctx, $depth + 1) if defined $stdin;
+      return $ctx->{infile} ? undef : add_possible($ctx, 'shell-stdin', "$b reads its script from stdin (a pipe)");
+    }
+    if ($b eq 'eval') { shift @w; shift @d; add_possible($ctx, 'dynamic-script', 'eval of text built at run time: ' . head(join(' ', @w))) if (grep { $_ } @d) && !$ctx->{infile}; return analyze_script(join(' ', @w), $ctx, $depth + 1) }
+    if ($b eq 'source' || $b eq '.') { return analyze_file($w[1], $ctx, $depth, 0, 'sh') }
+    if ($b eq 'trap') { return analyze_script($w[1], $ctx, $depth + 1) }
+    if ($b eq 'cd' || $b eq 'pushd') { my $t = $w[1]; if (defined $t && !$d[1] && $t !~ /^-/) { $ctx->{cwd} = abspath($t, $ctx->{cwd}) } return }
+    if ($b eq 'git') { return git_cmd(\@w, \@d, $ctx, $depth) }
+    if ($b eq 'gh') { return gh_cmd(\@w, $ctx) }
+    if ($b eq 'claude') { return add_item($ctx, {kind => 'claude-cli', key => 'claude ' . join(' ', @w[1 .. $#w]), summary => head(join(' ', @w)), nodedupe => 1}) if grep { /^(?:-p|--print|update|install|mcp)$/ } @w; return }
+    if ($NETCMD{$b}) { return net_cmd($b, \@w, $ctx) }
+    if ($b =~ /^(?:ssh|mosh|autossh|sshpass)$/) { return if grep { /^-[VGQ]$/ } @w; return add_item($ctx, {kind => 'ssh', key => join(' ', @w), summary => head(join(' ', @w))}) }
+    if ($b =~ /^(?:scp|sftp|rsync)$/) { return add_item($ctx, {kind => $b, key => join(' ', @w), summary => head(join(' ', @w))}) if grep { m{^[\w.-]+\@[\w.-]+:|^[\w.-]+:(?!//)|^rsync://|::} } @w[1 .. $#w]; return }
+    if ($b eq 'openssl') { return add_item($ctx, {kind => 'openssl', key => join(' ', @w), summary => head(join(' ', @w))}) if ($w[1] // '') =~ /^(?:s_client|s_time|ocsp)$/; return }
+    if ($b eq 'open') { my @u = grep { m{^https?://}i } @w; return add_item($ctx, {kind => 'open-url', key => "open @u", summary => head(join(' ', @w)), nodedupe => 1}) if @u; return }
+    if ($CLOUD{$b}) { return if !defined $w[1] || $w[1] =~ /^(?:--version|-v|version|--help|-h|help|completion)$/; return add_item($ctx, {kind => 'cloud-cli', key => join(' ', @w), summary => head(join(' ', @w))}) }
+    if ($b =~ /^(?:npm|pnpm|yarn|bun)$/ && @w > 1) {
+      my @a = @w[1 .. $#w]; my $name;
+      if ($a[0] =~ /^(?:run|run-script)$/) { ($name) = grep { !/^-/ } @a[1 .. $#a] }
+      elsif ($b eq 'npm' && $a[0] =~ /^(?:test|t|start|stop|restart)$/) { $name = $a[0] eq 't' ? 'test' : $a[0] }
+      elsif ($b ne 'npm' && $a[0] !~ /^-/ && !pkg_net($b, \@w)) { $name = $a[0] }
+      return pkg_script($name, $ctx, $depth) if defined $name;
+    }
+    if ($b =~ /^(?:mvn|mvnw|gradle|gradlew|sbt|lein|bazel|bazelisk)$/) { return if grep { /^(?:-o|--offline|-v|--version|-h|--help)$/ } @w; return $ctx->{infile} ? undef : add_possible($ctx, 'build-tool', head(join(' ', @w)) . ' (may download dependencies)') }
+    if ($b eq 'xcodebuild' || ($b eq 'swift' && ($w[1] // '') =~ /^(?:build|package|test|run)$/) || ($b eq 'go' && ($w[1] // '') =~ /^(?:build|test|run|vet)$/)) { return $ctx->{infile} ? undef : add_possible($ctx, 'build-tool', head(join(' ', @w)) . ' (may download dependencies)') }
+    if ($b =~ /^g?make$/) { return make_target(\@w, $ctx, $depth) }
+    if (my $k = pkg_net($b, \@w)) { return add_item($ctx, {kind => $k, key => join(' ', @w) . ' @ ' . $ctx->{cwd}, summary => head(join(' ', @w)), nodedupe => ($k eq 'pkg-exec' ? 1 : 0)}) }
+    if ($b eq 'docker' || $b eq 'podman') { my $s = $w[1] // ''; return add_item($ctx, {kind => 'docker', key => join(' ', @w), summary => head(join(' ', @w))}) if $s =~ /^(?:pull|push|login|search)$/; add_possible($ctx, 'docker', head(join(' ', @w)) . ' (may pull images)') if $s =~ /^(?:run|build|compose|buildx)$/; return }
+    if ($INTERP{$b} || $b =~ /^python\d(?:\.\d+)?$/) { return interp_cmd($b, \@w, $stdin, $ctx, $depth) }
+    if ($a0 =~ m{/}) {
+      my $f = abspath($a0, $ctx->{cwd});
+      if (-l $f) { my $t = readlink($f) // ''; my $tb = basename1($t); if (length $tb && $tb ne $b && ($NETCMD{$tb} || $CLOUD{$tb} || $tb =~ /^(?:gh|git|ssh|scp|rsync)$/)) { $w[0] = $t; next } }
+      return analyze_file($a0, $ctx, $depth, 1);
+    }
+    return;
+  }
+}
+sub make_target {
+  my ($w, $ctx, $depth) = @_; my @a = @$w[1 .. $#$w]; my ($dir, $mf) = ($ctx->{cwd}, undef); my @targets;
+  while (@a) { my $o = shift @a; if ($o eq '-C') { $dir = abspath(shift(@a) // '.', $dir); next } if ($o =~ /^(?:-f|--file)$/) { $mf = shift @a; next } next if $o =~ /^-/ || $o =~ /=/; push @targets, $o }
+  $mf = defined $mf ? abspath($mf, $dir) : (grep { -f $_ } map { "$dir/$_" } qw(GNUmakefile makefile Makefile))[0];
+  my $t = readable_text($mf) // return;
+  my (%rec, $first, $cur);
+  for my $l (split /\n/, $t) {
+    if ($l =~ /^([A-Za-z0-9_.\/%-][^:=\s]*(?:[ \t]+[^:=\s]+)*)[ \t]*::?(?!=)/) { my @n = split ' ', $1; $cur = \@n; $first //= $n[0] unless $n[0] =~ /^\./; next }
+    if ($l =~ /^\t(.*)$/ && $cur) { (my $c = $1) =~ s/^[@+-]+//; push @{$rec{$_}}, $c for @$cur; next }
+    $cur = undef if $l =~ /\S/ && $l !~ /^\s*#/;
+  }
+  @targets = ($first) if !@targets && defined $first;
+  for my $tg (@targets) { analyze_script($_, {%$ctx, cwd => $dir, vars => {%{$ctx->{vars}}}, infile => 1}, $depth + 1) for @{$rec{$tg} || []} }
+  return;
+}
+sub npm_offline {   # 1 when npm runs with the bare flag --offline, which stops npm itself from using the network (the last of --offline, --no-offline and --offline=VALUE wins; words after -- are not npm's; --prefer-offline is another flag and still counts). A package's own lifecycle scripts are not covered by it.
+  my ($w) = @_; my $off = 0;
+  for my $x (@$w[1 .. $#$w]) { last if $x eq '--'; if ($x eq '--offline') { $off = 1 } elsif ($x eq '--no-offline' || $x =~ /^--offline=/) { $off = 0 } }
+  return $off;
+}
+sub pkg_net {
+  my ($b, $w) = @_; my $s = $w->[1] // ''; my $s2 = $w->[2] // '';
+  return 'pkg-exec' if $b =~ /^(?:npx|bunx|pnpx|uvx)$/;
+  return 'pkg' if $b =~ /^(?:npm|pnpm|yarn|bun)$/ && $s =~ /^(?:install|i|ci|add|update|up|upgrade|outdated|view|info|show|v|search|publish|login|logout|whoami|audit|create|dlx|unpublish|deprecate|dist-tag|owner|access|ping|x)$/ && !($b eq 'npm' && npm_offline($w));
+  return 'pkg' if $b eq 'yarn' && $s eq '';
+  return 'pkg' if $b =~ /^pip\d?(?:\.\d+)?$/ && $s =~ /^(?:install|download|search|index)$/ && !grep { $_ eq '--no-index' } @$w;
+  return 'pkg' if $b eq 'uv' && ($s =~ /^(?:add|sync|lock)$/ || ($s =~ /^(?:pip|tool|python)$/ && $s2 =~ /^(?:install|compile|upgrade)$/));
+  return 'pkg' if $b =~ /^(?:poetry|pipx)$/ && $s =~ /^(?:install|add|update|lock|publish|search|run|upgrade|inject)$/;
+  return 'pkg' if $b =~ /^(?:gem|bundle|bundler)$/ && $s =~ /^(?:install|update|fetch|search|push|outdated)$/;
+  return 'pkg' if $b eq 'cargo' && $s =~ /^(?:install|fetch|update|search|publish|add)$/;
+  return 'pkg' if $b eq 'go' && ($s =~ /^(?:get|install)$/ || ($s eq 'mod' && $s2 =~ /^(?:download|tidy)$/));
+  return 'pkg' if $b eq 'brew' && $s =~ /^(?:install|reinstall|upgrade|update|fetch|search|tap|bundle)$/;
+  return 'pkg' if $b =~ /^(?:port|mas|softwareupdate|apt|apt-get|yum|dnf|apk)$/ && $s =~ /^(?:install|update|upgrade|selfupdate|search|-i|--install|-l|--list)$/;
+  return 'pkg' if $b eq 'pod' && $s =~ /^(?:install|update|repo|search|trunk|outdated)$/;
+  return 'pkg' if $b =~ /^(?:flutter|dart)$/ && (($s eq 'pub' && $s2 =~ /^(?:get|upgrade|add|outdated|downgrade|publish|cache)$/) || ($b eq 'flutter' && $s =~ /^(?:upgrade|precache|downgrade)$/));
+  return undef;
+}
+my $NET_API = qr/\b(?:urllib|urlopen|requests\.(?:get|post|put|patch|delete|head|request|Session)|import\s+requests|http\.client|httpx|aiohttp|socket\.(?:socket|create_connection)|ftplib|smtplib|paramiko|websocket|fetch\s*\(|XMLHttpRequest|require\(\s*['"](?:https?|net|tls|dgram|axios|node-fetch|undici|got|ws|request)['"]\s*\)|from\s+['"](?:https?|node:https?|net|axios|node-fetch|undici|got|ws)['"]|Net::HTTP|open-uri|URI\.open|Faraday|HTTParty|RestClient|TCPSocket|LWP::|HTTP::Tiny|IO::Socket::(?:INET|IP|SSL)|WWW::Mechanize|URLSession|NSURLSession|NSURLRequest|NSURLConnection|curl_easy|Invoke-WebRequest|Invoke-RestMethod|do shell script|open location)/;
+my $NET_CMD_IN_CODE = qr/(?:\b(?:system|exec|spawn|execSync|spawnSync|popen|run|call|check_output|check_call|Popen|execFile|execFileSync)\s*\(\s*\[?\s*['"]|qx\(|\x60)\s*(?:\/\S*\/)?(?:gh|curl|wget|ssh|scp|nc)\b|['"]git['"]\s*,\s*['"](?:fetch|clone|pull|push|ls-remote)['"]|['"](?:gh|curl|wget)['"]\s*,/;
+sub code_scan {
+  my ($code, $what, $ctx, $extra) = @_;
+  return unless defined $code;
+  if ($code =~ /do shell script\s+"((?:[^"\\]|\\.)*)"/) { analyze_script($1, $ctx, 3) }
+  my $all = defined $extra ? "$extra\n$code" : $code;
+  if ($all =~ /($NET_API)/) { return add_possible($ctx, 'script-network', "$what uses $1") }
+  if ($all =~ /($NET_CMD_IN_CODE)/) { (my $m = $1) =~ s/\s+/ /g; return add_possible($ctx, 'script-runs-network-command', "$what runs: " . head($m)) }
+  return;   # a script that only mentions a URL is not recorded: a mention is not a call (the heuristic kind script-url is gone)
+}
+my %INLINE = (python => qr/^-c$/, node => qr/^(?:-e|-p|--eval|--print)$/, ruby => qr/^-e$/, perl => qr/^-[a-zA-Z]*[eE]$/, php => qr/^-r$/,
+  osascript => qr/^-e$/, lua => qr/^-e$/, Rscript => qr/^-e$/, groovy => qr/^-e$/, tclsh => qr/^$/, swift => qr/^-e$/, kotlin => qr/^-e$/, deno => qr/^$/);
+my %ARGOPT = (python => qr/^-[WXQ]$/, node => qr/^(?:-r|--require|--import|--loader|-C|--conditions|--env-file|--input-type)$/, ruby => qr/^-[IrCE]$/,
+  perl => qr/^-[Ix]$/, php => qr/^-[dcz]$/, osascript => qr/^-[ls]$/, lua => qr/^-l$/);
+sub interp_cmd {
+  my ($b, $w, $stdin, $ctx, $depth) = @_;
+  my @w = @$w; shift @w;
+  (my $fam = $b) =~ s/^(?:python\d?(?:\.\d+)?|pypy\d?)$/python/; $fam = 'node' if $fam eq 'nodejs';
+  if ($fam eq 'python' && grep { $_ eq '-m' } @w) {
+    my ($i) = grep { $w[$_] eq '-m' } 0 .. $#w; my $m = $w[$i + 1] // '';
+    return add_item($ctx, {kind => 'pkg', key => "$b -m " . join(' ', @w[$i + 1 .. $#w]) . " @ $ctx->{cwd}", summary => head(join(' ', $b, @w))}) if $m eq 'pip' && ($w[$i + 2] // '') =~ /^(?:install|download)$/;
+    return;
+  }
+  return add_item($ctx, {kind => 'deno-remote', key => "deno @w", summary => head(join(' ', $b, @w))}) if $b eq 'deno' && grep { m{^https?://} } @w;
+  my $inl = $INLINE{$fam} // qr/^-[ce]$/; my $argo = $ARGOPT{$fam} // qr/^$/;
+  my (@opts, @code);
+  for (my $i = 0; $i <= $#w; $i++) {
+    my $o = $w[$i];
+    if ($o =~ $inl && length $o) { push @code, $w[++$i] // ''; next }
+    if ($o eq '--') { $i++; return code_scan(join("\n", @code), "$b inline code", $ctx, join(' ', @opts)) if @code; return analyze_file($w[$i], $ctx, $depth, 0, $fam) if defined $w[$i]; last }
+    if ($o =~ /^-/ && $o ne '-') { push @opts, $o; if ($o =~ $argo && $i < $#w) { push @opts, $w[++$i] } next }
+    last if @code;
+    return analyze_file($o, $ctx, $depth, 0, $fam) if $o ne '-';
+    last;
+  }
+  return code_scan(join("\n", @code), "$b inline code", $ctx, join(' ', @opts)) if @code;
+  return code_scan($stdin, "$b code from stdin", $ctx, join(' ', @opts)) if defined $stdin;
+  return;
+}
+sub analyze_file {
+  my ($p, $ctx, $depth, $exec, $interp) = @_;
+  return unless defined $p && length $p;
+  my $f = abspath($p, $ctx->{cwd});
+  return if secret_path($f);
+  return unless -f $f;
+  my $size = -s _;
+  return add_possible($ctx, 'large-script', "runs $p (not scanned: " . int($size / 1024) . ' KB)') if $size > 1_048_576 && !$ctx->{infile};
+  my $t = slurp($f, 1_048_576) // ''; return if $t =~ /\x00/;
+  my $lang = $interp // '';
+  if (!$lang) {
+    if ($t =~ /^#!\s*(\S+)(?:[ \t]+(.*))?/) { my ($i1, $rest) = ($1, $2 // ''); $lang = basename1($i1); if ($lang eq 'env') { ($lang) = grep { !/^-/ && !/=/ } split ' ', $rest; $lang //= 'sh' } }
+    else { $lang = 'sh' }
+  }
+  $lang =~ s/[\d.]+$// if $lang =~ /^(?:python|ruby|perl|node)\d/;
+  if ($SHELL{$lang} || $lang eq 'sh') { return analyze_script($t, {%$ctx, vars => {%{$ctx->{vars}}}, infile => 1}, $depth + 1) }
+  return code_scan($t, "$lang script $p", $ctx);
+}
+sub url_local { my $u = shift; return $u =~ m{^(?:file://|https?://(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\])(?::\d+)?(?:/|$))}i ? 1 : 0 }
+sub net_cmd {
+  my ($b, $w, $ctx) = @_; my @a = @$w[1 .. $#$w];
+  return if grep { /^(?:--version|-V|--help|-h|--manual|-M)$/ } @a;
+  return if !@a && $b !~ /^(?:telnet|ftp|nc|ncat|socat)$/;
+  my @urls = grep { m{^[a-z][a-z0-9+.-]*://}i || m{^[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:/|$)} } @a;
+  return if @urls && !grep { !url_local($_) } @urls;
+  my $wr = net_writes($b, \@a) ? {skip => 1} : undef;
+  my @dn = grep { defined } map { github_local_deny($_, $wr) } @urls;
+  my ($deny) = ((grep { !ref $_ || $_->{hard} } @dn), @dn);   # a block (a pinned commit) wins over a hint when one command reads both
+  add_item($ctx, {kind => $b, key => join(' ', $b, @a), summary => head(join(' ', $b, @a)), local_deny => $deny,
+    save => ((@urls && !grep { !github_url($_) } @urls) ? 1 : 0), state => ((grep { url_state($_) } @urls) ? 1 : 0)});
+}
+my %CLONE_VAL = map { $_ => 1 } qw(-j --jobs --template --reference --reference-if-able -o --origin -b --branch --revision -u --upload-pack --depth --shallow-since --shallow-exclude --separate-git-dir --ref-format -c --config --server-option --filter --bundle-uri);   # git clone options that take their value as the next word
+sub clone_bundle_opt { my $x = shift; return ($x =~ /^--[\w-]+\z/ && length($x) >= 4 && index('--bundle-uri', $x) == 0) ? 1 : 0 }   # --bundle-uri, or a prefix of it down to --bu (git takes a long option by any prefix that names only it)
+sub clone_words {   # git clone [options] [--] REPO [DIR]: the words that are not options or an option's separate value (--depth 1, -b main, --reference PATH), so the first is the repo
+  my @r = @_; my @p;
+  while (@r) { my $x = shift @r; if ($x eq '--') { push @p, @r; last } if ($x =~ /^-/) { shift @r if $CLONE_VAL{$x} || clone_bundle_opt($x); next } push @p, $x }
+  return @p;
+}
+sub clone_bundles {   # the URIs a git clone is given with --bundle-uri (URI as the next word or after =, the option also by a prefix down to --bu): git fetches each before it clones
+  my @r = @_; my @u;
+  while (@r) {
+    my $x = shift @r; last if $x eq '--';
+    if ($x =~ /^(--[\w-]+)=(.*)\z/s && clone_bundle_opt($1)) { push @u, $2; next }
+    if (clone_bundle_opt($x)) { push @u, shift(@r) // ''; next }
+    shift @r if $x =~ /^-/ && $CLONE_VAL{$x};
+  }
+  return @u;
+}
+sub git_cmd {
+  my ($w, $d, $ctx, $depth) = @_; my @w = @$w; shift @w; my $gdir = $ctx->{cwd}; my %inl;
+  while (@w && $w[0] =~ /^-/) {
+    my $o = shift @w;
+    if ($o eq '-C') { $gdir = abspath(shift(@w) // '.', $gdir) }
+    elsif ($o eq '-c') { my $kv = shift(@w) // ''; $inl{lc $1} = $2 if $kv =~ /^alias\.([^=]+)=(.*)$/si }
+    elsif ($o =~ /^--(?:git-dir|work-tree|namespace|exec-path|super-prefix|config-env)$/) { shift @w }
+    elsif ($o =~ /^--(?:version|help)$|^-[vh]$/) { return }
+  }
+  return unless @w;
+  my $sub = shift @w;
+  if (!$GIT_BUILTIN{$sub}) {
+    my $al = exists $inl{lc $sub} ? $inl{lc $sub} : git_alias($sub, $gdir);
+    if (defined $al) {
+      return analyze_script(substr($al, 1) . ' ' . join(' ', @w), {%$ctx, cwd => $gdir}, $depth + 1) if $al =~ /^!/;
+      return git_cmd(['git', '-C', $gdir, split(' ', $al), @w], [], $ctx, $depth + 1) if $depth < 5;
+    }
+    return;
+  }
+  my @args = $sub eq 'clone' ? clone_words(@w) : grep { !/^-/ } @w; my $s2 = $args[0] // '';
+  my $net;
+  if ($sub =~ /^(?:fetch|clone|pull|push|ls-remote|fetch-pack|send-pack|http-fetch|http-push|request-pull)$/) { $net = $sub }
+  elsif ($sub eq 'remote') { $net = "remote $s2" if $s2 =~ /^(?:update|prune)$/ || ($s2 eq 'show' && !grep { $_ eq '-n' } @w) || ($s2 eq 'add' && grep { /^(?:-f|--fetch)$/ } @w) || ($s2 eq 'set-head' && grep { /^(?:-a|--auto)$/ } @w) }
+  elsif ($sub eq 'submodule') {
+    if ($s2 eq 'foreach') { my @r = @w; shift @r while @r && $r[0] ne 'foreach'; shift @r; shift @r while @r && $r[0] =~ /^-/; return analyze_script(join(' ', @r), {%$ctx, cwd => $gdir}, $depth + 1) }
+    $net = "submodule $s2" if $s2 =~ /^(?:update|add)$/ && !grep { $_ eq '--no-fetch' } @w;
+  }
+  elsif ($sub eq 'lfs') { $net = "lfs $s2" if $s2 =~ /^(?:fetch|pull|push|clone)$/ }
+  elsif ($sub eq 'archive') { $net = 'archive --remote' if grep { /^--remote/ } @w }
+  elsif ($sub eq 'svn') { $net = "svn $s2" if $s2 =~ /^(?:fetch|clone|rebase|dcommit|init)$/ }
+  elsif ($sub eq 'maintenance') { $net = 'maintenance prefetch' if grep { /prefetch/ } @w }
+  return unless $net;
+  my $bnet = ($sub eq 'clone' && grep { !m{^file://}i && !url_local($_) && /:/ } clone_bundles(@w)) ? 1 : 0;   # a bundle URI that is not a local file or this machine (url_local) is fetched over the network first: then even a clone from a local path is an external call
+  my @urls = grep { m{^(?:[a-z+]+://|git\@|[\w.-]+\@[\w.-]+:)}i } @args;
+  return if !$bnet && @urls && !grep { !m{^file://}i } @urls;
+  return if !$bnet && $sub eq 'clone' && @args && ($args[0] =~ m{^(?:/|\.\.?/|file://)}i || ($args[0] !~ m{://|^[\w.-]+\@|^[\w.-]+:} && -e abspath($args[0], $gdir)));
+  my $deny = ($sub eq 'clone' && @args) ? clone_deny($args[0]) : undef;
+  my $top = git_top($gdir) // $gdir;
+  $deny //= fetch_sha_deny($top, \@w, \@args) if $sub eq 'fetch';
+  if (!@urls && $sub =~ /^(?:fetch|pull|push|ls-remote|remote)$/ && -d "$top/.git") {
+    my $rm = git_remote_urls($top);
+    my @names = ((grep { $_ eq '--all' } @w) || $sub eq 'remote') ? keys %$rm : ((defined $args[0] && exists $rm->{$args[0]}) ? $args[0] : 'origin');
+    my @ru = map { @{$rm->{$_} || []} } @names;
+    return if @ru && !grep { !m{^(?:/|\./|\.\./|file://)}i } @ru;
+  }
+  add_item($ctx, {kind => 'git', key => "git $sub " . join(' ', @w) . " @ $top", summary => head("git $sub " . join(' ', @w)) . ($sub eq 'clone' ? '' : " (in $top)"),
+    local_deny => $deny, nodedupe => ($sub eq 'push' ? 1 : 0), save => 1, mutation => ($sub eq 'push' ? 1 : 0),
+    state => (($sub =~ /^(?:fetch|pull|ls-remote|fetch-pack)$/ || $net =~ /^remote /) ? 1 : 0)});
+}
+sub git_remote_urls {
+  my $top = shift; my (%u, $cur);
+  for my $l (split /\n/, slurp("$top/.git/config", 262_144) // '') {
+    if ($l =~ /^\s*\[\s*remote\s+"([^"]+)"\s*\]/) { $cur = $1; next }
+    if ($l =~ /^\s*\[/) { $cur = undef; next }
+    push @{$u{$cur}}, $1 if defined $cur && $l =~ /^\s*(?:push)?url\s*=\s*(\S+)/i;
+  }
+  return \%u;
+}
+sub git_top { my $d = shift // ''; for (1 .. 40) { return $d if -e "$d/.git"; last unless $d =~ s{/[^/]+$}{}; last if $d eq '' } return undef }
+my %ALIAS_CACHE;
+sub git_alias {
+  my ($name, $gdir) = @_;
+  my $top = git_top($gdir);
+  my @files = (($ENV{HOME} // '') . '/.gitconfig', ($ENV{HOME} // '') . '/.config/git/config', ($top ? ("$top/.git/config") : ()));
+  my $found;
+  for my $f (@files) {
+    my $t = $ALIAS_CACHE{$f} //= (slurp($f, 262_144) // ''); my $in = 0;
+    for my $l (split /\n/, $t) {
+      if ($l =~ /^\s*\[\s*([^\]\s]+)/) { $in = lc($1) eq 'alias' ? 1 : 0; next }
+      if ($in && $l =~ /^\s*([\w-]+)\s*=\s*(.*?)\s*$/ && lc($1) eq lc($name)) { ($found = $2) =~ s/^"(.*)"$/$1/ }
+    }
+  }
+  return $found;
+}
+sub gh_repo_from_url {   # the org and repo of a GitHub URL: https, http, ssh, git and git+ssh forms (with a user, a user:password or a port), scp style, github.com/org/repo, or org/repo; "." and ".." name no repo
+  my $u = shift // ''; my ($o, $r);
+  if ($u =~ m{^(?:(?:https?|ssh|git\+ssh|git)://)?(?:[\w.-]+(?::[^@/\s]*)?\@)?(?:www\.)?github\.com(?::\d+)?[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?(?:/.*)?$}i) { ($o, $r) = ($1, $2) }
+  elsif ($u =~ m{^([\w.-]+)/([\w.-]+)$}) { ($o, $r) = ($1, $2) }
+  return () unless defined $r && $o =~ /[^.]/ && $r =~ /[^.]/;
+  return ($o, $r);
+}
+our %BIRTH;
+sub clone_path { my ($org, $repo) = @_; my $p = "$O{clones}/$org/$repo"; return undef unless -d $p; return undef if $REPLAY && defined $BIRTH{$p} && $BIRTH{$p} > now(); return $p }
+sub head_sha {
+  my $p = shift; my $h = slurp("$p/.git/HEAD", 200) // ''; chomp $h;
+  if ($h =~ /^ref:\s*(\S+)/) {
+    my $ref = $1; my ($br) = $ref =~ m{refs/heads/(.+)$};
+    my $s = slurp("$p/.git/$ref", 100);
+    if (defined $s) { chomp $s; return substr($s, 0, 12) . ($br ? " on $br" : '') }
+    my $pr = slurp("$p/.git/packed-refs", 4_000_000) // '';
+    return substr($1, 0, 12) . ($br ? " on $br" : '') if $pr =~ /^([0-9a-f]{40}) \Q$ref\E$/m;
+    return '?';
+  }
+  return substr($h, 0, 12);
+}
+sub fetch_age { my $p = shift; my $m = (stat "$p/.git/FETCH_HEAD")[9]; return defined $m ? 'last fetched ' . iso($m) : 'no FETCH_HEAD' }
+our %PRES;
+sub clone_deny {
+  my $u = shift; my ($org, $repo) = gh_repo_from_url($u) or return undef;
+  return undef if $REPLAY && $IN && ($PRES{$IN->{tool_use_id} // ''} // '') eq 'artifact';
+  my $p = clone_path($org, $repo) or return undef;
+  my $wt = '';   # a working tree on a local branch that is not where the remote's branch was at the last fetch: reading its files is not reading the remote's state
+  if ((slurp("$p/.git/HEAD", 200) // '') =~ m{\Aref:\s*refs/heads/([\w./-]+?)\s*\z} && index($1, '..') < 0) {
+    my $br = $1; my ($hs, $os) = (ref_sha($p, "refs/heads/$br"), ref_sha($p, "refs/remotes/origin/$br"));
+    $wt = " Its working tree is on the local branch $br, which is not where origin/$br was at the last fetch (" . substr($os, 0, 12) . "): read the remote's state with git -C $p show origin/$br:PATH or git -C $p log origin/$br." if defined $hs && defined $os && $hs ne $os;
+  }
+  return {soft => 1, marker => 'clonehint', key => lc("$org/$repo"), tag => 'clone', given => ' (already cloned; clone hint already given)',   # a hint: the first clone of a repo that is already cloned is denied per repo per session, later ones go through
+    msg => "$org/$repo is already cloned at $p (HEAD " . head_sha($p) . ', ' . fetch_age($p) . "). Use that clone.$wt If it needs newer commits, refresh it once with git -C $p fetch origin BRANCH (or git -C $p fetch origin for every branch). This is a hint, shown once per repo per session, so running the same clone again sends it."};
+}
+sub git_has {
+  my ($p, $spec) = @_;
+  my $pid = open(my $fh, '-|'); return 0 unless defined $pid;
+  if (!$pid) { open STDERR, '>', '/dev/null'; $ENV{GIT_OPTIONAL_LOCKS} = '0'; my $git = -x '/usr/bin/git' ? '/usr/bin/git' : 'git'; exec $git, '-C', $p, 'cat-file', '-e', $spec; exit 127 }
+  my @x = <$fh>; close $fh; return $? == 0 ? 1 : 0;
+}
+sub local_spec {   # what a file read at $ref is answered from: (what the command shows, what git reads), or () when the clone lacks it. A branch is read as origin/NAME, where the remote had it at the last fetch (a local branch of that name can be behind it or hold unpushed commits), a tag as refs/tags/NAME, a commit SHA as given, and HEAD as origin/HEAD, or as the clone's HEAD when it has no origin/HEAD
+  my ($p, $ref, $path) = @_; return () if $ref =~ /^-/ || $path =~ /^-/;
+  my @c = $ref eq 'HEAD' ? (['origin/HEAD', 'refs/remotes/origin/HEAD'], ['HEAD', 'HEAD'])
+        : sha40($ref) ? ([$ref, $ref])
+        : $ref =~ m{^(?:refs/)?heads/(.+)$} ? (["origin/$1", "refs/remotes/origin/$1"])
+        : $ref =~ m{^(?:refs/)?tags/(.+)$} ? (["refs/tags/$1", "refs/tags/$1"])
+        : (["origin/$ref", "refs/remotes/origin/$ref"], ["refs/tags/$ref", "refs/tags/$ref"], ($ref =~ /^[0-9a-f]{7,39}$/i ? ([$ref, $ref]) : ()));
+  for my $c (@c) { return ("$c->[0]:$path", $c->[1]) if git_has($p, "$c->[1]:$path") }
+  return ();
+}
+sub ref_sha {   # the commit a branch ref names, from the clone's files (the loose ref, then packed-refs); undef when they don't say
+  my ($p, $ref) = @_; my $s = slurp("$p/.git/$ref", 200);
+  if (defined $s) { return $s =~ /\A([0-9a-f]{40}|[0-9a-f]{64})\s*\z/ ? $1 : undef }
+  my $pr = slurp("$p/.git/packed-refs", 4_000_000) // ''; return $pr =~ /^([0-9a-f]{40}|[0-9a-f]{64}) \Q$ref\E$/m ? $1 : undef;
+}
+sub wt_clause {   # what follows the local command for a file read: whether the file in the working tree is the same (HEAD at the commit read) or not; '.' when git can't tell
+  my ($p, $rev, $path) = @_; return '.' unless defined $rev && length $path;
+  return '.' if defined $R1_END && Time::HiRes::time() > $R1_END;   # past this call's clone-check budget: no more git
+  my @a = eval { clone_probe($p, "$rev^{commit}", 'HEAD^{commit}') };
+  return '.' unless @a == 2 && ref $a[0] eq 'HASH' && ref $a[1] eq 'HASH';
+  return " (or open $p/$path: the working tree is checked out at that commit)." if $a[0]{sha} eq $a[1]{sha};
+  my $br = ((slurp("$p/.git/HEAD", 200) // '') =~ m{\Aref:\s*refs/heads/(\S+)}) ? " on $1" : '';
+  return " (not $p/$path: the working tree is checked out at " . substr($a[1]{sha}, 0, 12) . "$br, another commit).";
+}
+sub name_hint {   # the clone has the answer at a branch, tag, HEAD or the default branch, but the clone may be behind GitHub: the first such read per repo per session is denied with the local command, later ones go through. A pinned SHA is not this: it stays a block
+  my ($org, $repo, $tag, $msg) = @_;
+  return {soft => 1, marker => 'namehint', key => lc("$org/$repo"), tag => $tag, given => ' (the local clone has it; name hint already given)',
+    msg => "$msg This is a hint, shown once per repo per session, so running the same call again sends it."};
+}
+sub abbr_sha {   # for a 7 to 39 character hex ref that git has already resolved in the clone (local_spec): is it a short SHA (pinned) or the name of a branch, remote branch or tag? No git process: the loose refs, then packed-refs. A clone whose refs this can't read (no .git/refs folder, or refs kept in reftable) says no, so the call gets the hint
+  my ($p, $ref) = @_; return 0 unless $ref =~ /^[0-9a-f]{7,39}$/i && -d "$p/.git/refs" && !-e "$p/.git/reftable";   # a clone that keeps its refs in reftable has none of these files
+  for my $r ("refs/tags/$ref", "refs/heads/$ref", "refs/remotes/origin/$ref") { return 0 if -e "$p/.git/$r" }
+  my $pk = "$p/.git/packed-refs"; return 1 unless -e $pk;
+  return 0 if (-s $pk) > 8_000_000;   # more than is read: doubt
+  my $t = slurp($pk, 8_000_000); return 0 unless defined $t;
+  return ($t =~ m{^[0-9a-f]{40,64} refs/(?:tags|heads|remotes/origin)/\Q$ref\E$}mi) ? 0 : 1;
+}
+sub github_local_deny {
+  my ($u, $opt) = @_; $u //= '';   # $opt->{skip}: the call is a write, or asks for data a clone doesn't hold, so the commit, history, blob, tree, compare and branch rules don't apply
+  my ($org, $repo, $ref, $path);
+  if ($u =~ m{^https?://raw\.githubusercontent\.com/([\w.-]+)/([\w.-]+)/([^/]+)/(.+?)(?:\?.*)?$}i) { ($org, $repo, $ref, $path) = ($1, $2, $3, $4) }
+  elsif ($u =~ m{^https?://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)/(?:blob|raw|tree)/([^/]+)/?(.*?)(?:[?#].*)?$}i) { ($org, $repo, $ref, $path) = ($1, $2, $3, $4) }
+  elsif ($u =~ m{^https?://api\.github\.com/repos/([\w.-]+)/([\w.-]+)/(?:contents|readme)(?:/([^?]*))?(?:\?ref=([^&]+))?}i) { ($org, $repo, $path, $ref) = ($1, $2, $3 // '', $4 // 'HEAD') }
+  elsif ($u =~ m{^/?repos/([\w.-]+)/([\w.-]+)/(?:contents|readme)(?:/([^?]*))?(?:\?ref=([^&]+))?}i) { ($org, $repo, $path, $ref) = ($1, $2, $3 // '', $4 // 'HEAD') }
+  else { return family_local_deny($u, $opt) }
+  my $p = clone_path($org, $repo) or return undef;
+  $path //= ''; $path =~ s{/+$}{};
+  my $ov = ($REPLAY && $IN) ? $PRES{$IN->{tool_use_id} // ''} : undef;
+  return undef if defined $ov && $ov eq 'artifact';
+  return undef unless defined $ov || r1_time_ok();
+  my $state = '(HEAD ' . head_sha($p) . ', ' . fetch_age($p) . ')';
+  my $fetch = "git -C $p fetch origin" . (($ref eq 'HEAD' || sha40($ref) || $ref !~ m{^[\w./-]+$}) ? '' : " $ref");   # the sanctioned refresh (T3)
+  my ($spec, $rev) = defined $ov ? ($ov eq 'present' ? ("$ref:$path", undef) : ()) : local_spec($p, $ref, $path);   # a replay has no clone to ask about the working tree
+  if (defined $spec) {
+    my $pinned = (sha40($ref) || ($spec eq "$ref:$path" && abbr_sha($p, $ref))) ? 1 : 0;   # a pinned commit never changes: a block. A branch, tag or HEAD gets the hint, once per repo per session
+    my $msg = "this reads $org/$repo content from GitHub, and the local clone at $p already has it (" . fetch_age($p) . "). Read it locally instead: git -C $p show $spec"
+      . wt_clause($p, $rev, $path)
+      . ($pinned ? ' A commit SHA never changes, so the clone is current for it.'
+                 : " If the clone may be behind the remote for this task, refresh it once with $fetch (one external call), then read it locally.");
+    return $pinned ? $msg : name_hint($org, $repo, 'file/name', $msg);
+  }
+  return {soft => 1, key => "$org/$repo", msg => "this reads $org/$repo content from GitHub; the repo is cloned at $p $state, but $ref:" . (length $path ? $path : '.') . " is not in the clone yet. "
+    . "If you will read more than this one file, run $fetch once (one external call) and then use git -C $p show <ref>:<path> locally. If you need only this file, run the same call again: this hint is shown once per repo per session."};
+}
+# ---------- rule 1 for more GitHub reads: a commit, commit history, a blob, a tree, a comparison, a branch head; and a fetch of a commit the clone has ----------
+# One git process (cat-file --batch-check) answers every spelling of every ref in a call. A git failure, a timeout or a ref that can't be parsed never
+# denies: the call is allowed and the reason goes to errors.log (rule 1 is about waste, not safety).
+sub r1_time_ok {   # 0 once this call's clone checks have used rule1_secs (default 8 s): the rest of the call goes through unexamined (this rule is about waste, not safety)
+  return 1 unless defined $R1_END && Time::HiRes::time() > $R1_END;
+  note_error('rule 1: the clone checks of this call passed their ' . ($O{rule1_secs} // 8) . ' s budget, so the rest of the call is allowed unexamined (this rule is about waste, not safety)') unless $R1_OVER++;
+  return 0;
+}
+our $PROBE_HOOK;   # replay only: sub ($clone, $epoch, @specs) that answers as the clone was at that time (loaded by --probe-lib); an empty answer means "use git"
+sub clone_probe {   # one answer per spec: {sha, type}, undef (not in the clone) or 'ambiguous'; dies when git fails or is too slow
+  my ($p, @specs) = @_;
+  if ($REPLAY && $PROBE_HOOK) { my @r = $PROBE_HOOK->($p, now(), @specs); return @r if @r }
+  my $git = $O{git} // (-x '/usr/bin/git' ? '/usr/bin/git' : 'git'); my $secs = $O{probe_secs} // 5;
+  pipe(my $cin, my $cout) or die "pipe: $!\n"; pipe(my $rin, my $rout) or die "pipe: $!\n";
+  my $pid = fork; die "fork: $!\n" unless defined $pid;
+  if (!$pid) {
+    close $cout; close $rin; open STDIN, '<&', $cin or exit 127; open STDOUT, '>&', $rout or exit 127; open STDERR, '>', '/dev/null';
+    $ENV{GIT_OPTIONAL_LOCKS} = '0'; { no warnings; exec {$git} $git, '-C', $p, 'cat-file', '--batch-check' } exit 127;
+  }
+  close $cin; close $rout;
+  my $wp = fork; die "fork: $!\n" unless defined $wp;   # a child feeds the specs, so a long list can't block on a full pipe while git waits for us to read
+  if (!$wp) { close $rin; local $SIG{PIPE} = 'IGNORE'; print {$cout} map { "$_\n" } @specs; close $cout; require POSIX; POSIX::_exit(0) }
+  close $cout;
+  my ($buf, $fds, $end) = ('', '', Time::HiRes::time() + $secs); vec($fds, fileno($rin), 1) = 1;
+  while (1) {
+    my $left = $end - Time::HiRes::time();
+    if ($left <= 0) { kill 'KILL', $pid, $wp; waitpid $pid, 0; waitpid $wp, 0; die "git did not answer within $secs s\n" }
+    my $n = select(my $ready = $fds, undef, undef, $left); next if $n <= 0;
+    my $got = sysread($rin, my $chunk, 65536); die "read: $!\n" unless defined $got; last unless $got; $buf .= $chunk;
+  }
+  close $rin; waitpid $pid, 0; my $gst = $?; waitpid $wp, 0; die 'git exited with status ' . ($gst >> 8) . "\n" if $gst;
+  my @l = split /\n/, $buf, -1; pop @l if @l && $l[-1] eq '';
+  die 'git gave ' . scalar(@l) . ' answers for ' . scalar(@specs) . " specs\n" unless @l == @specs;
+  my @r;
+  for my $l (@l) {
+    if ($l =~ /^([0-9a-f]{40}|[0-9a-f]{64}) (\w+) \d+$/) { push @r, {sha => $1, type => $2} }
+    elsif ($l =~ / missing$/) { push @r, undef }
+    elsif ($l =~ / ambiguous$/) { push @r, 'ambiguous' }
+    else { die "unexpected answer from git\n" }
+  }
+  return @r;
+}
+my %FAM_WHAT = (commit => 'a commit', history => 'the commit history', blob => 'a git blob', tree => 'a git tree', compare => 'a comparison', branch => 'a branch head');
+sub pct_dec { my ($s, $q) = @_; $s //= ''; $s =~ tr/+/ / if $q; $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/ge; return $s }
+sub ref_ok { my $r = shift; return 0 unless defined $r && length($r) && length($r) <= 255; return 0 if $r =~ m{^[-/.]|[/.]$|//|\.\.|\@\{|\.lock(?:/|$)}; return $r =~ m{^[\w./+@#,=-]+$} ? 1 : 0 }
+sub shq { my $s = shift; return $s =~ m{^[\w./@%+=,:-]+$} ? $s : "'" . ($s =~ s/'/'\\''/gr) . "'" }
+sub query_of { my $q = shift // ''; my %h; for my $kv (split /&/, $q) { my ($k, $v) = split /=/, $kv, 2; $k = pct_dec($k, 1); $h{$k} = pct_dec($v // '', 1) unless exists $h{$k} } return \%h }
+sub gh_family {   # what a GitHub URL or API path asks for, when it is one of the reads rule 1 covers; undef for anything else (a sub-resource, a list, an empty ref)
+  my $u = shift // '';
+  my ($org, $repo, $rest, $q, $web);
+  if ($u =~ m{^(?:(?:https?://)?api\.github\.com)?/?repos/([\w.-]+)/([\w.-]+)/([^?#]*)(?:\?([^#]*))?(?:#.*)?$}i) { ($org, $repo, $rest, $q) = ($1, $2, $3, $4) }
+  elsif ($u =~ m{^(?:https?://)?(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)/(commit|commits|compare)/([^?#]*)(?:\?[^#]*)?(?:#.*)?$}i) { ($org, $repo, $web, $rest) = ($1, $2, lc $3, $4) }
+  else { return undef }
+  my %f = (org => $org, repo => $repo, refs => [], path => '', rec => 0, op => '...', ext => '', multi => 0, default => 0);
+  my $Q = query_of($q);
+  my $pair = sub {   # A...B or A..B, with the fork form owner:branch left to GitHub
+    my $x = shift; my ($l, $op, $r) = $x =~ /^(.+?)(\.{2,3})(.+)$/ or return undef;
+    ($l, $r) = (pct_dec($l), pct_dec($r)); return undef if $l =~ /:/ || $r =~ /:/;
+    @f{qw(fam op refs)} = ('compare', $op, [$l, $r]); return 1;
+  };
+  if ($web) {
+    if ($web eq 'commit') { $rest =~ m{^([^/]+?)(?:\.(diff|patch))?/?$} or return undef; $f{ext} = $2 // ''; @f{qw(fam refs)} = ('commit', [pct_dec($1)]) }
+    elsif ($web eq 'commits') { my ($r0, @pp) = split m{/}, $rest, -1; return undef unless defined $r0 && length $r0; pop @pp while @pp && $pp[-1] eq ''; @f{qw(fam refs path multi)} = ('history', [pct_dec($r0)], pct_dec(join '/', @pp), scalar @pp ? 1 : 0) }
+    else { my $x = $rest; $f{ext} = $x =~ s/\.(diff|patch)$// ? $1 : ''; $pair->($x) or return undef }
+  }
+  elsif ($rest eq 'commits') {
+    $f{fam} = 'history'; $f{path} = $Q->{path} // '';
+    if (exists $Q->{sha}) { return undef unless length $Q->{sha}; $f{refs} = [$Q->{sha}] } else { $f{refs} = ['HEAD']; $f{default} = 1 }
+  }
+  elsif ($rest =~ m{^commits/(.+)$}) {
+    my $x = $1; return undef if $x =~ m{(?:^|/)(?:status|statuses|check-runs|check-suites|comments|pulls|branches-where-head)/?$} || $x =~ m{//|/$};
+    @f{qw(fam refs)} = ('commit', [pct_dec($x)]);
+  }
+  elsif ($rest =~ m{^git/commits/([0-9a-f]{40})$}i) { @f{qw(fam refs)} = ('commit', [lc $1]) }
+  elsif ($rest =~ m{^git/blobs/([0-9a-f]{40})$}i) { @f{qw(fam refs)} = ('blob', [lc $1]) }
+  elsif ($rest =~ m{^git/trees/(.+)$}) { my $x = $1; return undef if $x =~ m{//|/$}; @f{qw(fam refs rec)} = ('tree', [pct_dec($x)], (exists $Q->{recursive} ? 1 : 0)) }
+  elsif ($rest =~ m{^compare/(.+)$}) { $pair->($1) or return undef }
+  elsif ($rest =~ m{^branches/(.+)$}) { my $x = $1; return undef if $x =~ m{//|/$} || $x =~ m{(?:^|/)(?:protection(?:/.*)?|rename|merge-upstream)$}; @f{qw(fam refs)} = ('branch', [pct_dec($x)]) }
+  elsif ($rest =~ m{^git/refs?/heads/(.+)$}) { my $x = $1; return undef if $x =~ m{//|/$}; @f{qw(fam refs)} = ('branch', [pct_dec($x)]) }
+  else { return undef }
+  return undef unless $f{fam};
+  for my $r (@{$f{refs}}) { next if ref_ok($r); $f{bad} = $r; last }
+  $f{bad} = $f{path} if !$f{bad} && $f{path} =~ /[\x00-\x1f\x7f]/;
+  return \%f;
+}
+sub fam_cands {   # the spellings to try for one ref, in order: [spec, kind, what to show]. Branches are read as origin/NAME, never a local branch (it can hold unpushed commits)
+  my ($ref, $peel, $branch_only) = @_; my $pe = length $peel ? "^{$peel}" : '';
+  return ([lc($ref) . $pe, 'sha', lc $ref], ($pe ? ([lc $ref, 'any', lc $ref]) : ())) if $ref =~ /^[0-9a-f]{40}$/i;   # 'any': the object without the peel, to tell "not in the clone" from "not a commit"
+  return (['refs/remotes/origin/HEAD' . $pe, 'branch', 'origin/HEAD']) if $ref eq 'HEAD';
+  return (["refs/remotes/origin/$1$pe", 'branch', "origin/$1"]) if $ref =~ m{^(?:refs/)?heads/(.+)$};
+  return (["refs/tags/$1$pe", 'tag', "refs/tags/$1"]) if $ref =~ m{^(?:refs/)?tags/(.+)$} && !$branch_only;
+  my @c = (["refs/remotes/origin/$ref$pe", 'branch', "origin/$ref"]);
+  return @c if $branch_only;
+  push @c, ["refs/tags/$ref$pe", 'tag', "refs/tags/$ref"];
+  push @c, [lc($ref) . $pe, 'abbr', lc $ref] if $ref =~ /^[0-9a-f]{7,39}$/i;
+  return @c;
+}
+sub fam_cmd {   # the local command that gives the same answer; @d is what to call each ref
+  my ($f, $p, @d) = @_; my $fam = $f->{fam};
+  return "git -C $p show" . ($f->{ext} ? '' : ' --stat') . " $d[0]" if $fam eq 'commit';
+  return "git -C $p log $d[0]" . (length $f->{path} ? ' -- ' . shq($f->{path}) : '') if $fam eq 'history';
+  return "git -C $p cat-file -p $d[0]" if $fam eq 'blob';
+  return "git -C $p ls-tree" . ($f->{rec} ? ' -r' : '') . " $d[0]" if $fam eq 'tree';
+  return "git -C $p rev-parse $d[0]" if $fam eq 'branch';
+  my $o = $f->{op};
+  return "git -C $p log $d[0]$o$d[1] and git -C $p diff $d[0]$o$d[1]" . ($o eq '...' ? " (the API lists only the head side's commits: git -C $p log $d[0]..$d[1])" : '');
+}
+sub fam_fetch { my ($p, @n) = @_; my @b = grep { $_ ne 'HEAD' && !/^[0-9a-f]{7,40}$/i && m{^[\w./-]+$} } @n; return "git -C $p fetch origin" . (@b ? ' ' . join(' ', @b) : '') }   # the sanctioned refresh (T3)
+sub family_local_deny {
+  my ($u, $opt) = @_;
+  return undef if $opt && $opt->{skip};
+  my $f = gh_family($u) or return undef;
+  my $p = clone_path($f->{org}, $f->{repo}) or return undef;
+  my $ov = ($REPLAY && $IN) ? $PRES{$IN->{tool_use_id} // ''} : undef;
+  return undef if defined $ov && $ov eq 'artifact';
+  return undef unless r1_time_ok();
+  my $r = eval { fam_decide($f, $p) };
+  if ($@) { (my $e = $@) =~ s/\s+$//; note_error("rule 1: clone check failed for $f->{org}/$f->{repo} ($f->{fam}), the call is allowed: " . clip($e, 200)); return undef }
+  return $r;
+}
+sub fam_decide {
+  my ($f, $p) = @_; my $fam = $f->{fam}; my @refs = @{$f->{refs}};
+  if (defined $f->{bad}) { (my $bad = clip($f->{bad}, 80)) =~ s/[^\x20-\x7e]/?/g; note_error("rule 1: unparseable ref in a $fam call for $f->{org}/$f->{repo}, the call is allowed: $bad"); return undef }
+  my $peel = $fam eq 'tree' ? 'tree' : $fam eq 'blob' ? '' : 'commit';
+  my (@specs, @own);
+  for my $i (0 .. $#refs) { for my $c (fam_cands($refs[$i], $peel, $fam eq 'branch')) { push @specs, $c->[0]; push @own, [$i, $c] } }
+  my @ans = clone_probe($p, @specs); my (@got, @any);
+  for my $k (0 .. $#specs) {
+    my ($i, $c) = @{$own[$k]}; my $an = $ans[$k];
+    next if $got[$i];
+    return undef if defined $an && !ref $an;   # an ambiguous abbreviation: the clone can't say, so the call goes through
+    next unless ref $an;
+    if ($c->[1] eq 'any' || $an->{type} ne ($peel || 'blob')) { $any[$i] = 1; next }   # there, but not a commit (or tree, or blob): GitHub will say so, the clone can't help
+    my $kind = $c->[1]; $kind = 'branch' if $kind eq 'abbr' && $fam ne 'tree' && index($an->{sha}, lc $refs[$i]) != 0;
+    $kind = 'sha' if $kind eq 'abbr';
+    $got[$i] = {kind => $kind, disp => ($kind eq 'sha' && $c->[1] eq 'abbr' ? lc $refs[$i] : $c->[2]), sha => $an->{sha}, name => ($kind eq 'branch' ? ($c->[2] =~ s{^origin/}{}r) : '')};
+  }
+  my $state = '(HEAD ' . head_sha($p) . ', ' . fetch_age($p) . ')';
+  my $what = $FAM_WHAT{$fam}; my $who = "$f->{org}/$f->{repo}";
+  my @miss = grep { !$got[$_] } 0 .. $#refs;
+  if (@miss) {
+    return undef if $f->{multi} || grep { $any[$_] || $refs[$_] =~ m{/} } @miss;   # a ref with a slash (or a page path that may hold one) may be a sub-resource this rule doesn't know: any doubt is a plain allow
+    my @d = map { $got[$_] ? $got[$_]{disp} : ((fam_cands($refs[$_], $peel, $fam eq 'branch'))[0])->[2] } 0 .. $#refs;
+    my $fetch = fam_fetch($p, grep { $_ =~ /^[\w.-]+$/ } map { $refs[$_] } @miss);
+    $fetch = "git -C $p fetch origin" if grep { $refs[$_] =~ /^[0-9a-f]{7,40}$/i } @miss;
+    return {soft => 1, key => $who, tag => "$fam/missing", msg => "this reads $what of $who from GitHub; the repo is cloned at $p $state, but " . join(' and ', map { $refs[$_] } @miss)
+      . " is not in the clone yet. If you will read more than this one item, run $fetch once (one external call) and then use " . fam_cmd($f, $p, @d) . ' locally. '
+      . 'If you need only this item, run the same call again: this hint is shown once per repo per session.'};
+  }
+  my $pinned = !grep { $_->{kind} ne 'sha' } @got;
+  my $fetch = fam_fetch($p, map { $_->{name} } grep { $_->{kind} eq 'branch' } @got);
+  my $btag = $f->{default} ? 'default' : (grep { $_->{kind} eq 'branch' } @got) ? 'branch' : 'tag';
+  my $msg = "this reads $what of $who from GitHub, and the local clone at $p already has it $state. Read it locally instead: " . fam_cmd($f, $p, map { $_->{disp} } @got) . '.'
+    . ($pinned ? ' A pinned commit or object SHA never changes, so the clone is current for it.' : " If the clone may be behind the remote for this task, refresh it once with $fetch (one external call), then read it locally.");
+  return {hard => 1, tag => "$fam/sha", msg => $msg} if $pinned;   # a pinned SHA (or a call of SHAs only) stays a block; a call that names a branch, tag or HEAD, with or without a SHA, is a name
+  return name_hint($f->{org}, $f->{repo}, "$fam/$btag", $msg);
+}
+sub fetch_sha_deny {   # git fetch of commits the clone already has: nothing to fetch
+  my ($top, $w, $args) = @_;
+  return undef unless defined $top && -e "$top/.git";
+  return undef if grep { /^(?:--all|--tags|-t|--prune|-p|--unshallow|--multiple|--stdin|--refetch|--depth(?:=.*)?|--deepen(?:=.*)?|--shallow-since(?:=.*)?|--shallow-exclude(?:=.*)?)$/ } @$w;
+  my @pos = @$args; my $sha = qr/^\+?([0-9a-f]{40})(?::(\S+))?$/i;
+  shift @pos if @pos && $pos[0] !~ $sha;   # the remote
+  return undef unless @pos && !grep { $_ !~ $sha } @pos;
+  my (@s, @dst); for my $x (@pos) { $x =~ $sha; my ($sh, $to) = (lc $1, $2); push @s, $sh; push @dst, [$sh, $to] if defined $to && $to =~ m{^refs/} }
+  return undef unless r1_time_ok();
+  my $r = eval { my @a = clone_probe($top, map { "$_^{commit}" } @s); (grep { !(ref $_ && $_->{type} eq 'commit') } @a) ? 0 : 1 };
+  if ($@) { (my $e = $@) =~ s/\s+$//; note_error("rule 1: clone check failed for a fetch in $top, the call is allowed: " . clip($e, 200)); return undef }
+  return undef unless $r;
+  my $state = '(HEAD ' . head_sha($top) . ', ' . fetch_age($top) . ')';
+  return {hard => 1, tag => 'fetch/sha', msg => 'this fetches ' . (@s > 1 ? 'commits' : 'a commit') . " from GitHub that the local clone at $top already has $state. Read " . (@s > 1 ? 'them' : 'it') . ' locally instead: '
+    . join(' and ', map { "git -C $top show --stat $_" } @s) . '. A commit SHA never changes, so there is nothing newer to fetch.'
+    . (@dst ? ' To keep a ref at it, no network is needed: ' . join(' and ', map { "git -C $top update-ref $_->[1] $_->[0]" } @dst) . '.' : '')};
+}
+sub net_writes {   # curl or wget flags that make a call a write (a method other than GET or HEAD, or a body): the read rules don't apply to it
+  my ($b, $a) = @_;
+  return 1 unless $b eq 'curl' || $b eq 'wget';   # other clients take the method as a bare word or imply POST from key=value items: treat them as possible writes
+  for my $i (0 .. $#$a) {
+    my $o = $a->[$i]; my $v = $a->[$i + 1] // '';
+    if ($b eq 'curl') {
+      return 1 if $o =~ /^(?:-X|--request)$/ && uc($v) !~ /^(?:GET|HEAD)$/;
+      return 1 if $o =~ /^-X(.+)$/ && uc($1) !~ /^(?:GET|HEAD)$/;
+      return 1 if $o =~ /^--request=(.+)$/ && uc($1) !~ /^(?:GET|HEAD)$/;
+      return 1 if $o =~ /^--(?:data(?:-[\w]+)?|form(?:-string)?|upload-file|json)(?:=|$)/;
+      return 1 if $o =~ /^-[A-Za-z]*[dFT][A-Za-z]*$/;
+    } else {
+      return 1 if $o =~ /^--method$/ && uc($v) !~ /^(?:GET|HEAD)$/;
+      return 1 if $o =~ /^--method=(.+)$/ && uc($1) !~ /^(?:GET|HEAD)$/;
+      return 1 if $o =~ /^--(?:post-data|post-file|body-data|body-file)(?:=|$)/;
+    }
+  }
+  return 0;
+}
+my $GH_ONLY = qr/\b(?:protected|protection|verification|verified|html_url|node_id|avatar_url|comment_count|check_runs?|required_status_checks)\b|\.(?:author|committer)\.(?:login|id|type|site_admin)\b/;   # data a clone doesn't hold
+my %GH_MUT = (pr => qr/^(?:create|merge|comment|review|edit|close|reopen|ready|lock|unlock|update-branch)$/, issue => qr/^(?:create|comment|edit|close|reopen|delete|transfer|lock|unlock|pin|unpin)$/,
+  run => qr/^(?:rerun|cancel|delete)$/, workflow => qr/^(?:run|enable|disable)$/, release => qr/^(?:create|edit|upload|delete)$/,
+  repo => qr/^(?:create|edit|delete|fork|rename|archive|unarchive|sync)$/, label => qr/^(?:create|edit|delete|clone)$/);
+sub gh_cmd {
+  my ($w, $ctx) = @_; my @w = @$w; shift @w;
+  my $repo_flag = grep { /^(?:-R|--repo)(?:=|$)/ } @w;
+  my @lead; while (@w && $w[0] =~ /^-/) { my $o = shift @w; push @lead, $o; push @lead, shift(@w) if $o =~ /^(?:-R|--repo|--hostname)$/ && @w }
+  return if !@w || grep { /^(?:--help|-h|--version)$/ } @w;
+  my $s = $w[0]; my $s2 = $w[1] // '';
+  return if $s =~ /^(?:help|version|completion|config|alias|environment|reference)$/;
+  return if $s =~ /^(?:extension|ext)$/ && $s2 !~ /^(?:install|upgrade|browse|search|exec)$/;
+  return if $s eq 'auth' && $s2 =~ /^(?:token|setup-git|switch)$/;
+  my $deny;
+  if ($s eq 'repo' && $s2 eq 'clone' && defined $w[2]) { $deny = clone_deny($w[2]) }
+  my ($state, $mut) = (0, 0);   # state: may repeat after state_minutes; mut: a change that lets state calls run again (T1)
+  if ($s eq 'api') {
+    my $method;
+    for my $i (1 .. $#w) { if ($w[$i] =~ /^(?:-X|--method)$/) { $method = uc($w[$i + 1] // '') } elsif ($w[$i] =~ /^--method=(.+)$/ || $w[$i] =~ /^-X(.+)$/) { $method = uc $1 } }
+    my $fields = grep { /^(?:-f|-F|--field|--raw-field|--input)$/ || /^--(?:raw-)?field=/ } @w;
+    my ($ep) = grep { m{^/?repos/} } @w[1 .. $#w];
+    my $eff = $method // ($fields ? 'POST' : 'GET');
+    $deny = github_local_deny($ep, (grep { $_ ne $ep && /$GH_ONLY/ } @w[1 .. $#w]) ? {skip => 1} : undef) if defined $ep && ($method // 'GET') eq 'GET' && !$fields && !$ctx->{infile};
+    if ($s2 eq 'graphql') { $state = 1; $mut = (grep { /\bmutation\b/ } @w) ? 1 : 0 }
+    elsif ($eff eq 'GET') { $state = defined $ep ? api_state($ep) : 1 }
+    else { $mut = 1 }
+  } elsif ($GH_MUT{$s} && $s2 =~ $GH_MUT{$s}) { $mut = 1 }
+  elsif (!($s eq 'repo' && $s2 eq 'clone') && $s !~ /^(?:extension|ext|gist)$/) { $state = 1 }
+  my $top = $repo_flag ? '' : ' @ ' . (git_top($ctx->{cwd}) // $ctx->{cwd});
+  add_item($ctx, {kind => 'gh', key => 'gh ' . join(' ', @lead, @w) . $top, summary => head('gh ' . join(' ', @lead, @w)), local_deny => $deny, save => 1, state => $state, mutation => $mut});
+}
+
+# ---------- batch modes (classify only; nothing is executed) ----------
+sub batch_classify {
+  binmode STDOUT;
+  while (my $l = <STDIN>) {
+    my $r = eval { $J->decode($l) } or next;
+    my $t0 = Time::HiRes::time();
+    my $c = eval { classify_call($r->{name} // '', $r->{input} || {}, $r->{cwd} // '') } || {err => "$@"};
+    my $us = int((Time::HiRes::time() - $t0) * 1e6);
+    print $J->encode({idx => $r->{idx}, us => $us, err => $c->{err},
+      items => [map { {kind => $_->{kind}, summary => redact($_->{summary}), key => sha1_hex($_->{key} // ''), local_deny => (ref $_->{local_deny} ? ($_->{local_deny}{hard} ? 1 : 2) : $_->{local_deny} ? 1 : 0), nodedupe => ($_->{nodedupe} ? 1 : 0), state => ($_->{state} ? 1 : 0), save => ($_->{save} ? 1 : 0), mutation => ($_->{mutation} ? 1 : 0)} } @{$c->{items} || []}],
+      possible => [map { {kind => $_->{kind}, summary => redact($_->{summary})} } @{$c->{possible} || []}]}), "\n";
+  }
+}
+sub batch_replay {
+  binmode STDOUT; $REPLAY = 1;
+  if ($O{clone_birth}) { my $b = read_json($O{clone_birth}) || {}; %BIRTH = %$b }
+  if ($O{presence}) { my $p = read_json($O{presence}) || {}; %PRES = %$p }
+  if ($O{probe_lib}) { my $ok = do $O{probe_lib}; die "probe lib $O{probe_lib}: " . ($@ || $!) . "\n" unless $ok }   # answers the clone checks of the new rule 1 reads as the clone was at each call's time
+  while (my $l = <STDIN>) {
+    my $r = eval { $J->decode($l) } or next;
+    $NOW = $r->{epoch}; @LOGX = ();
+    $IN = {session_id => $r->{session_id}, agent_id => $r->{agent_id}, agent_type => $r->{agent_type}, prompt_id => $r->{prompt_id}, tool_use_id => $r->{id},
+           cwd => $r->{cwd}, tool_name => $r->{name}, tool_input => $r->{input} || {}, transcript_path => $r->{transcript_path}, hook_event_name => 'PreToolUse'};
+    $MODE = 'pre';
+    my $res = eval { pre($IN) }; my $err = $@;
+    my $dec = $err ? 'error' : !$res ? 'allow' : defined $res->{deny} ? 'deny' : 'allow-recorded';
+    if (!$err && $res && defined $res->{context} && ($res->{why} // '') =~ /#/) {
+      my $pf = "$O{state}/pending/" . safe($r->{id});
+      if (-e $pf) { $MODE = $r->{post_failed} ? 'postfail' : 'post'; eval { ledger_post({%$IN, tool_response => {stdout => ($r->{post_failed} ? '' : 'replayed output'), stderr => ($r->{post_failed} ? 'replayed failure' : '')}}, $pf) } }
+    }
+    print $J->encode({idx => $r->{idx}, decision => $dec, why => ($res ? $res->{why} : undef), err => ($err ? substr($err, 0, 200) : undef), reason => ($res && defined $res->{deny} ? substr($res->{deny}, 0, 700) : undef)}), "\n";
+  }
+}
+1;
