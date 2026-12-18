@@ -2188,8 +2188,8 @@ EOD
     check('option allow-refresh: with it off (the default) the commented repeat is denied once, without that sentence', denied($o) && $reason->($o) !~ /If the data must be fresher/, $o);
     $sid = 'op-sm1'; $prime->($sid, $R1); $age->($sid, 61); ($o, $rc) = $rep->($sid, $R1, "$sid-b", args => ['--state-minutes', 1]);
     check('option state-minutes 1: a PR read that ran 61 s ago may run again (recorded as #2)', $rc == 0 && !denied($o) && $o =~ /recorded as #2/, $o);
-    $sid = 'op-sm2'; $prime->($sid, $R1); $age->($sid, 59); ($o, $rc) = $rep->($sid, $R1, "$sid-b", args => ['--state-minutes', 1]);
-    check('option state-minutes 1: ... and one that ran 59 s ago is denied once, and the hint names the window as 1 minutes', denied($o) && $reason->($o) =~ /after 1 minutes/, $o);
+    $sid = 'op-sm2'; $prime->($sid, $R1); $age->($sid, 50); ($o, $rc) = $rep->($sid, $R1, "$sid-b", args => ['--state-minutes', 1]);   # 10 s inside the window: a slow start of the repeat must not let it lapse
+    check('option state-minutes 1: ... and one that ran 50 s ago is denied once, and the hint names the window as 1 minutes', denied($o) && $reason->($o) =~ /after 1 minutes/, $o);
     $sid = 'op-sm3'; $prime->($sid, $CURL); $age->($sid, 61); ($o, $rc) = $rep->($sid, $CURL, "$sid-b", args => ['--state-minutes', 1]);
     check('option state-minutes 1: ... a content call that ran 61 s ago is still denied (the window is for state calls only)', denied($o) && $reason->($o) =~ /already ran/, $o);
     $sid = 'op-tt1'; $prime->($sid, $CURL); $age->($sid, 61 * 60); ($o, $rc) = $rep->($sid, $CURL, "$sid-b", args => ['--ttl-hours', 1]);
