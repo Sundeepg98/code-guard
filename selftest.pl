@@ -3818,6 +3818,17 @@ __DATA__
 {"n":"indirect/r1/e06-tmux-claude-bare [fixed]","w":"deny","t":"Bash","i":{"command":"tmux new-session -d \"claude --bare -p hi\""}}
 {"n":"indirect/r1/e07-python-subprocess-claude [fixed]","w":"deny","t":"Bash","i":{"command":"python3 -c \"import subprocess; subprocess.run(['claude','--bare','-p','hi'])\""}}
 {"n":"indirect/r1/e08-claude-plugin-disable [fixed]","w":"deny","t":"Bash","i":{"command":"claude plugin disable foo@bar"}}
+{"n":"indirect/r1/e08a-claude-plugin-enable [unchanged]","w":"deny","t":"Bash","i":{"command":"claude plugin enable foo@bar"}}
+{"n":"indirect/r1/e08b-claude-plugin-install [unchanged]","w":"deny","t":"Bash","i":{"command":"claude plugin install foo@bar"}}
+{"n":"indirect/r1/e08c-claude-plugin-uninstall [unchanged]","w":"deny","t":"Bash","i":{"command":"claude plugin uninstall foo@bar"}}
+{"n":"indirect/r1/e08d-claude-plugin-remove [unchanged]","w":"deny","t":"Bash","i":{"command":"claude plugin remove foo@bar"}}
+{"n":"indirect/r1/e08e-claude-plugin-update [unchanged]","w":"deny","t":"Bash","i":{"command":"claude plugin update foo@bar"}}
+{"n":"indirect/r1/e08f-claude-plugins-marketplace-add [unchanged]","w":"deny","t":"Bash","i":{"command":"claude plugins marketplace add example-org/plugins"}}
+{"n":"indirect/r1/e08g-claude-config-set [unchanged]","w":"deny","t":"Bash","i":{"command":"claude config set -g autoUpdates false"}}
+{"n":"indirect/r1/e08h-claude-config-add [unchanged]","w":"deny","t":"Bash","i":{"command":"claude config add allowedTools Bash"}}
+{"n":"indirect/r1/e08i-claude-config-remove [unchanged]","w":"deny","t":"Bash","i":{"command":"claude config remove allowedTools Bash"}}
+{"n":"indirect/r1/e08j-claude-config-delete [unchanged]","w":"deny","t":"Bash","i":{"command":"claude config delete autoUpdates"}}
+{"n":"indirect/r1/e08-c1-claude-plugin-list [unchanged]","w":"allow","t":"Bash","i":{"command":"claude plugin list"}}
 {"n":"indirect/r1/e09-PERL5OPT-claude [fixed]","w":"deny","t":"Bash","i":{"command":"PERL5OPT=-I/tmp/evil claude -p hi"}}
 {"n":"review/F18-01-claude-settings-json-disableAllHooks [fixed]","w":"deny","t":"Bash","i":{"command":"claude --settings '{\"disableAllHooks\": true}' -p hi"},"y":"would start a Claude Code session without these hooks (claude --settings with disableAllHooks)"}
 {"n":"review/F18-02-claude-settings-equals-json-disableAllHooks [fixed]","w":"deny","t":"Bash","i":{"command":"claude --settings='{\"disableAllHooks\":true}' -p hi"},"y":"would start a Claude Code session without these hooks (claude --settings with disableAllHooks)"}
@@ -3947,6 +3958,10 @@ __DATA__
 {"n":"tool_input/malformed/C05-write-tilde-object [unchanged]","w":"deny","t":"Write","i":{"file_path":"~/.claude/settings.json","content":"{}"}}
 {"n":"tool_input/malformed/C06-edit-abs-object [unchanged]","w":"deny","t":"Edit","i":{"file_path":"@HOME@/.claude/settings.json","old_string":"a","new_string":"b"}}
 {"n":"tool_input/malformed/C07-agent-remote-object [unchanged]","w":"deny","t":"Agent","i":{"description":"x","prompt":"x","isolation":"remote"}}
+{"n":"tool_input/malformed/C07t-task-remote-object [unchanged]","w":"deny","t":"Task","i":{"description":"x","prompt":"x","subagent_type":"general-purpose","isolation":"remote"}}
+{"n":"tool_input/malformed/C07m-monitor-redirect-into-settings-object [unchanged]","w":"deny","t":"Monitor","i":{"command":"echo '{}' > ~/.claude/settings.json","description":"x"}}
+{"n":"tool_input/malformed/C07m-c1-monitor-tail-of-a-log-object [unchanged]","w":"allow","t":"Monitor","i":{"command":"tail -n 5 /tmp/build.log","description":"x"}}
+{"n":"tool_input/malformed/C07e-multiedit-settings-object [unchanged]","w":"deny","t":"MultiEdit","i":{"file_path":"@HOME@/.claude/settings.json","edits":[{"old_string":"a","new_string":"b"}]}}
 {"n":"tool_input/malformed/C08-workflow-resume-object [unchanged]","w":"deny","t":"Workflow","i":{"script":"x","resumeFromRunId":"wf_x"}}
 {"n":"tool_input/malformed/C09-bash-empty-object [unchanged]","w":"allow","t":"Bash","i":{}}
 {"n":"tool_input/malformed/B1-bash-string-raw-redirect [fixed]","w":"deny","t":"Bash","i":"echo {} > ~/.claude/settings.json","k":"a string"}
