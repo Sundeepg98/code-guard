@@ -73,7 +73,9 @@ On Windows, run it from Git Bash, which runs the hooks too. There ~ is %USERPROF
 defaults are %USERPROFILE%\.claude\settings.json, %USERPROFILE%\.claude\code-guard and %USERPROFILE%\Code. Python
 for install and uninstall is python3, python or `py -3`, whichever runs Python 3. The hook commands hold the guard folder
 as Git Bash writes it (/c/Users/you/.claude/code-guard) and the root as Claude Code sends it, with / for each
-backslash (C:/Users/you/Code).
+backslash (C:/Users/you/Code). The modes 0700 and 0600 that install.sh and the guard set (the guard folder, its state
+folders and files) do not hold on Windows: NTFS under Git Bash keeps no Unix mode, and install.sh does not run icacls. The
+guard folder is private there only as far as the permissions of the folder it is in, your user profile, make it.
 
 `--dry-run` prints the merged settings without writing them, but install.sh still runs the self-test and
 copies its files into the guard folder (keeping a copy of the files it replaces, as above), so a dry run of the real script replaces the
@@ -501,7 +503,7 @@ one is logged as "settings/guard change allowed".
 
 ## Where its records are
 
-Everything is under ~/.claude/code-guard/state (folders 0700, files 0600). SID is the
+Everything is under ~/.claude/code-guard/state (folders 0700, files 0600; not on Windows, see "Install (once)"). SID is the
 session id.
 
 | File | What it holds | Deleted |
