@@ -1827,6 +1827,11 @@ EOD
     check('stop approval: ' . (@plain + @notplain - @pbad) . ' of ' . (@plain + @notplain) . ' replies to the stop line are read right (the same list as the code-guard go-ahead)', !@pbad, join(' | ', @pbad));
     my (@wbad, $wn); for my $msg ('enough', 'end it', 'that is enough', 'shut it down', 'no more of this workflow', 'I do not like the workflows') { my $s = 'ts-w' . ++$wn; $says->($s, $msg); ($o, $rc) = $wfstop->($s, "$s-a"); push @wbad, "'$msg' allowed" unless denied($o) }
     check('stop approval: no new stop words: ' . (6 - @wbad) . ' of 6 phrases that are not in the list (enough, end it, shut it down ...) still do not allow a stop', !@wbad, join(' | ', @wbad));
+    my (@swbad, $swn); for my $w (qw(stop kill cancel abort terminate halt)) { my $s = 'ts-sw' . ++$swn; $says->($s, "please $w the workflow"); ($o, $rc) = $wfstop->($s, "$s-a"); push @swbad, "'please $w the workflow' denied" unless $rc == 0 && !denied($o) }
+    check('stop words: each of stop, kill, cancel, abort, terminate and halt, in a message about the workflow ("please ... the workflow"), allows a TaskStop of it', !@swbad, join(' | ', @swbad));
+    my (@ngbad, $ngn); for my $msg ("don't stop the workflow, keep going", 'do not stop it', 'do not kill it', 'never cancel the workflow', 'no need to abort the workflow', "you shouldn't terminate the workflow", 'do not halt it, let it finish') {   # the negation filter keeps its own copy of the six words: each is tried negated
+      my $s = 'ts-ng' . ++$ngn; $says->($s, $msg); ($o, $rc) = $wfstop->($s, "$s-a"); push @ngbad, "'$msg' allowed" unless denied($o) }
+    check('stop words: a negated stop word asks for nothing: "don\'t stop the workflow, keep going", "do not stop it" and each other stop word negated (do not, never, no need to, shouldn\'t) leave the TaskStop denied', !@ngbad, join(' | ', @ngbad));
     my @sa = (
       ['the stop line alone', $STOP, 1], ['after a paragraph', "Text.\n\n$STOP", 1], ['after the External calls line', "Done.\nExternal calls: none\n$STOP", 1], ['trailing spaces', "Text.\n$STOP  ", 1], ['CRLF line ends', "Text.\r\n$STOP\r\n", 1],
       ['more text after the line', "$STOP\nThanks.", 0], ['the line in the middle', "Intro.\n$STOP\nOutro.", 0], ['words before it on the same line', "I suggest: $STOP", 0], ['words after it on the same line', "$STOP Thanks.", 0],
