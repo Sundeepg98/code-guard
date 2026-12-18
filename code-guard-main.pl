@@ -1890,13 +1890,16 @@ sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of 
     { my $sk = ($c->{outer} ? "$c->{outer}" : '') . '|' . ($c->{grp} // 0); $cur = $sk ne '|0' ? ($scw{$sk} //= $cw) : $cw; $curunk = $sk ne '|0' ? ($sunk{$sk} //= $cwunk) : $cwunk; }
     $chk->($_) for @{$c->{r}};
     $CFG_GDIRTY = 1 if grep { defined && m{(?:^|/)\.git(?:/|\z)}i } @{$c->{r}};   # a write into a .git folder can move refs or the index
-    my @w = @{$c->{w}}; my (%env, $xa);
+    my @w = @{$c->{w}}; my (%env, $xa, @cdir, $split);
     for (1 .. 4) {   # keywords, NAME=value prefixes and wrapper programs (and xargs) in front of the command
-      my ($w2, $en2, $ev2, $wr2) = cfg_unwrap(@w); @w = @$w2; $env{$en2->[$_]} = $ev2->[$_] for 0 .. $#$en2; $xa = 1 if ($wr2 // '') =~ /(?:^|\s)xargs(?:\s|\z)/;   # cfg_unwrap peels xargs off itself
-      last unless @w && basename1($w[0]) eq 'xargs';
+      my ($w2, $en2, $ev2, $wr2, $sp2, $cd2) = cfg_unwrap(@w); @w = @$w2; $env{$en2->[$_]} = $ev2->[$_] for 0 .. $#$en2; $xa = 1 if ($wr2 // '') =~ /(?:^|\s)xargs(?:\s|\z)/;   # cfg_unwrap peels xargs off itself
+      push @cdir, @{$cd2 || []}; $split ||= $sp2;
+      last if $split || !(@w && basename1($w[0]) eq 'xargs');
       shift @w; $xa = 1; while (@w && $w[0] =~ /^-/) { my $o = shift @w; shift @w if $o =~ /^-[IEdLnPsaJ]$/ && @w }
     }
     next unless @w;
+    for my $d (@cdir) { my @v = uniq(map { cfg_expand($_) } cfg_subst($d, \%vars, $cur)); my $r = (@v == 1 && $v[0] !~ /[\$\x60]/) ? real_path($v[0], $cur) : undef; if (defined $r) { $cur = $r } else { $curunk = 1 } }   # env -C or --chdir: the program runs in that folder, and one the line can't resolve can't be told (G12-2)
+    if ($split) { push @hits, cfg_hits(join(' ', $w[0], map { shq($_) } @w[1 .. $#w]), $cur, $depth + 1, $curunk); next }   # env -S: its string is the command it runs (G12-2)
     if ($w[0] =~ /^\$/) { my @sv = cfg_subst($w[0], \%vars, $cur); my ($bad) = grep { my $bb = basename1($_); $CFG_DESTRUCT{$bb} || $CFG_COPY{$bb} || $bb =~ /^(?:tee|sponge|dd|curl|wget|sed|gsed|bash|sh|zsh|eval|claude)$/ } @sv; $w[0] = defined $bad ? $bad : $sv[0] }
     my $b = basename1($w[0]); my @a = @w[1 .. $#w];
     my ($gn, $gs) = cfg_git_name($b); unshift @a, $gs if defined $gs;   # git or gh in any spelling, and git-NAME as git NAME (G12-1)
@@ -1921,6 +1924,18 @@ sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of 
     if ($b ne 'claude' && $b !~ /^(?:echo|printf|grep|egrep|fgrep|rg|cat|git|gh|sed|awk|head|tail|less|more|jq|wc|ls|find|which|man|type|test|tr|cut|sort|uniq|diff|tee|sponge)$/) { my $hft = cfg_hookfree_text(join(' ', @a, cfg_code_args($b, \@a))); push @hits, ['a Claude Code session without these hooks', "claude $hft", 'start'] if $hft }   # claude started by another program, in a terminal multiplexer or from inline code
     if (($b eq 'launchctl' && grep { $_ eq 'CLAUDE_CONFIG_DIR' } @a) || (@{$c->{r}} && grep { /CLAUDE_CONFIG_DIR\s*=/ } @w)) { push @hits, ['a Claude Code session without these hooks', 'CLAUDE_CONFIG_DIR set for later sessions', 'start'] }
     push @hits, cfg_installer($w[0], $cur, \@a);
+    if (lc($b) eq 'find') {   # find -exec, -execdir, -ok and -okdir run a command, read here as one (G12-2): {} and a word the line can't resolve are unknown words, and -execdir runs in each found file's folder, which can't be told
+      my @x = @a;
+      while (@x) {
+        my $y = shift @x; next unless $y =~ /\A-(?:exec|execdir|ok|okdir)\z/;
+        my @s; push @s, shift @x while @x && $x[0] ne ';' && $x[0] ne '+'; shift @x; next unless @s;
+        push @hits, cfg_hits(join(' ', map { (index($_, '{}') >= 0 || /[\$\x60]/) ? '"$CODE_GUARD_UNKNOWN"' : shq($_) } @s), $cur, $depth + 1, ($curunk || $y =~ /dir\z/) ? 1 : 0);
+      }
+    }
+    if (!defined $gn && !@hits) {   # git started from inline code (python -c, node -e, awk's system and the like): its words are unknown, so what it changes can't be told beforehand (G12-2)
+      (my $ib2 = $b) =~ s/^(python)[\d.]*$/$1/;
+      for my $gw (cfg_git_in_code(join("\n", cfg_code_args($b, \@a), $CFG_CODEFLAG{$ib2} ? ($c->{here} // '') : ()))) { push @hits, cfg_git_tree([@$gw, '"$CODE_GUARD_UNKNOWN"'], $cur, $curunk, \%env, \%vars, $depth, $c, 0, 0); last if @hits }
+    }
     if (defined $gn) { push @hits, cfg_git_tree(\@a, $cur, $curunk, \%env, \%vars, $depth, $c, $gn eq 'gh', $xa) unless @hits; next }   # git that rewrites the working tree: the protected files it would change
     if ($b eq 'tee' || $b eq 'sponge') { $chk->($_) for grep { !/^-/ } @a; next }
     if ($CFG_DESTRUCT{$b}) { local $CFG_NOFINAL = ($b eq 'rm' || $b eq 'unlink') ? 1 : 0; my $end = 0; for (@a) { if (!$end && $_ eq '--') { $end = 1; next } $chk->(/^-/ ? "./$_" : $_, 1) if $end || !/^-/ } next }   # after --, a name that starts with a dash is a name (the folders in ~/.claude/projects do)
@@ -2016,6 +2031,20 @@ sub cfg_git_name {   # ('git') or ('gh') when a program name runs git or gh (G12
   return ($l) if $l eq 'git' || $l eq 'gh';
   return ('git', $1) if $l =~ /\Agit-([a-z0-9][a-z0-9-]*)\z/;
   return ();
+}
+my $CFG_SPAWN_CODE = qr/\b(?:system|exec[lvpe]*|spawn\w*|popen\w*|Popen|check_output|check_call|run|call|getoutput|getstatusoutput|execSync|execFile\w*|execa\w*|shell_exec|passthru|proc_open)\s*[\(\[{"']|\b(?:subprocess|child_process|Open3|ProcessBuilder|getRuntime|Command|spawn|popen|qx|system)\b|%x\s*[\[{(|]|\x60|\|\s*getline|\|&/;   # inline code that can start a program (G12-2)
+my %CFG_GIT_DASHED = map { $_ => 1 } qw(checkout switch restore reset stash merge rebase pull cherry-pick revert am apply clean read-tree worktree rm mv sparse-checkout submodule bisect checkout-index);   # git-NAME in code: the builtins that rewrite the working tree (git-core and the like are folder names)
+sub cfg_git_in_code {   # [the options before the subcommand, the subcommand] for each git command inline code may start (G12-2): the word git in any spelling followed by a subcommand, as a quoted list (['git', 'checkout']) or a command string, in code that can start a program
+  my $code = shift // ''; return () unless $code =~ /git/i && $code =~ $CFG_SPAWN_CODE;
+  my @t = $code =~ m{([\w./\\:\@~^{}-]+)}g; my @r;
+  for my $i (0 .. $#t) {
+    (my $p = $t[$i]) =~ tr{\\}{/}; my ($gn, $gs) = cfg_git_name(basename1($p)); next unless defined $gn && $gn eq 'git' && (!defined $gs || $CFG_GIT_DASHED{$gs});
+    my ($j, @pre) = ($i + 1);
+    while (!defined $gs && $j <= $#t && $t[$j] =~ /\A-/) { my $o = $t[$j++]; push @pre, $o; push @pre, $t[$j++] if $o =~ /\A-[Cc]\z/ && $j <= $#t }
+    my $sub = $gs // $t[$j] // next; next unless $sub =~ /\A[a-z][a-z0-9-]*\z/;
+    push @r, [@pre, $sub]; last if @r >= 8;
+  }
+  return @r;
 }
 sub cfg_git_mark {   # a program other than git that names a path in a .git folder, and is not one that only reads, can move refs or the index: a tree rewrite after it on the line is not read beforehand
   my ($b, $a) = @_; return if $CFG_GIT_LOOK{$b};
@@ -2794,7 +2823,7 @@ my %CFG_WRAP = (   # programs that run another program as their last argument: [
   script => [qr/^-[Ft]$/, 1], xargs => [qr/^-[IJLnPsdEa]$/, 0], sudo => [qr/^-[ugCDhprtUT]$/, 0], doas => [qr/^-[uC]$/, 0], ionice => [qr/^(?:-[cnpPu]|--(?:class|classdata|pid|pgid|uid))$/, 0],
 );
 sub cfg_unwrap {   # the program a wrapper runs: ([its words], [env names], [env values], wrapper name) once the shell keywords, NAME=value prefixes and wrapper programs in front of it are peeled off
-  my @w = @_; my (@en, @ev, $wr);
+  my @w = @_; my (@en, @ev, $wr, @cd);
   while (@w) {
     my $x = $w[0];
     if ($x =~ /^([A-Za-z_]\w*)\+?=(.*)$/s) { push @en, $1; push @ev, $2; shift @w; next }
@@ -2802,7 +2831,19 @@ sub cfg_unwrap {   # the program a wrapper runs: ([its words], [env names], [env
     my $hb = basename1($x);
     if ($hb eq 'env') {
       $wr = defined $wr ? "$wr env" : 'env'; shift @w;
-      while (@w && ($w[0] =~ /^-/ || $w[0] =~ /^[A-Za-z_]\w*=/)) { my $o = shift @w; if ($o =~ /^([A-Za-z_]\w*)=(.*)$/s) { push @en, $1; push @ev, $2 } elsif ($o =~ /^-[uCP]$/) { shift @w } elsif ($o =~ /^-S/) { return (\@w, \@en, \@ev, 'env -S', 1) } }
+      while (@w && ($w[0] =~ /^-/ || $w[0] =~ /^[A-Za-z_]\w*=/)) {
+        my $o = shift @w;
+        if ($o =~ /^([A-Za-z_]\w*)=(.*)$/s) { push @en, $1; push @ev, $2; next }
+        last if $o eq '--';
+        if ($o =~ /^--(chdir|unset|split-string)(?:=(.*))?\z/s) {   # a long option's value is joined by = or the next word; --chdir: the program runs in that folder (G12-2)
+          my ($n, $v) = ($1, $2);
+          if ($n eq 'split-string') { unshift @w, $v if defined $v; return (\@w, \@en, \@ev, 'env -S', 1, \@cd) }
+          $v //= shift(@w) // ''; push @cd, $v if $n eq 'chdir'; next;
+        }
+        next if $o =~ /^--/;
+        my @ch = split //, substr($o, 1);   # short options, several in one word (-iC DIR): C, u, P and S take the rest of the word or the next one
+        while (@ch) { my $ch = shift @ch; next unless $ch =~ /\A[CuPS]\z/; if ($ch eq 'S') { unshift @w, join('', @ch) if @ch; return (\@w, \@en, \@ev, 'env -S', 1, \@cd) } my $v = @ch ? join('', @ch) : (shift(@w) // ''); @ch = (); push @cd, $v if $ch eq 'C' }
+      }
       next;
     }
     my $t = $CFG_WRAP{$hb};
@@ -2814,7 +2855,7 @@ sub cfg_unwrap {   # the program a wrapper runs: ([its words], [env names], [env
     }
     last;
   }
-  return (\@w, \@en, \@ev, $wr);
+  return (\@w, \@en, \@ev, $wr, undef, \@cd);
 }
 sub cfg_sed_safe {   # 1 when a sed script only prints, deletes and substitutes: no w, W, e, r, R or f command and no w or e flag
   my $s = shift; my ($n, $i) = (length $s, 0); return 0 if $n > 2000;
