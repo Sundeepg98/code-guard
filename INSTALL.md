@@ -26,8 +26,8 @@ The folder you install from (the package folder) stays when the installed copy i
 | CLAUDE.example.md | A generic text of the CLAUDE.md rules the guard assumes, and what each does when it is broken |
 | external-tools | Not in the package: your own list of scripts to count as external calls, kept in the guard folder (see "Counting your own scripts"); install.sh never replaces it |
 
-Requirements: macOS only (README.md, "Platform"); /usr/bin/perl, or else a perl on PATH when you install (core modules only), /bin/sh, /bin/bash and python3 for install and
-uninstall, and /usr/bin/git for rule 1's look into a clone and the settings rule's look at what a git command would rewrite; Claude Code 2.1.332 or later (`onFailure: "block"` needs 2.1.295;
+Requirements: macOS, Linux, or Windows with Git for Windows (README.md, "Platform"; "Differences by system" below); /usr/bin/perl, or else a perl on PATH when you install (core modules only), /bin/sh, /bin/bash and python3 for install and
+uninstall (on Windows, python3, python or `py -3`, whichever runs Python 3), /usr/bin/git, or else a git on PATH, for rule 1's look into a clone and the settings rule's look at what a git command would rewrite, and /bin/ps, or else a ps on PATH, for the workflow rules; Claude Code 2.1.332 or later (`onFailure: "block"` needs 2.1.295;
 the PreSkillShellCommand group of the snippet needs 2.1.332: on an older version a skill's shell commands run unguarded, and
 2.1.331 opens each session with a warning dialog about the unknown event). To keep an older version from starting, set the
 managed setting `requiredMinimumVersion` to "2.1.332". On Windows, Git for
@@ -38,7 +38,7 @@ a hook with sets any of them, the launcher runs itself again without them.
 A lone surrogate escape (one that is not half of a pair) in the hook input is read as U+FFFD instead of stopping the hook.
 The self-test of this version passes on macOS 26.7 (arm64) with Claude Code 2.1.351 installed, perl 5.34.1, python3 3.9.6 and Apple
 git 2.50.1 (it does not start Claude Code). Earlier builds of these files were tested live on Claude Code 2.1.337 to 2.1.340, and the unchanged rules also ran live
-on 2.1.351, in a session of several hours with no internal error logged. The later changes (those made for sharing, for the known limits and for the follow-ups) were partly tried live on 2.1.351 as well. The
+on 2.1.351, in a session of several hours with no internal error logged. The later changes (those made for sharing, for the known limits and for the follow-ups) were partly tried live on 2.1.351 as well. All of that was on macOS: no live session with the guard installed is recorded on Linux or on Windows. GitHub runs the self-test on macOS, Linux and Windows for every push and pull request (.github/workflows/selftest.yml; a branch named lane/... runs on fewer, as the file says), with the system Perl of each runner: 5.34.1 on macOS, 5.40.1 on Ubuntu and 5.44.0 under Git for Windows; on Linux and on Windows it is the check. The
 end of "Check it" lists what ran live and who ran it, and what did not: among others the agent transcript path, the install
 backup, the snippet template, most of rule 1's reads and the other ways a background call can end. For those no live result is
 recorded, and the self-test is the check.
@@ -53,7 +53,7 @@ The script:
 1. reads the settings file and merges the hooks into it in memory, writing nothing, so that a settings file it can't read as
    JSON (a UTF-8 byte-order mark at its start is fine) or a snippet it can't install stops it here with nothing changed; then
    it checks that the Perl files compile;
-2. runs selftest.pl on the folder it is in (about 3 minutes, up to 9 on a busy Mac, so run it from a terminal), and stops, with nothing copied and settings.json untouched, if any check fails: the self-test must exit 0, and its last line must show 0 failed and at least the passed checks given under "Check it" (a skipped check never counts as passed);
+2. runs selftest.pl on the folder it is in (about 5 minutes on macOS and Linux, up to 9 on a busy Mac, and 13 to 15 on a GitHub Windows runner, so run it from a terminal), and stops, with nothing copied and settings.json untouched, if any check fails: the self-test must exit 0, and its last line must show 0 failed and at least the passed checks given under "Check it" (a skipped check never counts as passed);
 3. copies everything to ~/.claude/code-guard (mode 0700) and creates ~/.claude/code-guard/state; each file is
    copied into a hidden staging folder inside the guard folder first. Before any file is replaced, a copy of each one that is
    about to be goes into ~/.claude/code-guard/backup-before-install-YYYYmmdd-HHMMSS (with -2, -3 and so on when that
@@ -69,13 +69,15 @@ The script:
    settings.json is a symlink, the file it points to is changed and the link stays. It notes the settings file in
    ~/.claude/code-guard/settings-files, which uninstall.sh --purge reads.
 
+macOS and Linux take the steps above as they are, from any terminal; ~ is your home folder there.
+
 On Windows, run it from Git Bash, which runs the hooks too. There ~ is %USERPROFILE%, as for Claude Code, so the
 defaults are %USERPROFILE%\.claude\settings.json, %USERPROFILE%\.claude\code-guard and %USERPROFILE%\Code. Python
 for install and uninstall is python3, python or `py -3`, whichever runs Python 3. The hook commands hold the guard folder
 as Git Bash writes it (/c/Users/you/.claude/code-guard) and the root as Claude Code sends it, with / for each
 backslash (C:/Users/you/Code). The modes 0700 and 0600 that install.sh and the guard set (the guard folder, its state
 folders and files) do not hold on Windows: NTFS under Git Bash keeps no Unix mode, and install.sh does not run icacls. The
-guard folder is private there only as far as the permissions of the folder it is in, your user profile, make it.
+guard folder is private there only as far as the permissions of the folder it is in, your user profile, make it. "Differences by system" lists the other differences between systems.
 
 `--dry-run` prints the merged settings without writing them, but install.sh still runs the self-test and
 copies its files into the guard folder (keeping a copy of the files it replaces, as above), so a dry run of the real script replaces the
@@ -99,6 +101,56 @@ To do it by hand instead: copy the files to ~/.claude/code-guard, make the hook 
 `python3 merge-settings.py render settings.snippet.json DEST --root ROOT > filled.json` (DEST and ROOT are absolute
 paths; with neither, the defaults ~/.claude/code-guard and ~/Code), then append each event's groups from filled.json
 to the same event's list under "hooks" in ~/.claude/settings.json.
+
+## Differences by system
+
+The rules are the same on macOS, Linux and Windows (under Git Bash). This is what is not. macOS is where the guard was built
+and the only system with a recorded live session of Claude Code with it installed; on Linux and on Windows the self-test is
+the check. GitHub runs it on all three for every push and pull request (a branch named lane/... runs on fewer, as
+.github/workflows/selftest.yml says). Any system that is neither macOS nor Windows counts as Linux (WSL too: no run under
+WSL is recorded).
+
+- **Programs.** The hook commands run `/usr/bin/perl`, or else the first perl on PATH, whichever install.sh found. The
+  guard runs git as `/usr/bin/git`, or else a `git` on PATH, and ps as `/bin/ps`, or else the first `ps` in a PATH folder
+  that starts with `/`. install.sh and uninstall.sh run `python3`; on Windows also `python` or `py -3`, whichever runs
+  Python 3.
+- **Process start time.** The workflow rules ask whether the `claude` process that started a recorded run still exists,
+  with the same start time. macOS: `ps -o lstart=`. Linux: the same, and where that prints nothing (BusyBox's ps has no
+  `lstart`) the start field of `/proc/PID/stat`. Windows: the STIME column of `ps -W`, the ps of Git Bash, which lists
+  Windows programs too; the process id Claude Code gives there is a Windows id that Perl under Git Bash cannot signal, so
+  the row is found by its WINPID column. `ps -W` prints a clock time for a process less than a day old and a date after
+  that, so the start time is coarse: two readings that cannot be told apart count as the same process.
+- **Task output files.** When a call moves to the background and its post hook names no output file, and when a TaskStop
+  names a running workflow, the guard looks in the session's tasks folder, in this order: on macOS
+  `/private/tmp/claude-*/PROJECT/SESSION/tasks`; the tasks folder beside the hook's `scratchpad_dir`; then `SESSION/tasks`
+  in Claude Code's temporary folder, under CLAUDE_CODE_TMPDIR when that is set and under the system's own: `/private/tmp` on
+  macOS, TMPDIR, TMP, TEMP or `/tmp` on Linux, TEMP, TMP or TMPDIR on Windows. Below it the folder is `claude-UID/PROJECT`
+  on macOS and Linux and `claude/PROJECT` on Windows.
+- **Letter case and spellings.** macOS and Windows ignore letter case in file names; Linux does not (two names that differ
+  only in case are two files), and the settings rule follows the system: it folds case on macOS and Windows and counts it on
+  Linux, for the settings files and the guard folder. On Windows `D:\x`, `D:/x` and Git Bash's `/d/x` are one path. The
+  `/System/Volumes/Data` prefix of a path (macOS) is ignored. The launcher compares the same way when it checks that a
+  session's working folder (or CLAUDE_PROJECT_DIR) is under the root: on Windows `D:\x\sub` is under a root written `D:/x` or
+  `/d/x`, and on Linux a folder in another letter case is another folder.
+- **Managed settings.** Claude Code reads them from a different place on each system: see "Managed settings". The settings
+  rule protects the managed settings folders of all three systems on every system, each by the letter-case rule of the system
+  that reads it (a folder this system reads itself keeps this system's rule, so `/etc/claude-code` counts case on Linux). On
+  Windows Claude Code reads managed settings from the registry too (a `Settings` value under `SOFTWARE\Policies\ClaudeCode`, in
+  `HKLM`, and in `HKCU` as a fallback a user can write), and the settings rule refuses a command that writes there ("Settings
+  and guard files").
+- **File modes.** 0700 and 0600 hold on macOS and Linux and not on Windows (see "Install (once)").
+- **The self-test** skips a part when the system cannot do what the part needs to set up. A `skip NAME: reason` line says
+  which, the last line ends with the count, and a skipped part is never counted as passed. The usual causes: symbolic links
+  (Git Bash's perl may copy a file instead of linking it), a folder or file that is set read-only or unreadable and still
+  can be written or read (running as root or as an administrator, or a file system that ignores the mode), a full disk that
+  cannot be made (a write still goes through under `ulimit -f 0`), no git, no bash or Python 3 for the installer checks, and
+  a part that tests another system's code and runs only there (the `ps -W` and Windows path parts need Windows, the `/proc`
+  part needs a `/proc` folder). On a GitHub Windows runner the parts skipped are the symbolic-link, read-only,
+  unreadable-file and full-disk ones. The run takes about 5 minutes on macOS and Linux and 13 to 15 on a GitHub Windows
+  runner.
+- **Windows.** Run install.sh and uninstall.sh from the Git Bash of Git for Windows (Requirements): without it Claude Code
+  runs the hook commands in PowerShell, where they fail, and install.sh refuses. ~ is %USERPROFILE%, and the hook commands
+  spell the guard folder and the root for Git Bash ("Install (once)").
 
 ## What it needs from you
 
@@ -168,7 +220,7 @@ why (see "If the guard breaks").
   sent there with Ctrl+B, or one started with run_in_background) gets its post hook when it moves, with the
   task's id, no output and, except for run_in_background, its output file (when the hook names none, the
   guard looks for it in the session's tasks folder: beside the hook's scratchpad_dir, under CLAUDE_CODE_TMPDIR when it
-  is set, or under /private/tmp). It counts as still running until its output file ends with Claude Code's closing line
+  is set, or in the system's temporary folder: /private/tmp on macOS, and "Differences by system" has the others). It counts as still running until its output file ends with Claude Code's closing line
   ("[exited with code N]" or "[killed]"), its task notification names it (the task id and the call's
   tool-use id must both match), or a TaskStop stops its task, and for an hour at most. Meanwhile the same
   call gets the in-flight hint naming the task and its output file; once it has ended, the repeat hint
@@ -526,8 +578,8 @@ one is logged as "settings/guard change allowed".
   to where one could lie, is denied as too many to look through. Reading them is free, from any
   program (cat, grep, jq, python3 and the like), and so is writing the other files there (memory/, tool-results/,
   files saved next to the run summaries). Not seen: inline code that writes (`python3 -c`, `node -e`), a
-  script run by name, `find -delete`, `tar -x` into the folder, and Claude Code's task output files under
-  /private/tmp, which the workflow rules read too. Replayed through the gate, 194,955 real calls from the
+  script run by name, `find -delete`, `tar -x` into the folder, and Claude Code's task output files (under
+  /private/tmp on macOS, in the system's temporary folder elsewhere), which the workflow rules read too. Replayed through the gate, 194,955 real calls from the
   transcripts on the Mac it was built on (180,646 Bash, 12,562 Write, 1,747 Edit) gave no new denial. A call
   by an agent whose `transcript_path` is the agent's own `subagents/agent-ID.jsonl` file, or a workflow agent's `subagents/workflows/RUN/agent-ID.jsonl` (the first form was not seen on 2.1.340, which gives the main file; the second was not checked live), is read from the main transcript: the stale-approval check and the stop-word read map such a path under `.../SESSION/`, SESSION being the call's session id, to `.../SESSION.jsonl`, and leave any other path as it is. The check of who wrote a prompt maps both forms the same way.
 - This is a stop-gap. What it still can't see: a script run by name whose file holds the path
@@ -605,7 +657,7 @@ otherwise run them from a terminal.
 
 Where this system cannot do something a part of the self-test needs (for example making a folder read-only while running as
 root, or a symbolic link on Windows), that part is skipped: a `skip NAME: reason` line says why, the last line ends with the
-count (`N passed, 0 failed, K skipped`), and a skipped part is never counted as passed.
+count (`N passed, 0 failed, K skipped`), and a skipped part is never counted as passed. "Differences by system" lists the usual causes.
 
 ### Live check of the held approval (once, in a ~/Code session, after the install)
 
@@ -634,7 +686,7 @@ failed check means the tie does not work, not "retry". To check:
 
 ### What ran live, and what did not
 
-Ran live on 2.1.351 (2026-12-17), with the guard installed in a ~/Code session and a person typing the messages:
+Ran live on macOS, on 2.1.351 (2026-12-17), with the guard installed in a ~/Code session and a person typing the messages:
 - The approval words, also written "code guard" and "codeguard". A write to a settings file, and one to a file the guard
   reads in the projects folder, went through after a message that had them and was denied without them. A denial ended with
   the approval line, left unanswered; one for a file in the projects folder is logged "config-guard: a session transcript that
@@ -683,6 +735,9 @@ Not run live. The first time one of these comes up, look in the guard log (log/g
   and `nslookup` notes for scripts and code, and reading `perl -e 'alarm shift; exec @ARGV' SECONDS COMMAND` like `timeout SECONDS COMMAND`:
   tried with the hooks on synthetic scripts and, for the list, on the commands of earlier sessions, not yet in a live session. After the
   first real run of a listed script, check the ledger line (`[KIND] script words`) and that the output was not saved.
+- Everything on Linux and on Windows: no live session with the guard installed is recorded on either, so the self-test,
+  which GitHub runs on both, is the check. The first live session on each is the first time its hook commands, its task
+  output folders and its process start time meet the real Claude Code of that system.
 
 ## Turn it off
 
@@ -761,7 +816,7 @@ to leave a session that is already running.
   is missing, empty or damaged reads as "no runs". A launch is then still denied while a journal or agent file
   of this session was written in the last 300 s (this session only), and TaskStop of a running workflow task
   is still denied while its output file in the session's tasks folder (as above: /private/tmp/claude-*/.../tasks/
-  by default) is empty, and when no tasks folder of the session can be found at all (errors.log says so). A write of the list that
+  on macOS, and "Differences by system" has the other systems) is empty, and when no tasks folder of the session can be found at all (errors.log says so). A write of the list that
   fails (a full disk) never replaces it with an empty file, and the old list stays: the launch is denied, as one
   at a time when a run is listed as busy, otherwise with the internal-error message. Still open: a list
   emptied or removed by anything other than a failed write, or a lost post hook, when no journal or agent
@@ -790,7 +845,8 @@ log/errors.log (`tail -n 40 ~/.claude/code-guard/state/log/errors.log`).
 
 ## Managed settings (stronger; documented, not done)
 
-code-guard is a user-level hook: install.sh puts its hook groups in ~/.claude/settings.json. A session in a
+code-guard is a user-level hook: install.sh puts its hook groups in your user-level settings file
+(~/.claude/settings.json, or $CLAUDE_CONFIG_DIR/settings.json when that is set). A session in a
 project whose own settings turn hooks off therefore runs without code-guard, and only managed settings, which
 code-guard does not install, can prevent that. This is a known limit. The rest of this section says what managed
 settings would close.
@@ -804,15 +860,18 @@ code-guard's hook groups there would close the routes the stop-gap leaves open:
 CLAUDE_CONFIG_DIR, since the managed file is read from a fixed path (not checked). It
 wouldn't protect the guard's own files unless they also move to a folder you can't write.
 
-- **Where:** /Library/Application Support/ClaudeCode/managed-settings.json, or a file in the
-  managed-settings.d folder next to it. Check whether either exists on your Mac before
-  relying on this.
-- **Needs admin rights once:** creating the file takes `sudo`; it should be owned by root and
-  not writable by you.
-- **Your company's MDM may own it:** managed settings can also arrive from MDM (a profile
-  under /Library/Managed Preferences/) or from the claude.ai console. If either is in use,
-  ask IT first, because a local file can be overwritten or conflict.
-- **Recovery:** `sudo rm "/Library/Application Support/ClaudeCode/managed-settings.json"` (or
-  remove the hooks from it with sudo), then restart sessions. With managed hooks,
+- **Where:** macOS: /Library/Application Support/ClaudeCode/managed-settings.json. Linux and WSL:
+  /etc/claude-code/managed-settings.json. Windows: C:\Program Files\ClaudeCode\managed-settings.json. A file in the
+  managed-settings.d folder next to it works too. Check whether either exists on your machine before relying on this. On Windows
+  the registry can hold managed settings as well: a `Settings` value under `HKLM\SOFTWARE\Policies\ClaudeCode`, or under
+  `HKCU\SOFTWARE\Policies\ClaudeCode` when no machine-level source exists.
+- **Needs admin rights once:** creating the file takes `sudo` (an administrator on Windows); it should be owned by root (by
+  the administrators on Windows) and not writable by you.
+- **Your company's MDM may own it:** managed settings can also arrive from MDM (on macOS a profile under /Library/Managed
+  Preferences/, on Windows Group Policy or Intune) or from the claude.ai console. If any is in use, ask IT first, because a
+  local file can be overwritten or conflict.
+- **Recovery:** with `sudo` (an administrator prompt on Windows), delete the file or remove the hooks from it, for example
+  `sudo rm "/Library/Application Support/ClaudeCode/managed-settings.json"` on macOS and
+  `sudo rm /etc/claude-code/managed-settings.json` on Linux, then restart sessions. With managed hooks,
   `claude --settings '{"disableAllHooks": true}'` no longer turns them off.
-- Nothing under /Library was touched or tested.
+- Nothing under /Library, /etc/claude-code or C:\Program Files\ClaudeCode was touched or tested.
