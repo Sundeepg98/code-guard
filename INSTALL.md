@@ -74,10 +74,11 @@ macOS and Linux take the steps above as they are, from any terminal; ~ is your h
 On Windows, run it from Git Bash, which runs the hooks too. There ~ is %USERPROFILE%, as for Claude Code, so the
 defaults are %USERPROFILE%\.claude\settings.json, %USERPROFILE%\.claude\code-guard and %USERPROFILE%\Code. Python
 for install and uninstall is python3, python or `py -3`, whichever runs Python 3. The hook commands hold the guard folder
-as Git Bash writes it (/c/Users/you/.claude/code-guard) and the root as Claude Code sends it, with / for each
-backslash (C:/Users/you/Code). The modes 0700 and 0600 that install.sh and the guard set (the guard folder, its state
-folders and files) do not hold on Windows: NTFS under Git Bash keeps no Unix mode, and install.sh does not run icacls. The
-guard folder is private there only as far as the permissions of the folder it is in, your user profile, make it. "Differences by system" lists the other differences between systems.
+as Git Bash writes it (/c/Users/you/.claude/code-guard) and the root with / for each backslash (C:/Users/you/Code), after
+its symbolic links and junctions are resolved: a root that is a junction is held as the folder it points to. The modes 0700
+and 0600 that install.sh and the guard set (the guard folder, its state folders and files) do not hold on Windows: NTFS
+under Git Bash keeps no Unix mode, and install.sh does not run icacls. The guard folder is private there only as far as the
+permissions of the folder it is in, your user profile, make it. "Differences by system" lists the other differences between systems.
 
 `--dry-run` prints the merged settings without writing them, but install.sh still runs the self-test and
 copies its files into the guard folder (keeping a copy of the files it replaces, as above), so a dry run of the real script replaces the
@@ -640,7 +641,9 @@ one is logged as "settings/guard change allowed".
 
 ## Where its records are
 
-Everything is under ~/.claude/code-guard/state (folders 0700, files 0600; not on Windows, see "Install (once)"). SID is the
+Everything is under ~/.claude/code-guard/state (folders 0700; the ledger, the saved output, the JSON state files and the logs
+of held approvals, workflow launches and settings changes 0600; the decision log, errors.log, lock files and markers take your
+umask, so the 0700 folders around them keep other users out; none of this holds on Windows, see "Install (once)"). SID is the
 session id.
 
 | File | What it holds | Deleted |
@@ -876,11 +879,21 @@ to leave a session that is already running.
   in the session's state folder says why for each agent.
 - **The launcher is missing or unreadable, or the perl the hook commands name isn't executable:** each hook
   command falls back to a built-in check. Inside ~/Code every gated tool is denied, including
-  Bash, Write and Edit (and a skill's shell commands, with both forms of the answer), with a message that names the missing file. Outside ~/Code nothing
+  Bash, Write and Edit (and a skill's shell commands, with both forms of the answer), with a message that
+  says the launcher is missing or unreadable, whichever of the two it is (when the perl is the one missing,
+  the message still names the launcher). Outside ~/Code nothing
   is blocked, and UserPromptSubmit, Stop and SubagentStop never block. So recover from a
   terminal, or from a Claude Code session started outside ~/Code: reinstall, or remove the
   hooks with the one line above, then restart sessions. This file goes with the install
   folder; the package folder keeps another.
+- **Git Bash is gone (Windows):** if Git for Windows is removed or moved after the install, or Claude Code stops finding it,
+  Claude Code runs the hook commands in PowerShell (its documentation says so), where the shell syntax they hold is not valid
+  and they fail (derived from that; not run live here). The hooks
+  that run before a call (PreToolUse and PreSkillShellCommand) are set to block when they fail, so every gated call is blocked
+  in every session, not only under the root: the fallback's check of the root is part of the command and never gets to run.
+  uninstall.sh and the one line in "Turn it off" need bash too. Put Git for Windows
+  back, or set `CLAUDE_CODE_GIT_BASH_PATH` to its `bash.exe`, and start a new session; or take the hook groups whose command
+  runs `code-guard.pl` out of the settings file by hand.
 - **A hook takes longer than 30 s:** the call is blocked (onFailure).
 
 To see what happened: `perl ~/.claude/code-guard/selftest.pl` (from a terminal) and the end of

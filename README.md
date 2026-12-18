@@ -126,7 +126,7 @@ What differs by system (INSTALL.md, "Differences by system", has the details):
 | `install.sh`, `uninstall.sh`, `merge-settings.py` | Add or remove the hooks; `merge-settings.py render` prints the hook commands for a guard folder and a root |
 | `code-guard.pl` | The launcher: scope check, fast path for post hooks, fail-closed wrapper |
 | `code-guard-main.pl` | The rules |
-| `settings.snippet.json` | The hooks block, as a template with `@GUARD_DIR@` and `@ROOT@` filled in at install |
+| `settings.snippet.json` | The hooks block, as a template with `@GUARD_DIR@`, `@ROOT@`, `@PERL@`, `@KEY@` and `@ROOT_KEY@` filled in at install |
 | `selftest.pl` | The self-test |
 | `INSTALL.md` | The detailed reference |
 | `CLAUDE.example.md` | Example CLAUDE.md rules |
