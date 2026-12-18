@@ -3703,7 +3703,7 @@ EOD
   my ($icls, $iwhy) = (!-f $ib || !-f $mg || !-f $sn) ? ('package', "no install.sh, merge-settings.py or settings.snippet.json in $dir")
     : (!-x '/bin/bash' || !@py) ? ('tools', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)')
     : ($tform !~ m{^/[A-Za-z0-9 ._+,()\@~/-]+$}) ? ('path', 'the path of the throwaway folder has characters the hook commands cannot carry') : ('', '');
-  if (my $inst_sec = section('installer copies', 90, $icls, $iwhy)) {   # 90 checks: every check below, those of the sections inside it too
+  if (my $inst_sec = section('installer copies', 91, $icls, $iwhy)) {   # 91 checks: every check below, those of the sections inside it too
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
     my $wform = sub {   # Windows only: the path /x/y of Git Bash as a Windows program is given it, C:/x/y
       my ($p) = @_; my $w = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $x = qx(cygpath -m \Q$p\E); chomp $x; $x }; $w =~ s{\\}{/}g; return $w };
@@ -4291,6 +4291,14 @@ EOD
     my $pre = qq({\n  "theme": "dark",\n  "hooks": {\n    "Stop": [\n      {\n        "hooks": [\n          {\n            "type": "command",\n            "command": "echo mine"\n          }\n        ]\n      }\n    ]\n  },\n  "permissions": {\n    "allow": [\n      "Bash(ls)"\n    ]\n  }\n}\n);
     my $rtm = "$ih/f40-merged.json"; open(my $rth, '>', $rtm) or die; print $rth $pre; close $rth;
     my ($rti, $rtir) = $runi->("$pk/install.sh", {}, '--settings', $rtm, '--dest', "$ih/guard-f40", '--root', $ir1); my $rtmid = $cmdsof->($rtm);
+    # G40-1: --dry-run, and --dry-run with --purge, say what uninstall.sh would take out and change nothing: the settings file byte for byte, the guard
+    # folder and each file in it (name, size, time), and no new backup beside the settings file
+    my $g40tree = sub { my @q = ($_[0]); my @l; while (defined(my $d = shift @q)) { opendir(my $dh, $d) or next; for my $e (sort grep { !/^\.\.?$/ } readdir $dh) { my $p = "$d/$e"; my @s = lstat $p; push @l, join(':', $p, $s[7] // '', $s[9] // ''); push @q, $p if -d $p && !-l $p } closedir $dh } return join("\n", @l) };
+    my ($g40s0, $g40t0, $g40b0) = ($slurp->($rtm) // '', $g40tree->("$ih/guard-f40"), scalar(my @g40k0 = glob("$rtm.code-guard-backup-*")));
+    my ($g40o, $g40r) = $runi->("$pk/uninstall.sh", {}, '--settings', $rtm, '--dest', "$ih/guard-f40", '--dry-run');
+    my ($g40po, $g40pr) = $runi->("$pk/uninstall.sh", {}, '--settings', $rtm, '--dest', "$ih/guard-f40", '--dry-run', '--purge');
+    my $g40b1 = scalar(my @g40k1 = glob("$rtm.code-guard-backup-*")); my ($g40same, $g40tsame) = (($slurp->($rtm) // '') eq $g40s0, $g40tree->("$ih/guard-f40") eq $g40t0);
+    check('uninstaller: --dry-run, and --dry-run --purge, say what they would take out and change nothing: the settings file byte for byte, the guard folder and every file in it, and no new backup (G40-1)', $rtir == 0 && $g40t0 =~ /code-guard\.pl:/ && $g40r == 0 && $g40pr == 0 && $g40o =~ /\(dry run\) .*removed $ncmd code-guard hook/ && $g40po =~ /\(dry run\) .*removed $ncmd code-guard hook/ && $g40same && $g40tsame && $g40b1 == $g40b0, "dry run rc=$g40r " . substr($g40o, -250) . " | with --purge rc=$g40pr " . substr($g40po, -250) . ' | settings ' . ($g40same ? 'the same' : 'changed') . ', folder ' . ($g40tsame ? 'the same' : 'changed') . ", backups $g40b0 then $g40b1");
     my ($rtu, $rtur) = $runi->("$pk/uninstall.sh", {}, '--settings', $rtm, '--dest', "$ih/guard-f40");
     check('installer, uninstaller: an install then an uninstall give back a settings file that held hooks and settings of its own, byte for byte', $rtir == 0 && $rtmid == $ncmd && $rtur == 0 && ($slurp->($rtm) // '') eq $pre, "install rc=$rtir ($rtmid commands), uninstall rc=$rtur; now: " . substr($slurp->($rtm) // 'gone', 0, 300));
     my ($rtt, $rtl) = ("$ih/f40-target.json", "$ih/f40-link.json"); open($rth, '>', $rtt) or die; print $rth $pre; close $rth;
