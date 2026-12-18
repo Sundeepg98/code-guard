@@ -30,6 +30,8 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 15 adds F5: the launcher compares the session's folder with the root by the path key, so on Windows `D:\x\sub` lies under a root written `D:/x` or `/d/x`. Lane run 50354214442: Linux 1369 passed, 2 failed, 3 skipped; Windows 1350 passed, 4 failed, 12 skipped; the failures are F18-07 to F18-10, fixed in batch 14. Its 3 new checks pass on both and fail at the commit before. Batch 14's own run (50360976331) was cancelled by this push soon after it started; batch 15's run covers both.
 - Batch 15 on this branch (run 50361603329): Linux 1370 passed, 1 failed, 3 skipped; Windows 1353 passed, 1 failed, 12 skipped. The one failure is F5's copy check, which batch 14's new comment on `our $OSNAME` broke; fixed in batch 16. macOS did not run: GitHub acquired no macOS runner.
 - Batch 16 adds F23, F28 and F29 (wrappers, the command-substitution limit, a work budget for the known-readers check), F41 to F43 (self-test gaps), a self-test check that every findings row runs inside the root, W4 (links to settings files, from sh and PowerShell), the refusal of writes to Claude Code's policy registry keys on Windows, and the fix to F5's copy check. Lane runs: 50356438953 (F23 to F43, on batch 13), Linux 1411 passed, Windows 1392 passed, failing only F18-07 to F18-10, fixed in batch 14; 50362022566 (W4 and the registry keys), Linux 1444 passed, Windows 1427 passed, failing only F5's copy check; 50364348411 (that check's fix), Linux 1371 passed, 0 failed, 3 skipped. Each red-check failed exactly its new cases.
+- Batch 16 on this branch (run 50368048258): macOS 1490 passed, 0 failed, 4 skipped; Linux 1491 passed, 0 failed, 3 skipped; Windows 1474 passed, 0 failed, 12 skipped. The first run with no failure on all three systems.
+- Batch 17 adds the docs for macOS, Linux and Windows (W11), with the policy registry keys described as a protection, and a change to the self-test workflow: a push to this branch now waits for the run in progress instead of cancelling it. Lane run 50368997983: Linux 1491 passed, 0 failed, 3 skipped; Windows 1474 passed, 0 failed, 12 skipped. Docs and workflow only, so the red-check matches.
 
 ## How to check
 
@@ -112,6 +114,8 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - On Windows, writes to Claude Code's policy keys in the registry are refused, as writes to the managed settings folders are.
 - The self-test refuses a findings row that runs outside the root, where the guard does nothing and the row would test nothing.
 - The self-test's two summary checks hold with a long temporary folder path, which the macOS review reported (9707a0e066e7).
+- The docs say code-guard runs on macOS, Linux and Windows, and where the three differ (W11).
+- The self-test workflow replaces a lane branch's run in progress on a new push; on any other branch the new run waits, so a shared run is never cancelled.
 
 ## Pending in this round (77 gap classes from the fresh checks, plus 4 from the macOS review)
 
