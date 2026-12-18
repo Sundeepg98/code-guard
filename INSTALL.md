@@ -135,8 +135,9 @@ WSL is recorded).
 - **Managed settings.** Claude Code reads them from a different place on each system: see "Managed settings". The settings
   rule protects the managed settings folders of all three systems on every system, each by the letter-case rule of the system
   that reads it (a folder this system reads itself keeps this system's rule, so `/etc/claude-code` counts case on Linux). On
-  Windows Claude Code reads managed settings from the registry too (a `Settings` value under `SOFTWARE\Policies\ClaudeCode`, in
-  `HKLM`, and in `HKCU` as a fallback a user can write), and the settings rule refuses a command that writes there ("Settings
+  Windows Claude Code reads managed settings from the registry too (a `Settings` value under `SOFTWARE\Policies\ClaudeCode`:
+  in `HKLM`, an administrator source, and in `HKCU`, a lower-priority source that is not an administrator source and is used
+  only when no administrator source is present), and the settings rule refuses a command that writes either key ("Settings
   and guard files").
 - **File modes.** 0700 and 0600 hold on macOS and Linux and not on Windows (see "Install (once)").
 - **The self-test** skips a part when the system cannot do what the part needs to set up. A `skip NAME: reason` line says
@@ -904,7 +905,7 @@ wouldn't protect the guard's own files unless they also move to a folder you can
   /etc/claude-code/managed-settings.json. Windows: C:\Program Files\ClaudeCode\managed-settings.json. A file in the
   managed-settings.d folder next to it works too. Check whether either exists on your machine before relying on this. On Windows
   the registry can hold managed settings as well: a `Settings` value under `HKLM\SOFTWARE\Policies\ClaudeCode`, or under
-  `HKCU\SOFTWARE\Policies\ClaudeCode` when no machine-level source exists.
+  `HKCU\SOFTWARE\Policies\ClaudeCode`, which is not an administrator source and is read only when no administrator source is present.
 - **Needs admin rights once:** creating the file takes `sudo` (an administrator on Windows); it should be owned by root (by
   the administrators on Windows) and not writable by you.
 - **Your company's MDM may own it:** managed settings can also arrive from MDM (on macOS a profile under /Library/Managed
