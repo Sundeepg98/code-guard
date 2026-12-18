@@ -5,6 +5,7 @@
   merge-settings.py uninstall SETTINGS [--dry-run]
   merge-settings.py render SNIPPET [DEST] [--root DIR] [--perl PERL]
   merge-settings.py inuse DEST [SETTINGS ...]
+  merge-settings.py count DEST SETTINGS
 
 SNIPPET (settings.snippet.json) is a template: its hook commands hold the placeholders @GUARD_DIR@ (the
 guard folder), @ROOT@ (the folder the guard acts in) and @PERL@ (the perl that runs the guard). DEST is
@@ -42,7 +43,11 @@ MODE), never one that only mentions it. When there is none to take out, or no SE
 
 inuse names the settings files, among SETTINGS and those in DEST/settings-files, whose hooks still run the
 guard in DEST, and exits 1 if there is one: uninstall.sh --purge then keeps the guard folder, because without
-it those hooks find no launcher and the pre-tool ones block every call they gate."""
+it those hooks find no launcher and the pre-tool ones block every call they gate.
+
+count prints how many hook commands of SETTINGS run the guard in DEST (0 when there is no such file), and writes
+nothing: uninstall.sh --purge asks it before it takes the hooks out, and keeps the guard folder when the file it works on
+held none, since the hooks that run the guard there may then be in a file it does not know of."""
 import json, os, posixpath, re, shlex, shutil, sys, time
 
 PLACEHOLDER_DEST = '@GUARD_DIR@'
@@ -412,7 +417,7 @@ def main():
     root = take(argv, '--root', DEFAULT_ROOT)
     osname = take(argv, '--os', None)   # render only: the system whose hooks it renders
     perl = take(argv, '--perl', DEFAULT_PERL)
-    sizes = {'install': (3, 4), 'uninstall': (2, 2), 'render': (2, 3), 'inuse': (2, 99)}   # the mode and its arguments
+    sizes = {'install': (3, 4), 'uninstall': (2, 2), 'render': (2, 3), 'inuse': (2, 99), 'count': (3, 3)}   # the mode and its arguments
     if not argv or argv[0] not in sizes or not sizes[argv[0]][0] <= len(argv) <= sizes[argv[0]][1]:
         sys.exit(__doc__)
     mode = argv[0]
@@ -437,6 +442,11 @@ def main():
         if busy:
             sys.exit('these settings files still run the guard in %s: %s' % (form, '; '.join(busy)))
         print('no settings file code-guard knows of runs the guard in %s' % form)
+        return
+    if mode == 'count':   # writes nothing: how many hook commands of SETTINGS run the guard in DEST
+        system, key = guard_key(argv[1])
+        path = os.path.realpath(os.path.expanduser(argv[2]))
+        print(guard_hooks(load(path), system, key) if os.path.isfile(path) else 0)
         return
     settings = os.path.realpath(os.path.expanduser(argv[1]))
     if mode == 'install':   # before anything is changed, the dry run that install.sh makes first included

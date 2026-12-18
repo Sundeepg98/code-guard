@@ -415,7 +415,7 @@ Bash and Monitor commands get three checks:
 1. **Writers.** A redirection, tee, cp, mv, ln, rm, chmod, sed -i, or inline python, perl or
    node code that writes to a protected path; a run of code-guard's install.sh, uninstall.sh or
    merge-settings.py against one (a `--dry-run` of uninstall.sh or merge-settings.py only prints, and passes this check,
-   as do merge-settings.py's render and inuse, which write nothing; merge-settings.py install is judged by the settings
+   as do merge-settings.py's render, inuse and count, which write nothing; merge-settings.py install is judged by the settings
    file and by the guard folder it notes that file in, ~/.claude/code-guard when none is given;
    install.sh with `--dry-run` still copies its files into `--dest`, so it is judged by `--dest` alone and passes
    this check with a scratch folder; run from the guard folder itself, or naming that folder or a file in it, each of them
@@ -826,8 +826,13 @@ Not run live. The first time one of these comes up, look in the guard log (log/g
   event list that was empty before stays; an empty "hooks" object, or an empty list for an event code-guard hooks, from
   before the install is not put back (Claude Code reads a missing one the same).
   It keeps the ledgers; add `--purge` to delete ~/.claude/code-guard too. --purge keeps the folder, names the file and exits 1
-  while a settings file still runs the guard there (the one it worked on, the default one, or one install.sh put hooks into,
-  as listed in ~/.claude/code-guard/settings-files): hooks whose launcher is gone block every call they gate.
+  while a settings file still runs the guard there (the one it worked on, the default one, ~/.claude/settings.json when
+  CLAUDE_CONFIG_DIR is set, or one install.sh put hooks into, as listed in ~/.claude/code-guard/settings-files): hooks whose
+  launcher is gone block every call they gate. Run `bash uninstall.sh --settings FILE --purge` for each file it names. It also
+  keeps the folder and exits 1 when the file it worked on held no hook that runs the guard there: those hooks may then be in a
+  file it does not know of (one install.sh put them in before it kept that list, or one they were put in by hand, such as a
+  project's .claude/settings.json or a managed settings file, which it does not read). Run it with the file that holds them;
+  after a plain uninstall, when none does any more, remove the folder with the rm -rf line it prints.
 - **If ~/.claude/code-guard is gone:** run uninstall.sh from the package folder, or this
   one line. It takes out what uninstall.sh takes out, found the same way, and keeps everything else. Before it writes, it
   keeps the file as it was next to it as settings.json.before-code-guard-removal (-2, -3 and so on when that name is

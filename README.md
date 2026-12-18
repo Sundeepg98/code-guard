@@ -80,7 +80,7 @@ In a live session: `/hooks` lists the hooks, and `~/.claude/code-guard/state/log
 ## Turn it off
 
 - **One session**, from a terminal: `claude --settings '{"disableAllHooks": true}'`. Claude Code's docs say this applies whatever a project's settings say; it was not tested here. (Inside a session under the root, code-guard refuses a command that starts Claude Code like that.)
-- **For good**, from a terminal: `bash ~/.claude/code-guard/uninstall.sh` removes the hooks from `settings.json` (a backup is written first) and keeps the ledgers and logs. `--purge` also deletes `~/.claude/code-guard`, unless a settings file still runs the guard there (the one it worked on, the default one, or one install.sh put hooks into): then it keeps the folder, names the file and exits 1, because hooks whose launcher is gone block every call they gate. `--dry-run` prints what it would write.
+- **For good**, from a terminal: `bash ~/.claude/code-guard/uninstall.sh` removes the hooks from `settings.json` (a backup is written first) and keeps the ledgers and logs. `--purge` also deletes `~/.claude/code-guard`, unless a settings file still runs the guard there (the one it worked on, the default one, or one install.sh put hooks into), or the one it worked on held none of the hooks that do (they may then be in a file it does not know of): then it keeps the folder, names the file and exits 1, because hooks whose launcher is gone block every call they gate. `--dry-run` prints what it would write.
 - Then restart running sessions: a hook removed from settings is not guaranteed to leave a session that is already running.
 
 ## Uninstall

@@ -1867,7 +1867,7 @@ sub cfg_installer {   # code-guard's own install.sh, uninstall.sh or merge-setti
     my @m = grep { $_ ne '--dry-run' } @a;
     for my $o (qw(--root --os --perl)) { my ($i) = grep { $m[$_] eq $o } 0 .. $#m; splice @m, $i, 2 if defined $i }
     my $mode = $m[0] // '';
-    return () if $mode eq 'render' || $mode eq 'inuse';   # they write nothing: render prints the hooks filled in, inuse names the settings files that still run the guard
+    return () if $mode eq 'render' || $mode eq 'inuse' || $mode eq 'count';   # they write nothing: render prints the hooks filled in, inuse names the settings files that still run the guard, count says how many hooks of one do
     $st = $m[1] if @m >= 2;
     $dest = $mode eq 'install' ? $m[3] // "$h/.claude/code-guard" : undef;   # install also notes the settings file in DEST/settings-files, DEST being the guard folder when it is not given; uninstall changes the settings file only
   }

@@ -498,14 +498,15 @@ eval {{
     ['installer: merge-settings.py --perl P install, its options taken out as merge-settings.py takes them, is read as install and denied the same way', "python3 $src/merge-settings.py --perl /usr/bin/perl install $t/s.json $src/settings.snippet.json", 'deny'],
     ['installer: merge-settings.py install with scratch folders for settings and guard passes', "python3 $src/merge-settings.py install $t/s.json $src/settings.snippet.json $t/scratch", 'allow'],
     ['installer: merge-settings.py inuse over scratch folders only reads and passes', "python3 $src/merge-settings.py inuse $t/scratch $t/s.json", 'allow'],
+    ['installer: merge-settings.py count over scratch folders only reads and passes', "python3 $src/merge-settings.py count $t/scratch $t/s.json", 'allow'],
     ['installer: merge-settings.py render with scratch paths only prints and passes', "python3 $src/merge-settings.py --root $t/r render $src/settings.snippet.json $t/scratch", 'allow'],
   ) {
     ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $r->[1]}, tool_use_id => 'inst-' . ++$k});
     check($r->[0], $rc == 0 && ($r->[2] eq 'deny' ? denied($o) : !denied($o)), $o);
   }
-  # merge-settings.py inuse and render write nothing, so the installer rule lets them pass whatever they name; naming the guard folder, they are still refused by the
+  # merge-settings.py inuse, count and render write nothing, so the installer rule lets them pass whatever they name; naming the guard folder, they are still refused by the
   # known-readers rule (python3 is not a known reader), and the refusal says that, not that the installer would change the folder
-  for my $r (['inuse naming the guard folder', "python3 $src/merge-settings.py inuse $h/.claude/code-guard $t/s.json"], ['render of the snippet in the guard folder', "python3 $src/merge-settings.py render $h/.claude/code-guard/settings.snippet.json $t/scratch"]) {
+  for my $r (['inuse naming the guard folder', "python3 $src/merge-settings.py inuse $h/.claude/code-guard $t/s.json"], ['count naming the guard folder', "python3 $src/merge-settings.py count $h/.claude/code-guard $t/s.json"], ['render of the snippet in the guard folder', "python3 $src/merge-settings.py render $h/.claude/code-guard/settings.snippet.json $t/scratch"]) {
     ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $r->[1]}, tool_use_id => 'inst-' . ++$k});
     check("installer: merge-settings.py $r->[0] is refused as a command that is not a known reader, never as an installer run that would change the folder", $rc == 0 && denied($o) && $o =~ /known reader/ && $o !~ /code-guard installer/, $o);
   }
@@ -3666,7 +3667,7 @@ EOD
   my ($icls, $iwhy) = (!-f $ib || !-f $mg || !-f $sn) ? ('package', "no install.sh, merge-settings.py or settings.snippet.json in $dir")
     : (!-x '/bin/bash' || !@py) ? ('tools', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)')
     : ($tform !~ m{^/[A-Za-z0-9 ._+,()\@~/-]+$}) ? ('path', 'the path of the throwaway folder has characters the hook commands cannot carry') : ('', '');
-  if (my $inst_sec = section('installer copies', 78, $icls, $iwhy)) {   # 78 checks: every check below, those of the sections inside it too
+  if (my $inst_sec = section('installer copies', 84, $icls, $iwhy)) {   # 84 checks: every check below, those of the sections inside it too
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
     my $wform = sub {   # Windows only: the path /x/y of Git Bash as a Windows program is given it, C:/x/y
       my ($p) = @_; my $w = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $x = qx(cygpath -m \Q$p\E); chomp $x; $x }; $w =~ s{\\}{/}g; return $w };
@@ -4106,8 +4107,37 @@ EOD
     my ($f9o7, $f9r7) = $runi->("$f9d/uninstall.sh", \%f9e, '--settings', $f9x, '--purge');
     check('uninstaller: ... and when that settings file spells the guard folder another way that the guard\'s path key takes as the same folder (separators doubled, a . at the end, and where the letter case does not count, other letter case)', $f9r6 == 0 && $f9r7 != 0 && -e "$f9d/code-guard.pl" && $f9o7 =~ /settings\.json/ && $f9o7 =~ /kept /, "uninstall rc=$f9r6; purge rc=$f9r7 $f9o7");
     open($f9fh, '>', $f9def) or die "$f9def: $!"; print $f9fh $f9hook->($f9sp->("${f9a}x")); close $f9fh;   # a hook for the folder beside it: the control below deletes the guard folder all the same
+    open($f9fh, '>', $f9x) or die "$f9x: $!"; print $f9fh $f9hook->($f9a); close $f9fh;   # and X runs the guard there again: a purge whose own settings file held no such hook keeps the folder (G9-1, below)
     my ($f9o5, $f9r5) = $runi->("$pk/uninstall.sh", \%f9e, '--settings', $f9x, '--purge');
-    check('uninstaller: ... and deletes it once no settings file it knows of runs the guard there (the control; a hook for the folder beside it, in another spelling, does not count)', $f9r5 == 0 && !-e $f9d && !$cmdsof->($f9x) && !$cmdsof->($f9y), "purge rc=$f9r5 $f9o5");
+    check('uninstaller: ... and deletes it once no settings file it knows of runs the guard there (the control: the purge takes the hook out of X; a hook for the folder beside it, in another spelling, does not count)', $f9r5 == 0 && !-e $f9d && !$cmdsof->($f9x) && !$cmdsof->($f9y), "purge rc=$f9r5 $f9o5");
+    # --purge also keeps the guard folder, and exits 1, when the settings file it worked on held no hook that runs the guard there (G9-1): the hooks
+    # that do may be in a file it does not know of (one install.sh put them in before it kept settings-files, or one they were put in by hand). It
+    # counts the hooks for that folder only, says how to go on, and after a plain uninstall gives the line that removes the folder by hand. With
+    # CLAUDE_CONFIG_DIR set it reads ~/.claude/settings.json too, which Claude Code reads again once the variable is unset
+    my $g9h = "$ih/g9-home"; mkdir $_ for $g9h, "$g9h/.claude"; my %g9e = (HOME => $g9h, ($onwin ? (USERPROFILE => $wform->($g9h)) : ()));
+    my ($g9x, $g9d, $g9def) = ("$ih/g9-x.json", "$g9h/.claude/code-guard", "$g9h/.claude/settings.json");   # the guard folder and the settings file each script takes when given none
+    open(my $g9fh, '>', $g9x) or die "$g9x: $!"; print $g9fh '{"theme":"dark"}'; close $g9fh;
+    my ($g9o1, $g9r1) = $runi->("$pk/install.sh", \%g9e, '--settings', $g9x, '--root', $ir1);
+    my $g9rm = unlink "$g9d/settings-files";   # as an install made before install.sh kept that list
+    my ($g9o2, $g9r2) = $runi->("$g9d/uninstall.sh", \%g9e, '--purge');   # on the default settings file, which install.sh never wrote
+    check('uninstaller: --purge keeps the guard folder and exits 1 when the settings file it worked on held no hook that runs the guard there, and says to run it with the file that holds them (G9-1: installed with --settings before install.sh kept settings-files, purged without it)', $g9r1 == 0 && $g9rm == 1 && $g9r2 != 0 && -e "$g9d/code-guard.pl" && $cmdsof->($g9x) == $ncmd && $g9o2 =~ /held no hook that runs the guard there/ && $g9o2 =~ /--settings FILE --purge/, "install rc=$g9r1, list removed: $g9rm; purge rc=$g9r2 $g9o2");
+    my $g9a = Cwd::abs_path($g9d) // $g9d; $g9a = $wform->($g9a) =~ s{/}{\\}gr if $onwin;   # the guard folder; on Windows as Windows writes it
+    open($g9fh, '>', $g9def) or die "$g9def: $!"; print $g9fh $f9hook->("${g9a}x"); close $g9fh;   # one code-guard hook, for the folder beside it
+    my ($g9o3, $g9r3) = $runi->("$g9d/uninstall.sh", \%g9e, '--purge');
+    check('uninstaller: ... and when the only code-guard hook it took out ran the guard in another folder', $g9r3 != 0 && -e "$g9d/code-guard.pl" && $g9o3 =~ /removed 1 code-guard hook/ && $g9o3 =~ /held no hook that runs the guard there/ && !$cmdsof->($g9def) && $cmdsof->($g9x) == $ncmd, "purge rc=$g9r3 $g9o3");
+    my ($g9o4, $g9r4) = $runi->("$pk/uninstall.sh", \%g9e, '--settings', $g9x, '--purge');
+    check('uninstaller: ... and run as it says, with the settings file that holds them, it takes them out and deletes the folder', $g9r4 == 0 && !-e $g9d && !$cmdsof->($g9x), "purge rc=$g9r4 $g9o4");
+    my ($g9o4b, $g9r4b) = $runi->("$pk/uninstall.sh", \%g9e, '--purge');   # the folder is gone now, and the default settings file holds no hook: there is nothing to keep
+    check('uninstaller: ... and with the guard folder already gone, --purge on a settings file that holds none of its hooks exits 0 as before (G9-1 keeps only a folder that is there)', $g9r4b == 0 && !-e $g9d, "purge rc=$g9r4b $g9o4b");
+    my ($g9o5, $g9r5) = $runi->("$pk/install.sh", \%g9e, '--root', $ir1);   # into the default settings file this time, which install.sh notes
+    my ($g9o6, $g9r6) = $runi->("$g9d/uninstall.sh", \%g9e);   # a plain uninstall: the hooks go, the folder stays
+    my ($g9o7, $g9r7) = $runi->("$g9d/uninstall.sh", \%g9e, '--purge');   # later, when no settings file holds them any more
+    check('uninstaller: ... and after a plain uninstall, when no settings file holds the hooks any more, it keeps the folder too and gives the line that removes it by hand (rm -rf)', $g9r5 == 0 && $g9r6 == 0 && !$cmdsof->($g9def) && $g9r7 != 0 && -e "$g9d/code-guard.pl" && $g9o7 =~ /rm -rf .*g9-home/, "install rc=$g9r5; uninstall rc=$g9r6; purge rc=$g9r7 $g9o7");
+    unlink "$g9d/settings-files";   # it names the default settings file now: without it only the read below finds that file
+    my $g9c = "$ih/g9-cfg"; mkdir $g9c;
+    for my $f ("$g9c/settings.json", $g9def) { open(my $fh, '>', $f) or die "$f: $!"; print $fh $f9hook->($g9a); close $fh }
+    my ($g9o8, $g9r8) = $runi->("$g9d/uninstall.sh", {%g9e, CLAUDE_CONFIG_DIR => $cfgw->($g9c)}, '--purge');
+    check('uninstaller: ... and with CLAUDE_CONFIG_DIR set it keeps the folder, naming ~/.claude/settings.json, while that file still runs the guard there (Claude Code reads it again once the variable is unset)', $g9r8 != 0 && -e "$g9d/code-guard.pl" && !$cmdsof->("$g9c/settings.json") && $cmdsof->($g9def) == 1 && $g9o8 =~ /g9-home[\\\/]\.claude[\\\/]settings\.json/ && $g9o8 =~ /kept /, "purge rc=$g9r8 $g9o8");
     # merge-settings.py inuse, which --purge asks, against the guard's cg_path_key: a hook that spells the guard folder each way below runs the guard there
     # exactly when the guard's key of that spelling is the folder's key (on Windows also \\?\, \\.\, /cygdrive/d, /d, D:x and UNC forms)
     { my $kd = "$ih/f9-keydir"; mkdir $kd; my $ka = Cwd::abs_path($kd) // $kd; my $kw = $onwin ? $wform->($ka) : $ka; (my $kb = $kw) =~ s{/}{\\}g; my ($kn) = $kw =~ m{([^/]+)\z};
