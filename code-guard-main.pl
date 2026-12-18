@@ -549,6 +549,7 @@ sub ledger_list {
 sub stop_hook {
   my $in = shift; my $sub = $MODE eq 'substop';
   eval { wf_reconcile($in) if ref $in->{background_tasks} eq 'ARRAY'; 1 } or note_error('workflow list at Stop: ' . ($@ // 'unknown'));   # a failure here must not skip what follows
+  eval { wf_drop_reserved($in) if $MODE eq 'stop'; 1 } or note_error('workflow reservation at Stop: ' . ($@ // 'unknown'));
   if ($sub) { grants_end($in) } else { eval { ask_record($in); 1 } or note_error('approval line: ' . ($@ // 'unknown')) }   # both come before every early return below; a failure in either must not skip the report check
   if ($sub && ($in->{agent_type} // '') eq 'workflow-subagent') { $LOG{why} = 'workflow agent: its calls are covered by the main thread report'; return undef }
   if ($sub) { $LOG{why} = 'subagent report: not checked (subagent reports are exempt)'; return undef }   # never blocks: the main thread's report lists every call, including the subagents'
@@ -880,6 +881,7 @@ sub prompt_hook {   # stores only the stop and settings flags, the time and the 
     my $bw = ''; eval { $bw = bg_notified($p, $d); 1 } or note_error('background calls: task notification: ' . ($@ // 'unknown'));   # it may end a call that moved to the background
     $LOG{why} = 'task notification ignored (it changes no flag, and an open approval request stays: the main Stop that ends the notification turn keeps, drops or renews it)' . $bw; return undef;
   }
+  eval { wf_drop_reserved($in); 1 } or note_error('workflow reservation at prompt: ' . ($@ // 'unknown'));   # a new message: a launch of this session still reserved was declined or cancelled
   if (open my $th, '>', "$d/prompt.json") { close $th }   # the last message's record goes first, in place (after the notification return, which changes no flag): if this hook dies below, the gate reads no approval
   unlink "$d/prompt-verdict.json";   # a new record starts without a verdict
   my ($s, $sent) = stop_intent($p); my $cfg = $p =~ $CFGW ? 1 : 0; my $via = $cfg ? 'keyword' : '';
@@ -980,13 +982,19 @@ sub wf_script_text {
 }
 sub wf_sig { my $ti = shift; return sha1_hex(wf_script_text($ti) . "\0" . canon($ti->{args})) }
 sub busy_msg {
-  my $b = shift; my @l;
+  my $b = shift; my @l; my $res = 0;
   for my $r (@$b) {
+    if (($r->{status} // '') eq 'reserved' && !$r->{runId}) {   # a launch whose Post event never came: Claude Code sends none when its permission dialog is declined or cancelled
+      my $ts = ($r->{ts} // '') =~ /^\d+(?:\.\d+)?$/ ? $r->{ts} : now(); $res++;
+      push @l, 'a workflow launch reserved at ' . iso($ts) . ($r->{session_id} ? ' in session ' . substr($r->{session_id}, 0, 8) : '') . ' that has not started. If its permission dialog was declined or cancelled, no task notification will come: the reservation ends at ' . iso($ts + 180) . ", or at that session's next message or stop";
+      next;
+    }
     my $ji = journal_info($r->{journal});
     push @l, 'workflow ' . ($r->{workflowName} ? "\"$r->{workflowName}\" " : '') . ($r->{runId} ? "run $r->{runId}" : 'launch in progress') . ($r->{taskId} ? " (task $r->{taskId})" : '')
       . ' started ' . iso($r->{ts}) . ($r->{session_id} ? ' in session ' . substr($r->{session_id}, 0, 8) : '')
       . ($ji ? "; journal $r->{journal}: $ji->{finished} of $ji->{started} agents finished" : '');
   }
+  return 'one Workflow at a time, and a launch is still reserved: ' . join('; ', @l) . '. Launch again after that.' if $res == @l;
   return 'one Workflow at a time, and this one is still running: ' . join('; ', @l)
     . '. Wait for its task notification (or check it with Poll or the journal), then launch the next one. Do not stop it to make room unless the user asks.';
 }
@@ -1080,6 +1088,14 @@ sub workflow_post {
       $LOG{decision} = 'recorded'; $LOG{why} = 'workflow launch failed; reservation released';
     }
     write_json_keep(wfd() . '/active.json', $st);
+  });
+}
+sub wf_drop_reserved {   # the session's own launches still reserved (no Post event came: a declined or cancelled permission dialog sends none) have ended by its next message or its stop
+  my $in = shift; my $f = "$O{state}/workflows/active.json"; return unless -e $f; my $sid = $in->{session_id} // ''; return unless length $sid;
+  with_lock(wfd() . '/.lock', sub {
+    my $st = wf_state($f); my $n = @{$st->{runs}};
+    $st->{runs} = [grep { !(($_->{status} // '') eq 'reserved' && ($_->{session_id} // '') eq $sid) } @{$st->{runs}}];
+    write_json_keep($f, $st) if @{$st->{runs}} != $n;
   });
 }
 sub wf_reconcile {

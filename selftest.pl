@@ -1866,6 +1866,27 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
     unlink "$state/workflows/active.json";
   }
 }
+# ---- A Workflow launch that never started (the user declined its permission dialog, and Claude Code sends no event for that): the session's next message or stop ends its reservation, and the refusal meanwhile says what it is ----
+{
+  local $ENV{CLAUDE_PID} = $$;   # the "claude process" of a launch is this self-test, which is alive for the whole run
+  my @sa = (args => ['--state', "$t/state-wfres"]);   # a workflow list of its own: no launch from the blocks above is in it
+  my $wf6 = sub { my ($sid, $tid) = @_; return hook('pre', {hook_event_name => 'PreToolUse', session_id => $sid, tool_name => 'Workflow', tool_input => {script => "return await agent(\"$tid\")"}, tool_use_id => $tid}, @sa) };
+  my $rs6 = sub { my $x = shift; return $x =~ /"permissionDecisionReason"\s*:\s*"((?:[^"\\]|\\.)*)"/ ? $1 : '' };
+  hook('prompt', {hook_event_name => 'UserPromptSubmit', session_id => 'wfres-a', prompt => 'self-test turn'}, @sa);
+  ($o, $rc) = $wf6->('wfres-a', 'wfres-a1');
+  check('reservation: a first launch is allowed; no Post event follows it, as when the user declines it', $rc == 0 && !denied($o), $o);
+  ($o, $rc) = $wf6->('wfres-b', 'wfres-b1');
+  check('reservation: another session\'s launch meanwhile is denied as one at a time, and the refusal says the reserved launch has not started, may have been declined, and when its reservation ends', denied($o) && $rs6->($o) =~ /one Workflow at a time/ && $rs6->($o) =~ /declined/ && $rs6->($o) =~ /ends at \d{4}-\d\d-\d\dT/, $rs6->($o));
+  hook('prompt', {hook_event_name => 'UserPromptSubmit', session_id => 'wfres-b', prompt => 'self-test turn'}, @sa);
+  ($o, $rc) = $wf6->('wfres-b', 'wfres-b2');
+  check('reservation: ... another session\'s message does not end it', denied($o), $o);
+  hook('prompt', {hook_event_name => 'UserPromptSubmit', session_id => 'wfres-a', prompt => 'try a smaller one'}, @sa);
+  ($o, $rc) = $wf6->('wfres-a', 'wfres-a2');
+  check('reservation: ... the session\'s own next message ends it: its next launch is allowed', $rc == 0 && !denied($o), $o);
+  hook('stop', {hook_event_name => 'Stop', session_id => 'wfres-a', stop_hook_active => JSON::PP::false, last_assistant_message => "Done.\nExternal calls: none"}, @sa);
+  ($o, $rc) = $wf6->('wfres-b', 'wfres-b3');
+  check('reservation: ... and the session\'s stop ends the one its last launch made: another session can launch', $rc == 0 && !denied($o), $o);
+}
 # ---- The files code-guard reads in Claude Code's projects folder (session transcripts, agents' sidecar files, workflow journals and run summaries): a clear write to one needs the approval; reading them, and writing the other files there, stays free ----
 {
   my $gh = "$t/gihome"; my $P = "$gh/.claude/projects"; my $pj = "$P/-root"; my $gsid = 'gi-1';
