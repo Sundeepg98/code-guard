@@ -4525,7 +4525,16 @@ sub gh_repo_from_url {   # the org and repo of a GitHub URL: https, http, ssh, g
   return ($o, $r);
 }
 our %BIRTH;
-sub clone_path { my ($org, $repo) = @_; my $p = "$O{clones}/$org/$repo"; return undef unless -d $p; return undef if $REPLAY && defined $BIRTH{$p} && $BIRTH{$p} > now(); return $p }
+sub clone_path {
+  my ($org, $repo) = @_; my $p = "$O{clones}/$org/$repo";
+  if (!-d $p) {   # GitHub reads an owner and a repo name in any letter case, and so does a disk that ignores case; on one that does not (Linux), the clone whose folder names match in another case, when exactly one does (review G13-3)
+    my $o = ci_child($O{clones}, $org); my $r = defined $o ? ci_child("$O{clones}/$o", $repo) : undef;
+    return undef unless defined $r; $p = "$O{clones}/$o/$r";
+  }
+  return undef if $REPLAY && defined $BIRTH{$p} && $BIRTH{$p} > now();
+  return $p;
+}
+sub ci_child { my ($dir, $name) = @_; return undef if !defined $name || $name =~ /\A\.\.?\z/ || !opendir(my $dh, $dir); my @m = grep { $_ ne '.' && $_ ne '..' && lc $_ eq lc $name && -d "$dir/$_" } readdir $dh; closedir $dh; return @m == 1 ? $m[0] : undef }   # the one folder in $dir whose name is $name in any letter case
 sub head_sha {
   my $p = shift; my $h = slurp("$p/.git/HEAD", 200) // ''; chomp $h;
   if ($h =~ /^ref:\s*(\S+)/) {
