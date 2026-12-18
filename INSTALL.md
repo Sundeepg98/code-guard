@@ -307,6 +307,16 @@ deep or holding more than 5000 values is read only that far, and the call is the
 input mentions .claude, code-guard or settings anywhere. Not seen: other key names, a file name
 and its folder given in separate fields, and programs the server runs from a file.
 
+PowerShell commands get a plain-text check instead of the three below. With backslashes read as
+slashes and $HOME and $env:USERPROFILE resolved, a command is refused when its text names a settings
+file in a .claude folder, disableAllHooks, CLAUDE_CONFIG_DIR, the guard folder, a .claude path joined
+with Join-Path, or a `claude` start with `--bare` or `--settings`. A command that makes a link
+(mklink, fsutil hardlink, New-Item -ItemType Junction, SymbolicLink or HardLink, a .NET
+CreateSymbolicLink, ln) is refused when its text names a .claude folder, a file named
+settings*.json in any folder or a managed settings location, or when it runs in a .claude folder:
+the text doesn't say which word is the link and which its target, so both count. Variables, scripts
+and encoded commands are not seen.
+
 Bash and Monitor commands get three checks:
 1. **Writers.** A redirection, tee, cp, mv, ln, rm, chmod, sed -i, or inline python, perl or
    node code that writes to a protected path; a run of code-guard's install.sh, uninstall.sh or

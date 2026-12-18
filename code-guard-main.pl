@@ -3185,6 +3185,10 @@ sub text_config_gate {   # PowerShell only: the plain-text check (the rules abov
     (my $c2 = $cmd) =~ s{\S*/sessions/[\w.-]+/(?:out/\d+\.txt|ledger\.jsonl)}{}g;   # reading a saved output or a ledger is fine
     for my $g (guard_dirs(), '.claude/code-guard') { if (index($c2, $g) >= 0 || index($n, $g) >= 0) { $hit = $g; last } }
   }
+  if (!defined $hit && $n =~ /(mklink|fsutil(?:\.exe)?\s+hardlink|SymbolicLink|Symlink|Junction|HardLink|\blinkd\b|(?<![\w.\$-])g?ln(?:\.exe)?\s)/i) {   # a link (mklink, fsutil hardlink, New-Item -ItemType Junction, SymbolicLink or HardLink, .NET, ln) whose text names a .claude folder, a file named settings*.json or a managed settings location, or that is made in a .claude folder, is a change: the text doesn't say which word is the link and which its target, so both count (W4; parsed words can replace this text match)
+    (my $mk = $1) =~ s/\s+\z//; my $cw = $in->{cwd}; $cw = '' unless defined $cw && !ref $cw; $cw =~ tr{\\}{/};
+    $hit = "a link ($mk) to or in a .claude folder or a settings file" if $n =~ m{(?<![\w.-])\.claude(?![\w.-])|(?<![\w.-])settings[\w.-]*\.json|managed-settings|(?<![\w.-])ClaudeCode(?![\w.-])|/etc/claude-code(?![\w.-])}i || $cw =~ m{(?:^|/)\.claude(?:/|\z)}i;
+  }
   return undef unless defined $hit;
   return config_gate($in, "command text $hit", 'Claude Code settings or the code-guard files');
 }
