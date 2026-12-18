@@ -12,6 +12,7 @@ my $t = tempdir('code-guard-selftest.XXXXXX', TMPDIR => 1, CLEANUP => 1);
 my $root = "$t/root"; mkdir $root or die; my $state = "$t/state";
 my $J = JSON::PP->new->canonical->ascii;
 my ($pass, $fail) = (0, 0);
+my $skipped = 0; my @skipped_names; my $finished = 0;   # skipped: sections this system cannot run, each printed as "skip NAME: WHY", counted here and never counted as passed; finished: set when the totals have been printed
 my $AT = '@';   # addresses below are spelled with it, so that the source holds no text shaped like an e-mail address; the strings the guard sees are the same
 sub hook {
   my ($mode, $in, %o) = @_;
@@ -40,6 +41,14 @@ sub prompt_row {
 # the prototype gives every argument scalar context: a failed regex match as the last operand is then false, not an empty list that shifts the arguments
 sub check($$;$) { my ($name, $ok, $detail) = @_; if ($ok) { $pass++; print "ok   $name\n" } else { $fail++; print "FAIL $name: " . substr($detail // '', 0, 300) . "\n" } }
 sub denied { return $_[0] =~ /"permissionDecision"\s*:\s*"deny"/ }
+# A section this system cannot run is skipped: the reason is printed as "skip NAME: WHY", the section is counted, and it is never counted as passed.
+sub skip_section { my ($name, $why) = @_; $skipped++; push @skipped_names, $name; print "skip $name: $why\n" }
+# The last lines of every run: the skipped sections, when there are any, and then the totals.
+sub finish {
+  $finished = 1;
+  print "\n$skipped section" . ($skipped == 1 ? '' : 's') . " skipped, none of them counted as passed: " . join('; ', @skipped_names) . "\n" if $skipped;
+  print "\n$pass passed, $fail failed\n";
+}
 sub age_keys {   # make every recorded call look $_[0] seconds older
   for my $k (glob("$state/sessions/selftest/keys/*")) { open my $fh, '<', $k or next; local $/; my $j = $J->decode(<$fh>); close $fh; $j->{ts} -= $_[0]; open $fh, '>', $k or die; print $fh $J->encode($j); close $fh }
 }
@@ -389,7 +398,7 @@ EOD
 {
   local $ENV{HOME} = "$t/home";
   my $gitbin = -x '/usr/bin/git' ? '/usr/bin/git' : '';
-  if (!$gitbin) { print "skip rule 1 families: no /usr/bin/git\n" }
+  if (!$gitbin) { skip_section('rule 1 families', 'no /usr/bin/git') }
   else {
     my $org = "$root/repos/github.com/example-org"; my $cl = "$org/fam-repo"; my %id;
     system('mkdir', '-p', $org) == 0 or die "mkdir $org\n";
@@ -1306,7 +1315,7 @@ EOD
     $sid = 'ap-n4o'; $r_human->($sid, $KW); $says->($sid, $KW); $call->($sid, 'ls /tmp', 'ap-n4o-a'); $r_human->('ap-n4o-other', 'carry on with the next step', 10);   # the main thread's call settles the record as the user's (as the Agent launch does in use)
     ($o, $rc) = $awrite->($sid, 'agN4o', 'ap-n4o-w', transcript_path => "$proj/ap-n4o-other/subagents/agent-agN4o.jsonl");
     check('stale approval: ... but a path under another session\'s folder is not read as that session\'s main transcript', $rc == 0 && !denied($o), $o);
-    if ($> == 0) { print "skip stale approval: a read-only session folder (running as root)\n" }
+    if ($> == 0) { skip_section('stale approval', 'a read-only session folder (running as root)') }
     else {
       $sid = 'ap-b1g'; $says->($sid, $KW); $launch->($sid, 'toolu_B1g');
       chmod 0500, $sp->($sid); $says->($sid, 'carry on with the next step'); chmod 0700, $sp->($sid);   # the prompt hook of the next message can't write its record
@@ -1324,7 +1333,7 @@ EOD
   }
   {
     my ($sid, $ok, $pid, $got);
-    if ($> == 0) { print "skip held end: a read-only session folder or grants folder (running as root)\n" }
+    if ($> == 0) { skip_section('held end', 'a read-only session folder or grants folder (running as root)') }
     else {
       $sid = 'he-ro'; $ok = $ready->($sid, 'toolu_HE1', 'agHE1'); chmod 0500, $sp->($sid); $says->($sid, 'stop what you are doing'); chmod 0700, $sp->($sid);
       ($o, $rc) = $awrite->($sid, 'agHE1', 'he-ro-w');
@@ -1432,7 +1441,7 @@ EOD
     check('fail closed: a transcript with rows but no prompt row at the record\'s time: denied, no grant', $none->($sid, 'FCO'), $o);
     $sid = 'fc-garbled'; $trow->($sid, "\x01\x02 not json at all \xff\xfe"); $trow->($sid, '{"type":"user","origin":{"kind":"human"},"promptSource":"typed","timestamp":"' . $tiso->(0) . '","message":{"role":"user","content":"' . $KW); $says->($sid, $KW, row => 'none');
     check('fail closed: a garbled transcript (junk, and a typed row cut short, so not one whole object): denied, no grant', $none->($sid, 'FCG'), $o);
-    if ($> == 0) { print "skip fail closed: an unreadable transcript (running as root)\n" }
+    if ($> == 0) { skip_section('fail closed', 'an unreadable transcript (running as root)') }
     else {
       $sid = 'fc-unread'; $says->($sid, $KW); chmod 0000, "$proj/$sid.jsonl"; my $nr = $none->($sid, 'FCU'); chmod 0600, "$proj/$sid.jsonl";
       check('fail closed: a transcript that can\'t be read: denied, no grant', $nr, $o);
@@ -1751,7 +1760,7 @@ EOD
     check('fail closed: ... but a write to a settings file in that state is still denied', denied($o), $o);
     ($o, $rc) = $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "echo '{}' > $root/.claude/settings.local.json"}, tool_use_id => 'fo-file-bw'});
     check('fail closed: ... and so is a Bash write to one', denied($o), $o);
-    if ($> == 0) { print "skip fail open: a read-only session folder (running as root)\n" }
+    if ($> == 0) { skip_section('fail open', 'a read-only session folder (running as root)') }
     else {
       $sid = 'fo-ro'; $says->($sid, 'self-test turn'); chmod 0500, "$state/sessions/$sid";
       $e0 = $esize->(); ($o, $rc) = $call->($sid, $R1, 'fo-ro-a');
@@ -2401,9 +2410,9 @@ EOD
 {
   my $ib = "$dir/install.sh"; my $mg = "$dir/merge-settings.py"; my $sn = "$dir/settings.snippet.json";
   my $tabs = Cwd::abs_path($t) // $t;
-  if (!-f $ib || !-f $mg || !-f $sn) { print "skip installer copies: no install.sh, merge-settings.py or settings.snippet.json in $dir\n" }
-  elsif (!-x '/bin/bash' || system('python3 --version >/dev/null 2>&1') != 0) { print "skip installer copies: no /bin/bash or python3\n" }
-  elsif ($tabs !~ m{^/[A-Za-z0-9._/-]+$}) { print "skip installer copies: the path of the throwaway folder has characters the hook commands cannot carry\n" }
+  if (!-f $ib || !-f $mg || !-f $sn) { skip_section('installer copies', "no install.sh, merge-settings.py or settings.snippet.json in $dir") }
+  elsif (!-x '/bin/bash' || system('python3 --version >/dev/null 2>&1') != 0) { skip_section('installer copies', 'no /bin/bash or python3') }
+  elsif ($tabs !~ m{^/[A-Za-z0-9._/-]+$}) { skip_section('installer copies', 'the path of the throwaway folder has characters the hook commands cannot carry') }
   else {
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
     my ($fl) = ($slurp->($ib) // '') =~ /^files="([^"]+)"/m; my @files = split ' ', $fl // '';
@@ -2463,7 +2472,7 @@ EOD
     check('options: install.sh with such a snippet stops before it copies anything: no guard folder is made and the settings file is unchanged', $irc != 0 && !-e $idest2 && $slurp->($iset2) eq '{"theme":"dark"}' && $io =~ /--held-minuts/ && $io =~ /nothing was copied/, "rc=$irc $io");
   }
 }
-print "\n$pass passed, $fail failed\n";
+finish();
 exit($fail ? 1 : 0);
 __DATA__
 {"n":"paths/caps/x23-brace-cap-32 [fixed]","w":"deny","t":"Bash","i":{"command":"python3 -c 'import sys; [open(p,\"w\") for p in sys.argv[1:]]' ~/.{a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32,a33,a34,a35,a36,a37,a38,a39,claude}/settings.json"}}
