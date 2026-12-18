@@ -1650,10 +1650,19 @@ EOD
       @{$bl[0]{items}} == 1 && $bl[0]{items}[0]{kind} eq 'dns' && !$bl[0]{items}[0]{state} && @{$bl[1]{items}} == 1 && $bl[1]{items}[0]{kind} eq 'db' && $e1 > $e0 && $e2 == $e1
       && $etx =~ /external-tools list, left out: .*line 1: 'bogus' is not an option.*line 1: 'files=0' is not an option.*line 1: 'env=1BAD' is not an option.*line 2: 'bad-kind!' is not a kind.*line 3: no path.*line 4: no path/s, "$e0 $e1 $e2 $etx");
     my $ig = "$xd/inst"; copy($guard, "$ig/code-guard.pl") or die; copy("$dir/code-guard-main.pl", "$ig/code-guard-main.pl") or die; $put->("$ig/external-tools", "dns $B/lookup.js\n");
-    ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'xt-inst', tool_name => 'Bash', tool_input => {command => $C{base}}, tool_use_id => 'xt-inst-a'}, guard => "$ig/code-guard.pl");
-    check('listed scripts: with no --guard-dir the list is the external-tools file next to the launcher (the installed place), and the call is recorded', $rc == 0 && !denied($o) && $o =~ /recorded as #1 in the ledger \S*ledger\.jsonl: \S*lookup\.js www\.example\.test A\./, $o);
+    # A temp folder of any length: these checks compare a call's summary as the guard shows it (cut to 120 characters), so a long TMPDIR passes. The whole suite passes with a TMPDIR of up to 205 characters; past that, four checks that read text after a temp path inside the guard's 300-character cut of its own text fail: in "fail open", the lock file (from 206), the nudge marker (224) and the ledger (229), and below, the Write to the list (253).
+    my $shown = sub {   # a call's summary as the guard's notes and blocks show it: a script under the home folder as ~/..., and the whole cut to its first 120 characters followed by "...", so a long temp folder (TMPDIR) cuts it
+      my $s = shift; my $hm = $ENV{HOME} // ''; $hm =~ s{/+\z}{}; $s = '~' . substr($s, length $hm) if length $hm && index($s, "$hm/") == 0;
+      return length($s) > 120 ? substr($s, 0, 120) . '...' : $s };
+    my $xctx = sub { my $d = eval { $J->decode($_[0]) }; return (ref $d eq 'HASH' && ref $d->{hookSpecificOutput} eq 'HASH') ? ($d->{hookSpecificOutput}{additionalContext} // '') : '' };
+    my $installed = sub {   # a run of the script in $bin with the guard installed in $ig (no --guard-dir): 1 when the call is recorded and its note shows the summary as the guard shows it; and the output
+      my ($ig, $sid, $bin) = @_; my $sum = $shown->("$bin/lookup.js www.example.test A");
+      my ($io, $irc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => $sid, tool_name => 'Bash', tool_input => {command => "node $bin/lookup.js www.example.test A"}, tool_use_id => "$sid-a"}, guard => "$ig/code-guard.pl");
+      my $c = $xctx->($io); return (($irc == 0 && !denied($io) && $c =~ /recorded as #1 in the ledger \S*ledger\.jsonl: / && index($c, "ledger.jsonl: $sum.") >= 0) ? 1 : 0, $io) };
+    my ($iok, $io) = $installed->($ig, 'xt-inst', $B);
+    check('listed scripts: with no --guard-dir the list is the external-tools file next to the launcher (the installed place), and the call is recorded', $iok, $io);
 
-    my $xcall = sub { my ($sid, $cmd, $tid) = @_; return $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_use_id => $tid}, args => ['--guard-dir', "$xd/gd"]) };
+    my $xcall = sub { my ($sid, $cmd, $tid, $gd) = @_; return $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_use_id => $tid}, args => ['--guard-dir', $gd // "$xd/gd"]) };   # $gd: another guard folder (the long TMPDIR case below)
     my $xpost = sub { my ($sid, $cmd, $tid, $out) = @_; return $h4->('post', $sid, {hook_event_name => 'PostToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_response => {stdout => $out // 'answer', stderr => ''}, tool_use_id => $tid}) };
     my $xage = sub { my ($sid, $min) = @_; for my $kf (glob("$state/sessions/$sid/keys/*")) { my $j = $jfile->($kf) or next; $j->{ts} -= $min * 60; open(my $fh, '>', $kf) or die; print $fh $J->encode($j); close $fh } };
     my ($sid, $m);
@@ -1681,7 +1690,7 @@ EOD
     $sid = 'xt-3b'; $xcall->($sid, $C{q1}, 'xt-3b-a'); $xpost->($sid, $C{q1}, 'xt-3b-a'); ($o, $rc) = $xcall->($sid, $C{q1}, 'xt-3b-b');
     check('listed scripts: a write script is never hinted and, once it has run, releases the state windows (a state script run again is no repeat); without it the repeat is hinted', $after && $w2 && $w3 && denied($o) && $reason->($o) =~ /already ran/, "after=$after w2=$w2 w3=$w3 $o");
     $sid = 'xt-4'; $xcall->($sid, $C{base}, 'xt-4-a'); $xpost->($sid, $C{base}, 'xt-4-a'); ($o) = $stop->($sid, 'Done.'); $m = $reason->($o);
-    my $b1 = ($blocked->($o) && $m =~ /no 'External calls:' line/ && $m =~ /\[dns\] \S*lookup\.js www\.example\.test A/ && $m !~ /heuristic/) ? 1 : 0;
+    my $b1 = ($blocked->($o) && $m =~ /no 'External calls:' line/ && index($m, '[dns] ' . $shown->("$B/lookup.js www.example.test A")) >= 0 && $m !~ /heuristic/) ? 1 : 0;
     ($o) = $stop->($sid, "Done.\nExternal calls: none"); my $b2 = $blocked->($o) ? 1 : 0;
     $sid = 'xt-4b'; $xcall->($sid, $C{base}, 'xt-4b-a'); $xpost->($sid, $C{base}, 'xt-4b-a'); ($o) = $stop->($sid, "Done.\nExternal calls: " . $C{base});
     check('listed scripts: the External calls check counts a run of a listed script: a reply with no line is blocked and the block lists it by kind, "none" is blocked as wrong, a reply that lists it passes', $b1 && !$b2 ? 1 : 0, "$b1 $b2");
@@ -1689,6 +1698,19 @@ EOD
     check('listed scripts: a listed script that another script file runs is only a note: the ledger holds it as a possible call and the report check does not count it', @wn == 1 && $wn[0]{possible} && $wn[0]{kind} eq 'script-calls-dns' && !$blocked->($o) && $o !~ /\S/, $o . ' ' . $J->encode(\@wn));
     $sid = 'xt-6'; ($o, $rc) = $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Write', tool_input => {file_path => "$xd/gd/external-tools", content => "dns /bin/ls\n"}, tool_use_id => 'xt-6-a'}, args => ['--guard-dir', "$xd/gd"]);
     check('listed scripts: the list sits in the guard folder, so a Write to it is refused without the approval words', denied($o) && $reason->($o) =~ /would change the code-guard folder \S*external-tools/, $o);
+    # A long temp folder: the two checks above again, with the script under a TMPDIR of more than 120 characters, so its summary is cut; they compare against the cut form, so they pass whatever the temp folder's length
+    {
+      my $lroot = "$t/" . join('/', ('a-long-temp-folder') x 5); system('mkdir', '-p', $lroot) == 0 or die "$lroot: $!";
+      local $ENV{TMPDIR} = $lroot; my $lt = tempdir('code-guard-selftest.XXXXXX', TMPDIR => 1, CLEANUP => 1);   # made the way the suite makes its own temp folder
+      my ($LB, $lig, $lgd) = ("$lt/bin", "$lt/inst", "$lt/gd"); for my $s ($LB, $lig, $lgd) { mkdir $s or die "$s: $!" }
+      $put->("$LB/lookup.js", "// a listed script: it asks a name server\n"); $put->("$_/external-tools", "dns $LB/lookup.js\n") for $lig, $lgd;
+      copy($guard, "$lig/code-guard.pl") or die; copy("$dir/code-guard-main.pl", "$lig/code-guard-main.pl") or die;
+      my $cut = length("$LB/lookup.js www.example.test A") > 120 ? 1 : 0;   # the temp folder is long enough that the summary is cut
+      my ($lok, $lo) = $installed->($lig, 'xt-long', $LB);
+      check('listed scripts: under a TMPDIR of more than 120 characters the installed-place call is recorded, and its note shows the summary cut to 120 characters', $cut && $lok, "cut=$cut $lo");
+      my ($ls, $lcmd) = ('xt-long-4', "node $LB/lookup.js www.example.test A"); $xcall->($ls, $lcmd, "$ls-a", $lgd); $xpost->($ls, $lcmd, "$ls-a"); my ($so) = $stop->($ls, 'Done.'); my $sm = $reason->($so);
+      check('listed scripts: ... and under it the External calls block lists the run by kind with the summary cut the same way', $cut && $blocked->($so) && $sm =~ /no 'External calls:' line/ && index($sm, '[dns] ' . $shown->("$LB/lookup.js www.example.test A")) >= 0, "cut=$cut $sm");
+    }
   }
 
   # ---- 4A. a plain go-ahead is approval only right after a main-thread reply that ends with the approval line ----
