@@ -397,11 +397,14 @@ cmdlets only in a powershell or pwsh run. Variables, scripts and encoded command
 Bash and Monitor commands get three checks:
 1. **Writers.** A redirection, tee, cp, mv, ln, rm, chmod, sed -i, or inline python, perl or
    node code that writes to a protected path; a run of code-guard's install.sh, uninstall.sh or
-   merge-settings.py against one (a `--dry-run` of uninstall.sh or merge-settings.py only prints, and passes this check;
+   merge-settings.py against one (a `--dry-run` of uninstall.sh or merge-settings.py only prints, and passes this check,
+   as do merge-settings.py's render and inuse, which write nothing; merge-settings.py install is judged by the settings
+   file and by the guard folder it notes that file in, ~/.claude/code-guard when none is given;
    install.sh with `--dry-run` still copies its files into `--dest`, so it is judged by `--dest` alone and passes
-   this check with a scratch folder; run from the guard folder itself, each of them still names a guard file, and check 2
-   below refuses it (bash and python3 are not known readers); `--settings`, `--dest` and `--root` take the next word as their value, even when it
-   is `--dry-run`); a `claude` start without these hooks or with their running changed (`--bare`,
+   this check with a scratch folder; run from the guard folder itself, or naming that folder or a file in it, each of them
+   still names a guard path, and check 2 below refuses it (bash and python3 are not known readers); `--settings`, `--dest`
+   and `--root` of install.sh and uninstall.sh take the next word as their value, even when it is `--dry-run`, and
+   merge-settings.py's `--root`, `--os` and `--perl` are taken out as it takes them); a `claude` start without these hooks or with their running changed (`--bare`,
    `--safe-mode`, `--setting-sources` without user, `--settings` that sets disableAllHooks or
    allowManagedHooksOnly or puts one of the variables below in its `env`, in any spelling JSON allows,
    inline or in a file it names, or a file the guard cannot read: not a plain file, or 1 MB or more;

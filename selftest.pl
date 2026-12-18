@@ -484,9 +484,20 @@ eval {{
     ['installer: install.sh --root --dry-run reads --dry-run as the root and runs for real, so it is denied', "bash $src/install.sh --root --dry-run", 'deny'],
     ['installer: install.sh --root --dest --dry-run reads --dest as the root, keeps the live folder and copies into it, so it is denied', "bash $src/install.sh --root --dest --dry-run", 'deny'],
     ['installer: install.sh --root --settings --dest D --dest D keeps the real settings file (--root takes --settings), so it is denied', "bash $src/install.sh --root --settings --dest $t/scratch --dest $t/scratch", 'deny'],
+    ['installer: merge-settings.py install with no guard folder named also notes the settings file in the guard folder it defaults to, so it is denied', "python3 $src/merge-settings.py install $t/s.json $src/settings.snippet.json", 'deny'],
+    ['installer: merge-settings.py --perl P install, its options taken out as merge-settings.py takes them, is read as install and denied the same way', "python3 $src/merge-settings.py --perl /usr/bin/perl install $t/s.json $src/settings.snippet.json", 'deny'],
+    ['installer: merge-settings.py install with scratch folders for settings and guard passes', "python3 $src/merge-settings.py install $t/s.json $src/settings.snippet.json $t/scratch", 'allow'],
+    ['installer: merge-settings.py inuse over scratch folders only reads and passes', "python3 $src/merge-settings.py inuse $t/scratch $t/s.json", 'allow'],
+    ['installer: merge-settings.py render with scratch paths only prints and passes', "python3 $src/merge-settings.py --root $t/r render $src/settings.snippet.json $t/scratch", 'allow'],
   ) {
     ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $r->[1]}, tool_use_id => 'inst-' . ++$k});
     check($r->[0], $rc == 0 && ($r->[2] eq 'deny' ? denied($o) : !denied($o)), $o);
+  }
+  # merge-settings.py inuse and render write nothing, so the installer rule lets them pass whatever they name; naming the guard folder, they are still refused by the
+  # known-readers rule (python3 is not a known reader), and the refusal says that, not that the installer would change the folder
+  for my $r (['inuse naming the guard folder', "python3 $src/merge-settings.py inuse $h/.claude/code-guard $t/s.json"], ['render of the snippet in the guard folder', "python3 $src/merge-settings.py render $h/.claude/code-guard/settings.snippet.json $t/scratch"]) {
+    ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $r->[1]}, tool_use_id => 'inst-' . ++$k});
+    check("installer: merge-settings.py $r->[0] is refused as a command that is not a known reader, never as an installer run that would change the folder", $rc == 0 && denied($o) && $o =~ /known reader/ && $o !~ /code-guard installer/, $o);
   }
   hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'please update the hooks in code-guard'});   # the permission words are on
   ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "bash $src/install.sh --dry-run"}, tool_use_id => 'inst-on'});

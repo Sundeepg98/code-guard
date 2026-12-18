@@ -1863,7 +1863,14 @@ sub cfg_installer {   # code-guard's own install.sh, uninstall.sh or merge-setti
     elsif ($x =~ /^--(settings|dest)=(.*)$/s) { if ($1 eq 'settings') { $st = $2 } else { $dest = $2 } }
     elsif ($x eq '--dry-run') { $dry = 1 }
   }
-  if ($bn eq 'merge-settings.py') { my @pos = grep { !/^-/ } @a; $st = $pos[1] if @pos >= 2; undef $dest }
+  if ($bn eq 'merge-settings.py') {   # its own grammar (main()): every --dry-run goes first; then --root, --os and --perl, in that order, each take out the first such word and the word after it; the first word left is the mode
+    my @m = grep { $_ ne '--dry-run' } @a;
+    for my $o (qw(--root --os --perl)) { my ($i) = grep { $m[$_] eq $o } 0 .. $#m; splice @m, $i, 2 if defined $i }
+    my $mode = $m[0] // '';
+    return () if $mode eq 'render' || $mode eq 'inuse';   # they write nothing: render prints the hooks filled in, inuse names the settings files that still run the guard
+    $st = $m[1] if @m >= 2;
+    $dest = $mode eq 'install' ? $m[3] // "$h/.claude/code-guard" : undef;   # install also notes the settings file in DEST/settings-files, DEST being the guard folder when it is not given; uninstall changes the settings file only
+  }
   return () if $dry && $bn ne 'install.sh';
   for my $t ($dry ? ($dest) : ($st, defined $dest ? ($dest) : ())) { my $tr = real_path(cfg_expand($t), $cwd) // next; my $why = protected_target($tr) or next; return (["the code-guard installer, which would change $why", $r, 'run']) }
   return ();
