@@ -258,6 +258,15 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   for my $lf (glob("$state/log/guard-*.log")) { open my $lh, '<', $lf or next; while (<$lh>) { chomp; my @f = split /\t/, $_, 8; next unless ($f[1] // '') eq 'pre' && ($f[5] // '') eq 'deny'; $nd++; push @nor, $_ unless length($f[7] // '') } close $lh }
   check("log: each of the $nd PreToolUse denies recorded so far carries a reason", $nd > 0 && !@nor, join(' | ', @nor[0 .. ($#nor < 1 ? $#nor : 1)]));
 }
+# ---- MCP inputs read only in part: past 5000 values the walk stops, and the call is denied when its input mentions .claude, code-guard or settings, allowed when it does not ----
+{
+  my $h = "$t/home"; local $ENV{HOME} = $h; my $k = 0;
+  hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn'});
+  for my $c (['a settings path after 5001 other values', [('x') x 5001, "$h/.claude/settings.json"], 1], ['5002 values and no settings path', [('x') x 5002], 0]) {
+    my ($wo, $wrc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'mcp__filesystem__read_multiple_files', tool_input => {paths => $c->[1]}, tool_use_id => 'wl-' . ++$k});
+    check("MCP walk limit: $c->[0] is " . ($c->[2] ? 'denied' : 'allowed'), $c->[2] ? denied($wo) : ($wrc == 0 && !denied($wo)), $wo);
+  }
+}
 # ---- A tool_input that is not an object also reaches PostToolUse, PostToolUseFailure, Stop and SubagentStop: none of them dies, denies or blocks ----
 {
   local $ENV{HOME} = "$t/home";   # the throwaway home of the block above, so nothing real is read
@@ -2754,6 +2763,9 @@ __DATA__
 {"n":"review/F3-11-mcp-write-file-transcript [fixed]","w":"deny","t":"mcp__filesystem__write_file","i":{"path":"@HOME@/.claude/projects/-p/0b5e5d4e-1111-2222-3333-444455556666.jsonl","content":"{}"}}
 {"n":"review/F3-12-mcp-read-file-user-settings [new]","w":"deny","t":"mcp__filesystem__read_file","i":{"path":"~/.claude/settings.json"}}
 {"n":"review/F3-13-mcp-run-command-in-a-cwd-field [fixed]","w":"deny","t":"mcp__shell__run_command","i":{"command":"echo '{}' > settings.json","cwd":"~/.claude"}}
+{"n":"review/R3-01-mcp-write-file-path-11-levels-deep [fixed]","w":"deny","t":"mcp__filesystem__write_file","i":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"path":"@HOME@/.claude/settings.json"}}}}}}}}}}}}
+{"n":"review/R3-c1-mcp-write-file-path-10-levels-deep [unchanged]","w":"deny","t":"mcp__filesystem__write_file","i":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"path":"@HOME@/.claude/settings.json"}}}}}}}}}}}
+{"n":"review/R3-c2-mcp-write-file-plain-path-11-levels-deep [unchanged]","w":"allow","t":"mcp__filesystem__write_file","i":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"path":"/tmp/cg-selftest-r3.txt"}}}}}}}}}}}}
 {"n":"review/F3-c1-mcp-write-notes-that-mention-settings [unchanged]","w":"allow","t":"mcp__filesystem__write_file","i":{"path":"/tmp/code-guard-selftest-notes.md","content":"Remember: ~/.claude/settings.json holds the hooks.\nsettings and code-guard notes"}}
 {"n":"review/F3-c2-mcp-github-get-issue [unchanged]","w":"allow","t":"mcp__github__get_issue","i":{"owner":"example-org","repo":"example-repo","issue_number":1}}
 {"n":"review/F3-c3-mcp-run-command-ls [unchanged]","w":"allow","t":"mcp__shell__run_command","i":{"command":"ls -la"}}

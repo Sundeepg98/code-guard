@@ -268,7 +268,9 @@ needs the same approval (Read, cat or jq need none). A command in the input (a k
 cmd, script, shell and the like, with its args list and its cwd) gets the three checks below, and
 code (a key named code, source_code, program or snippet, or what a process or terminal tool sends
 to a running program) is judged as python3 -c code. Text fields (content, text, body, the old and
-new strings of an edit and the like) are not read as paths. Not seen: other key names, a file name
+new strings of an edit and the like) are not read as paths. An input nested more than 10 levels
+deep or holding more than 5000 values is read only that far, and the call is then refused when its
+input mentions .claude, code-guard or settings anywhere. Not seen: other key names, a file name
 and its folder given in separate fields, and programs the server runs from a file.
 
 Bash and Monitor commands get three checks:

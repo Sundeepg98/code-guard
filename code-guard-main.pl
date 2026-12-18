@@ -2489,15 +2489,15 @@ my %MCP_CODE_KEY = map { $_ => 1 } qw(code sourcecode program snippet);   # ... 
 my %MCP_ARGS_KEY = map { $_ => 1 } qw(args arguments argv);   # ... the argument list of the command beside it
 my %MCP_CWD_KEY = map { $_ => 1 } qw(cwd workdir workingdirectory dir directory);   # ... the folder the command beside it runs in
 my %MCP_TEXT_KEY = map { $_ => 1 } qw(content contents text body message data description title query prompt comment comments note notes pattern regex search replace oldstring newstring oldtext newtext summary reason subject);   # ... that hold text, not a path
-sub mcp_config_gate {   # D2 for MCP tools (any server): a one-line string in tool_input that names a settings file, the code-guard folder or the .claude folder that holds settings is judged as a program that isn't a known reader would be in Bash; for a tool whose name says it writes, moves or deletes, as Write's file_path (a file code-guard reads in a projects folder counts too, and for a move or delete a folder that holds one); a command in it (with its argument list) is judged as Bash's command, and code in it as python3 -c's. Text fields (content, body, the old and new strings of an edit ...) are not read as paths. A hit goes to config_gate. Not seen: other key names for commands or code, a file name and its folder given apart, programs the call runs from a file
+sub mcp_config_gate {   # D2 for MCP tools (any server): a one-line string in tool_input that names a settings file, the code-guard folder or the .claude folder that holds settings is judged as a program that isn't a known reader would be in Bash; for a tool whose name says it writes, moves or deletes, as Write's file_path (a file code-guard reads in a projects folder counts too, and for a move or delete a folder that holds one); a command in it (with its argument list) is judged as Bash's command, and code in it as python3 -c's. Text fields (content, body, the old and new strings of an edit ...) are not read as paths. A hit goes to config_gate; so does a call that goes past the walk's limits (more than 10 levels or 5000 values) when its input mentions .claude, code-guard or settings anywhere. Not seen: other key names for commands or code, a file name and its folder given apart, programs the call runs from a file
   my $in = shift; my $tool = $in->{tool_name} // ''; my $ti = tin($in);
   my $cwd = $in->{cwd}; $cwd = '/' unless defined $cwd && !ref $cwd && length $cwd;
   my $wr = $tool =~ /write|edit|creat|move|renam|delet|remov|unlink|trash|append|put|save|copy|upload|patch|replac|truncat|touch|mkdir/i ? 1 : 0;
   my $mv = $tool =~ /move|renam|delet|remov|unlink|trash|rmdir/i ? 1 : 0;
   my $io = $tool =~ /process|terminal|shell|repl|interact|session|console|kernel|stdin/i ? 1 : 0;   # a tool that types its input into a running program
-  my (@str, @cmd, @code); my $n = 0;
+  my (@str, @cmd, @code); my ($n, $cut) = (0, 0);
   my $walk; $walk = sub {
-    my ($v, $k, $d, $cw) = @_; return if $d > 10 || ++$n > 5000;
+    my ($v, $k, $d, $cw) = @_; if ($d > 10 || ++$n > 5000) { $cut = 1; return }   # a limit: what is left unread is judged after the walk
     if (ref $v eq 'HASH') {
       my %kn; for my $kk (keys %$v) { (my $x = lc $kk) =~ s/[_-]//g; $kn{$kk} = $x }
       my ($ck) = grep { $MCP_CWD_KEY{$kn{$_}} && defined $v->{$_} && !ref $v->{$_} && length $v->{$_} } sort keys %$v;
@@ -2529,6 +2529,7 @@ sub mcp_config_gate {   # D2 for MCP tools (any server): a one-line string in to
   }
   for my $c (@cmd) { my $g = bash_config_gate({%$in, cwd => $c->[1], tool_input => {command => $c->[0]}}); return $g if $g }
   for my $c (@code) { my $g = bash_config_gate({%$in, cwd => $c->[1], tool_input => {command => 'python3 -c ' . shq($c->[0])}}); return $g if $g }
+  return config_gate($in, 'this call', 'a settings or guard path (code-guard could not read all of this call: it is nested more than 10 levels deep or holds more than 5000 values)', 'opaque', $tool) if $cut && canon($ti) =~ /\.claude|code-guard|settings/i;   # a limit hit denies a call that could name one, as in the Bash check
   return undef;
 }
 sub bash_config_gate {   # D2 for Bash and Monitor: writes to settings files or the code-guard folder, runs of its installer, Claude Code starts without these hooks (cfg_hits), then the known-readers pass (cfg_opaque): a command that names a protected path and is not a known reader is a change. A limit hit while checking (size, time, depth, a cap on expansions) denies a command that has a program other than a known reader and any text that could name a protected path. Indirect routes (scripts run by name, encodings, paths built at run time) are only partly seen.
