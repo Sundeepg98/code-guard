@@ -4534,6 +4534,19 @@ sub clone_path {
   return undef if $REPLAY && defined $BIRTH{$p} && $BIRTH{$p} > now();
   return $p;
 }
+sub url_dots {   # a URL with the . and .. parts of its path resolved, as curl, wget and browsers send it (review G14-2); text with no scheme comes back as it was
+  my $u = shift // '';
+  my ($pre, $path, $post) = $u =~ m{\A([A-Za-z][A-Za-z0-9+.-]*://[^/?#]*)(/[^?#]*)(.*)\z}s or return $u;
+  return $u unless $path =~ m{/\.\.?(?:/|\z)};
+  my @seg = split m{/}, $path, -1; shift @seg; my @out;
+  for my $i (0 .. $#seg) {
+    my $s = $seg[$i];
+    if ($s eq '..') { pop @out; push @out, '' if $i == $#seg }
+    elsif ($s eq '.') { push @out, '' if $i == $#seg }
+    else { push @out, $s }
+  }
+  return $pre . '/' . join('/', @out) . $post;
+}
 sub ci_child { my ($dir, $name) = @_; return undef if !defined $name || $name =~ /\A\.\.?\z/ || !opendir(my $dh, $dir); my @m = grep { $_ ne '.' && $_ ne '..' && lc $_ eq lc $name && -d "$dir/$_" } readdir $dh; closedir $dh; return @m == 1 ? $m[0] : undef }   # the one folder in $dir whose name is $name in any letter case
 sub head_sha {
   my $p = shift; my $h = slurp("$p/.git/HEAD", 200) // ''; chomp $h;
@@ -4608,7 +4621,7 @@ sub abbr_sha {   # for a 7 to 39 character hex ref that git has already resolved
   return ($t =~ m{^[0-9a-f]{40,64} refs/(?:tags|heads|remotes/origin)/\Q$ref\E$}mi) ? 0 : 1;
 }
 sub github_local_deny {
-  my ($u, $opt) = @_; $u = url_norm($u // '');   # $opt->{skip}: the call is a write, or asks for data a clone doesn't hold, so the commit, history, blob, tree, compare and branch rules don't apply
+  my ($u, $opt) = @_; $u = url_dots(url_norm($u // ''));   # $opt->{skip}: the call is a write, or asks for data a clone doesn't hold, so the commit, history, blob, tree, compare and branch rules don't apply
   my ($org, $repo, $ref, $path);
   if ($u =~ m{^https?://raw\.githubusercontent\.com/([\w.-]+)/([\w.-]+)/([^/]+)/(.+?)(?:\?.*)?$}i) { ($org, $repo, $ref, $path) = ($1, $2, $3, $4) }
   elsif ($u =~ m{^https?://raw\.githubusercontent\.com/([\w.-]+)/([\w.-]+)/([0-9a-f]{7,40})/?(?:[?#].*)?$}i) {   # a commit and no path left (a part built at run time that expanded to nothing): only the class rule for a held commit can answer it
@@ -4621,7 +4634,7 @@ sub github_local_deny {
   }
   else { return family_local_deny($u, $opt) }
   my $p = clone_path($org, $repo) or return undef;
-  $path //= ''; $path =~ s{/+$}{};
+  $path //= ''; $path =~ s{/+$}{}; $path = pct_dec($path);   # the path as GitHub reads it: its %XX escapes decoded (review G14-2)
   my $ov = ($REPLAY && $IN) ? $PRES{$IN->{tool_use_id} // ''} : undef;
   return undef if defined $ov && $ov eq 'artifact';
   return undef unless defined $ov || r1_time_ok();
@@ -4630,7 +4643,7 @@ sub github_local_deny {
   my ($spec, $rev) = defined $ov ? ($ov eq 'present' ? ("$ref:$path", undef) : ()) : local_spec($p, $ref, $path);   # a replay has no clone to ask about the working tree
   if (defined $spec) {
     my $pinned = (sha40($ref) || ($spec eq "$ref:$path" && abbr_sha($p, $ref))) ? 1 : 0;   # a pinned commit never changes: a block. A branch, tag or HEAD gets the hint, once per repo per session
-    my $msg = "this reads $org/$repo content from GitHub, and the local clone at $p already has it (" . fetch_age($p) . "). Read it locally instead: git -C $p show $spec"
+    my $msg = "this reads $org/$repo content from GitHub, and the local clone at $p already has it (" . fetch_age($p) . "). Read it locally instead: git -C $p show " . shq($spec)
       . wt_clause($p, $rev, $path)
       . ($pinned ? ' A commit SHA never changes, so the clone is current for it.'
                  : " If the clone may be behind the remote for this task, refresh it once with $fetch (one external call), then read it locally.");
