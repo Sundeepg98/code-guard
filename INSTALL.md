@@ -640,7 +640,8 @@ Not run live. The first time one of these comes up, look in the guard log (log/g
 - **For one session:** `claude --settings '{"disableAllHooks": true}'`. The docs say this
   applies whatever the project's settings say; it wasn't tested here.
 - **For good**, from a terminal: `bash ~/.claude/code-guard/uninstall.sh`. It backs up settings.json first and
-  keeps the ledgers; add `--purge` to delete ~/.claude/code-guard too. --purge keeps the folder, names the file and exits 1
+  takes out the hooks that run code-guard.pl (never one that only mentions it; a file with none is left as it was, with no
+  backup, and a missing one is not made). It keeps the ledgers; add `--purge` to delete ~/.claude/code-guard too. --purge keeps the folder, names the file and exits 1
   while a settings file still runs the guard there (the one it worked on, the default one, or one install.sh put hooks into,
   as listed in ~/.claude/code-guard/settings-files): hooks whose launcher is gone block every call they gate.
 - **If ~/.claude/code-guard is gone:** run uninstall.sh from the package folder, or this

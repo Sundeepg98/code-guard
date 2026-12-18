@@ -89,7 +89,7 @@ That is the "for good" line above. If `~/.claude/code-guard` is already gone, ru
 
 ## Roll back
 
-- **Settings:** every install and uninstall first copies the settings file to `settings.json.code-guard-backup-YYYYmmdd-HHMMSS` next to it. Copy the one you want back over `settings.json`; the oldest is the file as it was before the first install, if there was one (an install onto no settings file makes no backup).
+- **Settings:** every install, and every uninstall that takes hooks out, first copies the settings file to `settings.json.code-guard-backup-YYYYmmdd-HHMMSS` next to it (an uninstall that finds no code-guard hooks leaves the file as it was, and makes none where there was none). Copy the one you want back over `settings.json`; the oldest is the file as it was before the first install, if there was one (an install onto no settings file makes no backup).
 - **Guard files:** every install that replaces files first copies them into `~/.claude/code-guard/backup-before-install-YYYYmmdd-HHMMSS` and prints that folder. To go back, from a terminal: `cp -p ~/.claude/code-guard/backup-before-install-YYYYmmdd-HHMMSS/* ~/.claude/code-guard/`. A first install replaces nothing and makes no such folder.
 - Then restart running sessions.
 

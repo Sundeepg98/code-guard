@@ -2637,7 +2637,7 @@ EOD
     my @sb = glob("$iset.code-guard-backup-*");
     check('installer: ... a stray file in the guard folder is left alone and not copied, and the settings file is backed up beside it as before', $slurp->("$idest/stray.txt") eq "not part of the package\n" && !-e "$bk2/stray.txt" && @sb >= 2, "settings backups: " . scalar(@sb));
     # a settings backup whose name is taken gets the suffix INSTALL.md gives (F36): decoys on the names the next minute could give, then one run of merge-settings.py
-    my $bset = "$ih/suffix.json"; open(my $bsh, '>', $bset) or die; print $bsh '{"theme":"dark"}'; close $bsh;
+    my $bset = "$ih/suffix.json"; open(my $bsh, '>', $bset) or die; print $bsh '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"G=/cg-selftest/guard; exec /usr/bin/perl \"$G/code-guard.pl\" stop"}]}]}}'; close $bsh;   # one code-guard hook to take out, so it writes
     for my $s (0 .. 60) { open(my $dh, '>', "$bset.code-guard-backup-" . $stamp->(time + $s)) or die; close $dh }
     my ($bout, $brc0) = do { my $c = $pycmd->($mg, 'uninstall', $bset) . ' 2>&1'; my $x = qx($c); ($x, $? >> 8) };
     my ($bsuf) = $bout =~ /code-guard-backup-\d{8}-\d{6}-(\d+)/; my ($dsuf) = ($slurp->("$dir/INSTALL.md") // '') =~ /settings\.json\.code-guard-backup-YYYYmmdd-HHMMSS \(with -(\d+), -\d+ and so on when that name is taken\)/;
@@ -2868,6 +2868,22 @@ EOD
         my $want = defined $gk[$i] && defined $kdest && $gk[$i] eq $kdest ? 1 : 0; $kseen{$want}++;
         push @kbad, "$sp[$i]: inuse " . ($found ? 'finds it' : $x == 0 ? 'does not' : "rc=$x $o") . ", the guard's key " . ($gk[$i] // 'none') . ' vs ' . ($kdest // 'none') unless $want ? $found : $x == 0 }
       check('uninstaller: merge-settings.py inuse finds the guard folder in a hook by the same key as the guard\'s cg_path_key, both for spellings the key takes as that folder and for those it does not (. and .., other letter case, doubled separators, a relative path; on Windows also \\\\?\\, \\\\.\\, /cygdrive/d, /d, D:x and UNC forms)', !@kbad && $kseen{1} && $kseen{0} && @gk == @sp, scalar(@sp) . ' spellings; ' . join('; ', @kbad)) }
+    # uninstall (F31) takes out only the hooks that run a code-guard launcher, and writes nothing when it takes out nothing: a settings file with no
+    # code-guard hooks stays byte for byte with no backup, a missing one is not made, and a hook that only mentions code-guard.pl stays through install and uninstall
+    my $allcmds = sub { my $s = eval { $J->decode($slurp->($_[0]) // '') }; return () unless ref $s eq 'HASH' && ref $s->{hooks} eq 'HASH'; return map { $_->{command} // '' } map { @{ref $_ eq 'HASH' && ref $_->{hooks} eq 'ARRAY' ? $_->{hooks} : []} } map { @{ref $_ eq 'ARRAY' ? $_ : []} } values %{$s->{hooks}} };
+    my ($f31n, $f31u, $f31d) = ("$ih/f31-none.json", "$ih/f31-user.json", "$ih/guard-f31"); my @f31bad;
+    for my $c (["$ih/f31-plain.json", '{"theme":"dark"}'], ["$ih/f31-empty.json", '']) {   # a file written by hand, and an empty one
+      open(my $fh, '>', $c->[0]) or die "$c->[0]: $!"; print $fh $c->[1]; close $fh;
+      my ($o, $rc) = $runi->("$pk/uninstall.sh", {}, '--settings', $c->[0], '--dest', $f31d); my @bk = glob("$c->[0].code-guard-backup-*");
+      push @f31bad, "$c->[0]: rc=$rc now " . ($slurp->($c->[0]) // 'gone') . "; backups @bk; $o" unless $rc == 0 && -e $c->[0] && ($slurp->($c->[0]) // '') eq $c->[1] && !@bk }
+    check('uninstaller: a settings file with no code-guard hooks, or an empty one, is left byte for byte as it was, and no backup is made', !@f31bad, join(' | ', @f31bad));
+    my ($f31o2, $f31r2) = $runi->("$pk/uninstall.sh", {}, '--settings', $f31n, '--dest', $f31d);
+    check('uninstaller: ... and a settings file that does not exist is not made', $f31r2 == 0 && !-e $f31n, "rc=$f31r2 $f31o2");
+    my $mine = 'echo this hook only mentions code-guard.pl';
+    open(my $f31h, '>', $f31u) or die "$f31u: $!"; print $f31h $J->encode({hooks => {Stop => [{hooks => [{type => 'command', command => $mine}]}]}}); close $f31h;
+    my ($f31o3, $f31r3) = $runi->("$pk/install.sh", {}, '--settings', $f31u, '--dest', $f31d, '--root', $ir1); my @f31i = $allcmds->($f31u);
+    my ($f31o4, $f31r4) = $runi->("$pk/uninstall.sh", {}, '--settings', $f31u, '--dest', $f31d); my @f31left = $allcmds->($f31u);
+    check('installer, uninstaller: a hook that only mentions code-guard.pl is kept by install and by uninstall; only the hooks that run the launcher come and go', $f31r3 == 0 && $f31r4 == 0 && scalar(grep { $_ eq $mine } @f31i) == 1 && @f31i == $ncmd + 1 && "@f31left" eq $mine, "install rc=$f31r3, " . scalar(@f31i) . " commands; uninstall rc=$f31r4, left: @f31left; $f31o3 $f31o4");
   }
 }
 finish();

@@ -32,6 +32,9 @@ backup). A symlinked SETTINGS is followed: the file it points to is changed and 
 --dry-run prints the result and writes nothing. Unless it is a dry run, install also adds SETTINGS to
 DEST/settings-files, the list of settings files it put hooks into.
 
+uninstall takes out the code-guard hooks: those that run a code-guard.pl launcher (PERL .../code-guard.pl
+MODE), never one that only mentions it. When there is none to take out, or no SETTINGS, it writes nothing.
+
 inuse names the settings files, among SETTINGS and those in DEST/settings-files, whose hooks still run the
 guard in DEST, and exits 1 if there is one: uninstall.sh --purge then keeps the guard folder, because without
 it those hooks find no launcher and the pre-tool ones block every call they gate."""
@@ -297,7 +300,7 @@ def save(path, data, dry):
         backup = backup_name(path)
         shutil.copy2(path, backup)
     tmp = '%s.code-guard-tmp-%d' % (path, os.getpid())
-    with open(tmp, 'w', encoding='utf-8') as f:
+    with open(tmp, 'w', encoding='utf-8', newline='\n') as f:   # LF on every OS: Python on Windows would write CRLF
         f.write(out)
     if os.path.exists(path):
         shutil.copymode(path, tmp)
@@ -308,10 +311,14 @@ def save(path, data, dry):
 
 
 def is_guard(hook):
+    """Whether the hook runs a code-guard launcher: PERL .../code-guard.pl MODE in its command, or an args list that starts with
+    .../code-guard.pl. A hook that only mentions code-guard.pl is not one."""
     if not isinstance(hook, dict):
         return False
-    words = [str(hook.get('command', ''))] + [str(a) for a in (hook.get('args') or [])]
-    return any('code-guard.pl' in w for w in words)
+    if GUARD_RUN.search(str(hook.get('command', ''))):
+        return True
+    args = hook.get('args')
+    return isinstance(args, list) and bool(args) and str(args[0]).endswith('code-guard.pl')
 
 
 def strip(st):
@@ -387,6 +394,10 @@ def main():
     settings = os.path.realpath(os.path.expanduser(argv[1]))
     st = load(settings)
     removed = strip(st)
+    if mode == 'uninstall' and not removed:   # nothing to take out: the file stays as it was, and none is made where there was none
+        print('%s%s: %s' % ('(dry run) ' if dry else '', settings, 'no code-guard hooks in it, so it was not changed'
+                                if os.path.exists(settings) else 'there is no such file, and none was made'))
+        return
     added = 0
     if mode == 'install':
         dest = argv[3] if len(argv) > 3 else DEFAULT_DEST
