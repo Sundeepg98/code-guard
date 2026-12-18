@@ -10,7 +10,9 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Full self-test runs, on Windows 11 with the perl that ships with Git for Windows (5.38.2), used a modified copy of selftest.pl: git pointed at Git for Windows' git, the symlink setup step prints instead of dying, and the installer block removed. They ran at F1, F1b, F2, F3, F4 and at 7ebf80362a2f, which holds F6 and the work under "Other work on this branch": 947 to 1031 checks passed, and the same 9 checks failed at every commit, the same 9 that fail at d0f8371649d0 on that machine.
 - At 7ebf80362a2f, 3 of the checks it adds failed on that machine as well, from the machine rather than the code: one needs a real symbolic link, and perl's symlink() there makes a copy; two look for the script's path in a summary cut to 120 characters, and that run's temporary folder made it 133 (with a shorter temporary folder both pass).
 - On macOS, 1056 checks passed at 7ebf80362a2f, on top of a7a330aab51f, as reported with that commit.
-- Nothing on this branch has been run on Linux, and nothing has had an independent review yet.
+- From 2026-12-18 every push runs the whole self-test on GitHub, on macos-latest, ubuntu-latest and windows-latest (`.github/workflows/selftest.yml`), and no test runs on a local machine. At bd188a1daf0a plus the workflow, macOS and Linux pass 1062 of 1062; Windows stops at the symbolic-link setup step (F48, in the port), with 8 failures before it.
+- On a lane branch a red-check step also runs that branch's selftest.pl against the code at its merge-base with this branch, so a fix's new cases are seen failing in the same run as the fix. Its first run showed F7's and F8's new cases failing against 7ebf80362a2f, on macOS and on Linux.
+- A review of F1 to F6 on macOS, by the owner's Mac session, is on the comms branch: 1029 of 1029 passed at a7a330aab51f; F1b, F2, F4 and F6 hold; F1 and F3 need follow-ups and the check counts in the docs are stale (R1 to R5 below).
 
 ## How to check
 
@@ -37,9 +39,11 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 
 ## Other work on this branch
 
+- `.gitattributes`: GitHub shows the repository as Perl, not Prolog.
+- `.github/workflows/selftest.yml`: the self-test on macOS, Linux and Windows for every push and pull request, with the red-check step on lane branches.
 - 7ebf80362a2f, external calls: a script listed in an optional `external-tools` file in the guard folder counts as an external call when it runs (a ledger entry, a line the External calls check asks for, the repeat hint), told apart by its kind, its words, the content of the input files and the values of the variables the list names for it. Without the file nothing changes. With or without it, `dig` and `nslookup` run from a script leave a possible-call note, and `perl -e 'alarm shift; exec @ARGV' SECONDS` is read like `timeout`, so the command it starts is the one judged. It adds 27 self-test checks.
 
-## Pending in this round (17)
+## Pending in this round (17, plus 5 from the macOS review)
 
 Code fixes, one commit each, each with self-test cases that fail before the fix and pass after it:
 
@@ -68,9 +72,12 @@ Doc corrections, in one commit:
 | F37 | low | INSTALL.md says find -exec always removes a reader's standing; the code keeps it in one case. |
 | F38 | low | README lists the log's decision values as allow or deny; the code writes more values. |
 
-Also in this round, one commit each:
-- `.gitattributes` so GitHub shows the repo as Perl (it shows about 45% Prolog today).
-- A GitHub Actions workflow that runs the self-test on every push and pull request.
+From the macOS review of F1 to F6, one commit each:
+- R1: F1 follow-up: more ways to name a protected folder.
+- R2: F1b follow-up, optional.
+- R3: F3 follow-up: what the call walker does at its limits.
+- R4: INSTALL.md: one sentence on how a lone surrogate escape is read.
+- R5: the check counts in INSTALL.md and in this file.
 
 ## Covered by the cross-platform port (7)
 
@@ -110,7 +117,7 @@ Also in this round, one commit each:
 
 ## Plans
 
-1. **Finish this round.** It resumed on top of 7ebf80362a2f; the next item is F11.
+1. **Finish this round.** The remaining items run in parallel lanes, each on its own lane/<x> branch, tested on GitHub and merged here one at a time. R1 and R3 go first.
 2. **Cross-platform port.** code-guard should work on any machine Claude Code runs on: macOS, Linux, and Windows with Git for Windows. Nothing that works on macOS today may change. The work:
    - Paths: one normalisation for every path the guard compares (drive letters, backslashes, `/c/` forms, case on case-insensitive file systems), so the scope check (F5) and the settings and guard-folder protection hold for every spelling.
    - Process start times without the macOS-only `ps -o lstart` (`/proc` on Linux, a Windows equivalent).
@@ -122,7 +129,7 @@ Also in this round, one commit each:
    - The installer and snippet on each OS, including CLAUDE_CONFIG_DIR (F10) and settings files with a byte-order mark (F30). On Windows without Git Bash, Claude Code runs hooks in PowerShell, where the snippet fails, so the installer refuses with a clear message instead of installing hooks that would block every call.
    - perl found on PATH when `/usr/bin/perl` is missing.
    - The self-test: every section runs, or skips with a printed reason and a count; a skip never counts as a pass (F47, F48).
-   - CI on macos-latest, ubuntu-latest and windows-latest.
+   - CI on macos-latest, ubuntu-latest and windows-latest: in place since 2026-12-18; the port makes the Windows run complete.
    - README and INSTALL.md: install steps for each OS and the known differences.
 3. **Before anything merges to main:** an independent check of every fix, then the owner's decision.
 
