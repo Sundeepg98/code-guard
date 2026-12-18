@@ -298,8 +298,15 @@ def render(text, dest, root, perl=DEFAULT_PERL, system=None):
 
 
 def read_snippet(path):
-    with open(path, encoding='utf-8', newline='') as f:
-        return f.read()
+    """The snippet's text. A UTF-8 byte-order mark at its start, which Windows editors write, is read past, as in a settings file;
+    a snippet that can't be read, or is not JSON, stops the run with its name and the reason, before anything is written."""
+    try:
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            text = f.read()
+        json.loads(text)
+    except (OSError, ValueError) as e:   # unreadable, not UTF-8, or not JSON (UnicodeDecodeError and JSONDecodeError are ValueErrors)
+        sys.exit('the snippet %s cannot be read as JSON (%s); nothing was changed' % (path, e))
+    return text
 
 
 def backup_name(path):

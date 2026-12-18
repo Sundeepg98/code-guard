@@ -3703,7 +3703,7 @@ EOD
   my ($icls, $iwhy) = (!-f $ib || !-f $mg || !-f $sn) ? ('package', "no install.sh, merge-settings.py or settings.snippet.json in $dir")
     : (!-x '/bin/bash' || !@py) ? ('tools', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)')
     : ($tform !~ m{^/[A-Za-z0-9 ._+,()\@~/-]+$}) ? ('path', 'the path of the throwaway folder has characters the hook commands cannot carry') : ('', '');
-  if (my $inst_sec = section('installer copies', 87, $icls, $iwhy)) {   # 87 checks: every check below, those of the sections inside it too
+  if (my $inst_sec = section('installer copies', 89, $icls, $iwhy)) {   # 89 checks: every check below, those of the sections inside it too
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
     my $wform = sub {   # Windows only: the path /x/y of Git Bash as a Windows program is given it, C:/x/y
       my ($p) = @_; my $w = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $x = qx(cygpath -m \Q$p\E); chomp $x; $x }; $w =~ s{\\}{/}g; return $w };
@@ -3778,6 +3778,16 @@ EOD
     my ($rkf, $rrk) = $keypart->($ro); my $rgk = $rootkey->($rrt);   # the root's key in the commands, and the guard's cg_path_key of the root they hold
     my $want = $onwin ? $fill->($rg // '', $rrt // '', '/usr/bin/perl', $rkf, $rgk) : $fill->($ard, $arr, '/usr/bin/perl', $rkf, $rgk);
     check('render: merge-settings.py render prints the snippet with the guard folder, the root and the root\'s path key (the guard\'s own cg_path_key of it) filled in, and nothing else in it changed', $rrc == 0 && $rkf ne '' && $rrk ne '' && $rrk eq $rgk && $ro eq $want && $ro !~ /\@(?:GUARD_DIR|ROOT|PERL|KEY|ROOT_KEY)\@/ && (!$onwin || $samekey->([$rg, $rd], [$rrt, $rr])), "rc=$rrc key $rrk, the guard's $rgk; " . substr($ro, 0, 200));
+    # G30-1: README says to add options by editing the snippet, and a Windows editor may save it with a UTF-8 byte-order mark: it is read past, as in a
+    # settings file (render prints what it prints without one, and the install's dry run goes through); a snippet that is not JSON is refused by both,
+    # with its name and the reason and no traceback
+    my ($g30b, $g30x, $g30s) = ("$ih/snippet-bom.json", "$ih/snippet-cut.json", "$ih/settings-g30.json");
+    for my $g30w ([$g30b, "\xEF\xBB\xBF" . ($tm // '')], [$g30x, substr($tm // '', 0, 120)], [$g30s, '{"theme":"dark"}']) { open(my $fh, '>', $g30w->[0]) or die "$g30w->[0]: $!"; binmode $fh; print $fh $g30w->[1]; close $fh }
+    my $g30run = sub { my $c = $pycmd->($mg, @_) . ' 2>&1'; my $x = qx($c); return ($x, $? >> 8) };
+    my ($g30bo, $g30brc) = $rcmd->($g30b, $rd, '--root', $rr); my ($g30bi, $g30bir) = $g30run->('install', $g30s, $g30b, $rd, '--root', $rr, '--dry-run');
+    check('render, install: a snippet that starts with a UTF-8 byte-order mark is read past it, as a settings file is: render prints what it prints from the snippet without one, and the install\'s dry run goes through (G30-1)', $rrc == 0 && $g30brc == 0 && $g30bo eq $ro && $g30bir == 0 && $g30bi !~ /Traceback/ && ($slurp->($g30s) // '') eq '{"theme":"dark"}', "render rc=$g30brc " . ($g30bo eq $ro ? 'the same' : 'not the same: ' . substr($g30bo, 0, 200)) . " | install --dry-run rc=$g30bir " . substr($g30bi, 0, 300));
+    my ($g30xo, $g30xrc) = $rcmd->($g30x, $rd, '--root', $rr); my ($g30xi, $g30xir) = $g30run->('install', $g30s, $g30x, $rd, '--root', $rr, '--dry-run');
+    check('render, install: ... and a snippet that is not JSON is refused by both, naming it and why, with no traceback and the settings file unchanged (G30-1)', $g30xrc != 0 && $g30xo =~ /snippet-cut\.json cannot be read as JSON/ && $g30xo !~ /Traceback/ && $g30xir != 0 && $g30xi =~ /snippet-cut\.json cannot be read as JSON/ && $g30xi !~ /Traceback/ && ($slurp->($g30s) // '') eq '{"theme":"dark"}', "render rc=$g30xrc " . substr($g30xo, 0, 300) . " | install --dry-run rc=$g30xir " . substr($g30xi, 0, 300));
     { my %we = $onwin ? (USERPROFILE => $wform->($ih)) : (); local @ENV{keys %we} = values %we; mkdir($_) for $onwin ? ("$ih/.claude", "$ih/.claude/code-guard", "$ih/Code") : ();   # Python on Windows takes ~ from USERPROFILE
       local $ENV{HOME} = $ih; my $ah = Cwd::abs_path($ih); my ($do, $drc) = $rcmd->($sn); my ($dg) = $do =~ /"G='([^']+)';/; my ($dr) = $do =~ / --root '([^']+)' /;
       my ($dkf) = $keypart->($do); my $dgk = $rootkey->($dr);
