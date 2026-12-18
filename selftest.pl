@@ -484,7 +484,7 @@ eval {{
       $init->($gn, 'README' => "one\n");
       $g->($gn, 'checkout', '-q', '-b', 'adds'); $w->($gn, '.claude/settings.json', $off); $c->($gn, 'adds settings'); $g->($gn, 'checkout', '-q', 'main');
       for my $d ($gx, $gd) { $init->($d, '.claude/settings.json' => $on, 'notes.txt' => "x\n"); $g->($d, 'checkout', '-q', '-b', 'other'); $w->($d, '.claude/settings.json', $off); $c->($d, 'settings'); $g->($d, 'checkout', '-q', 'main') }
-      $g->($gn, 'config', 'uploadpack.allowFilter', 'true'); system($gitbin, 'clone', '-q', '--filter=tree:0', "file://$gn", $gtl) == 0 or die "git clone --filter=tree:0\n";   # gtl: a treeless clone of gn, which lacks the trees of the commits it has not checked out
+      $g->($gn, 'config', 'uploadpack.allowFilter', 'true'); $g->($gn, 'config', 'uploadpack.allowAnySHA1InWant', 'true'); system($gitbin, 'clone', '-q', '--filter=tree:0', "file://$gn", $gtl) == 0 or die "git clone --filter=tree:0\n";   # gtl: a treeless clone of gn, which lacks the trees of the commits it has not checked out
       $g->($gt, 'worktree', 'add', '-q', '--detach', "$t/outside/gt-wto", 'main');   # a worktree outside the root, which holds the settings file
       system('mkdir', '-p', $gbad) == 0 or die "mkdir $gbad\n"; $put->("$gbad/.git", "gitdir: $t/gbad-no-such-gitdir\n");   # gbad: a .git that git will not read
       1;
@@ -600,6 +600,17 @@ eval {{
         local $ENV{HOME} = $home // $ENV{HOME};
         ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_use_id => 'gw-' . ++$k, cwd => $cwd});
         check("git rewrites: $what is " . ($want eq 'deny' ? 'denied' : 'allowed'), $rc == 0 && ($want eq 'deny' ? (denied($o) && $o =~ $says) : !denied($o)), $o);
+      }
+      {   # the settings rule's own git look into a treeless clone fetches nothing (G7-1): git_child_env keeps git from fetching what the clone lacks from its promisor remote. A fresh clone, so no call before this one has fetched into it; the objects it lacks are compared as a list, since a fetch of a missing tree brings its subtrees but no blobs and can leave their number the same; and a question the test asks itself, where git may fetch, must change the list, or this case could not see a fetch
+        my $gtp = "$root/gtp"; my $cl = system($gitbin, 'clone', '-q', '--filter=tree:0', "file://$gn", $gtp) == 0 ? 1 : 0;
+        my $miss = sub { return join(' ', sort grep { /^\?/ } split /\n/, qx(\Q$gitbin\E -C \Q$gtp\E rev-list --objects --all --missing=print 2>/dev/null)) };
+        my $m0 = $miss->();
+        ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => 'git checkout adds'}, tool_use_id => 'gw-' . ++$k, cwd => $gtp});
+        my $m1 = $miss->();
+        my $ctl = qx(\Q$gitbin\E -C \Q$gtp\E ls-tree -r --name-only origin/adds 2>&1);   # the control: git may fetch here, and brings the tree the clone lacks
+        my $m2 = $miss->();
+        system('rm', '-rf', $gtp);
+        check("git rewrites: the look into a treeless clone fetches nothing into it (the objects it lacks are the same after it, and a question of the test's own that may fetch changes them), and its checkout of a branch that adds a settings file is refused", $cl && length($m0) && $m1 eq $m0 && $m2 ne $m1 && $rc == 0 && denied($o), "$o | clone made: $cl | lacking before: $m0 | after the look: $m1 | after the control: $m2 | control said: $ctl");
       }
     }
     system('rm', '-rf', $gt, $gm, $gn, "$t/outside", $gd, $gtl, $gbad);   # the root is shared with the blocks after this one
