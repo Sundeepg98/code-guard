@@ -180,6 +180,11 @@ These run in parallel lanes, each item with its own test, on GitHub. P1 would ch
    - README and INSTALL.md: install steps for each OS and the known differences.
 3. **Before anything merges to main:** an independent check of every fix, then the owner's decision.
 
-## Open question for the owner
+## Decisions by the owner (2026-12-19)
 
-F6's other two parts: a declined call, and a command a skill injects, never get a Post event from Claude Code, so the same command run again soon afterwards still gets the "in flight" hint once. INSTALL.md documents that behaviour today, so changing it would change a documented promise.
+Taken on the lead's recommendations, after the owner's Mac session reviewed them and counts were made over the owner's own messages on one machine (counts only; no message is quoted anywhere):
+
+- F11, approval words: only a message that asks for a change to settings, hooks, permissions or code-guard counts as approval; a mention, a negation or a question does not. Being changed.
+- F11, stop words: a stop word no longer lets Claude stop a running workflow; only a plain go-ahead typed after code-guard's own stop line counts. Being changed.
+- F3: an MCP tool's read of a settings file keeps needing approval, because a tool's name does not prove it only reads.
+- F6: a declined or cancelled external call will be cleared by the owner's next message (being changed); the in-flight hint for a skill's repeated shell command stays, since Claude Code sends no event when such a command ends.
