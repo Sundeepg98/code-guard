@@ -1849,18 +1849,33 @@ sub cfg_installer {   # code-guard's own install.sh, uninstall.sh or merge-setti
   for my $t ($dry ? ($dest) : ($st, defined $dest ? ($dest) : ())) { my $tr = real_path(cfg_expand($t), $cwd) // next; my $why = protected_target($tr) or next; return (["the code-guard installer, which would change $why", $r, 'run']) }
   return ();
 }
-sub cfg_hookfree {   # how a claude command would start without these hooks, or undef
-  my ($a, $env, $cfgdir, $cmd, $cwd) = @_;
+my $CFG_HFVARS = qr/^(?:HOME|PATH|PERL5OPT|PERL5LIB|PERLLIB|PERL5DB|XDG_CONFIG_HOME|CLAUDE_PROJECT_DIR|CLAUDE_CODE_SIMPLE|CLAUDE_CODE_SAFE_MODE|CLAUDE_CODE_SHELL_PREFIX|CLAUDE_CODE_GIT_BASH_PATH|DYLD_\w+|LD_\w+)\z/;   # variables that change which settings and hooks a claude start reads, or how its hooks run: CLAUDE_CODE_SIMPLE is --bare, CLAUDE_CODE_SAFE_MODE is --safe-mode, CLAUDE_CODE_SHELL_PREFIX wraps every hook command, CLAUDE_CODE_GIT_BASH_PATH picks the bash that runs them on Windows
+my $CFG_HFNAME = qr/CLAUDE_CODE_(?:SIMPLE|SAFE_MODE|SHELL_PREFIX|GIT_BASH_PATH)(?![\w-])/i;   # the same names of Claude Code's own (CLAUDE_CONFIG_DIR is looked for on its own)
+my $CFG_HFSET = qr/(?|(?<![\w-])(?:\$\{?env:)?($CFG_HFNAME)\}?['"]?\s*=(?!=)|(?:SetEnvironmentVariable\s*\(\s*['"]?|(?<![\w-])(?:setx(?:\.exe)?|setenv|export|Set-Item|New-Item|Set-Content|Add-Content|si|ni|sc|ac)\s+(?:-(?:Path|LiteralPath)\s+)?['"]?(?:env:)?|(?<![\w-])(?:New-ItemProperty|Set-ItemProperty|sp)\b[^;|\n]*?-Name\s+['"]?|(?<![\w-])reg(?:\.exe)?\s+add\b[^;|\n]*?[\/-]v\s+['"]?)($CFG_HFNAME))/i;   # one of them being set in a text (an assignment, $env:, export, setx, SetEnvironmentVariable, the env: drive, the user's Environment key), not read: $1 is the name
+my $CFG_HFKEY = qr/(disableAllHooks|allowManagedHooksOnly)["']?(?:\s|\/\*.*?\*\/|\/\/[^\n]*)*:(?:\s|\/\*.*?\*\/|\/\/[^\n]*)*true/s;   # a settings key that turns the hooks off, set to true; comments between the words count, in case a reader takes them
+sub cfg_unescape_views {   # the text as written, then as each round of escape decoding gives it (at most three rounds): JSON's \uXXXX, \/ and \", printf's and echo -e's \xHH and \NNN, PowerShell's backtick escapes, so that a key spelled with escapes reads as the key (G18-1). A view, for matching only
+  my $t = shift // ''; my @v = ($t); no warnings;
+  my %e = (b => "\b", f => "\f", n => "\n", r => "\r", t => "\t", a => "\a", e => "\e", v => "\x0b", 0 => "\0");
+  for (1 .. 3) {
+    my $s = $v[-1]; last unless $s =~ /[\\\x60]/;
+    $s =~ s{\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{1,2})|([0-7]{1,3})|(.))|\x60(?:u\{([0-9a-fA-F]{1,6})\}|(.))}{defined $1 ? chr(hex $1) : defined $2 ? (hex($2) <= 0x10FFFF ? chr(hex $2) : '') : defined $3 ? chr(hex $3) : defined $4 ? chr(oct $4) : defined $5 ? ($e{$5} // $5) : defined $6 ? (hex($6) <= 0x10FFFF ? chr(hex $6) : '') : ($e{$7} // $7)}gse;
+    last if $s eq $v[-1]; push @v, $s;
+  }
+  return @v;
+}
+sub cfg_hookfree {   # how a claude command would start without these hooks, or undef. $lv: the variables the line assigns anywhere (an export or an assignment earlier on the line reaches claude as a prefix does: G18-3)
+  my ($a, $env, $cfgdir, $cmd, $cwd, $lv) = @_;
   return 'with CLAUDE_CONFIG_DIR set' if exists $env->{CLAUDE_CONFIG_DIR} || $cfgdir;
-  for my $v (sort keys %$env) { return "with $v changed" if $v =~ /^(?:HOME|PATH|PERL5OPT|PERL5LIB|PERLLIB|PERL5DB|XDG_CONFIG_HOME|CLAUDE_PROJECT_DIR|DYLD_\w+|LD_\w+)$/ }
+  for my $v (sort keys %$env) { return "with $v changed" if $v =~ $CFG_HFVARS }
+  for my $v (sort keys %{$lv || {}}) { return "with $v changed on the line" if $v =~ $CFG_HFVARS }
   for (my $k = 0; $k < @$a; $k++) {
     my $x = $a->[$k];
-    return '--bare' if $x eq '--bare';
+    return $1 if $x =~ /^(--bare|--safe-mode)(?:=.*)?\z/s;   # --safe-mode loads no hooks but managed ones
     if ($x =~ /^--setting-sources(?:=(.*))?$/s) { my $v = defined $1 ? $1 : ($a->[$k + 1] // ''); return "--setting-sources $v" unless $v =~ /\buser\b/ }
     if ($x =~ /^--settings(?:=(.*))?$/s) {
       my $v = defined $1 ? $1 : ($a->[$k + 1] // ''); my $txt = $v;
       if ($v !~ /^\s*\{/) { my $f = real_path(cfg_expand($v), $cwd); if (defined $f && -f $f && -s _ < 1_048_576 && open my $fh, '<', $f) { local $/; $txt = <$fh> // ''; close $fh } else { $txt = $cmd } }   # a file the same command writes: judge by the command text
-      return '--settings with disableAllHooks' if $txt =~ /disableAllHooks["']?\s*:\s*true/;
+      for my $s (cfg_unescape_views($txt)) { return "--settings with $1" if $s =~ $CFG_HFKEY }   # the key in any spelling JSON allows (\u escapes), in the text or the file
     }
   }
   return undef;
@@ -1919,10 +1934,12 @@ sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of 
     if ($b eq 'eval') { push @hits, cfg_hits(join(' ', @a), $cur, $depth + 1, $curunk); next }
     if ($b eq 'claude' || $b eq 'claude-code' || $w[0] =~ m{/claude/versions/[^/]+$} || ($b =~ /^(?:npx|bunx|pnpx)$/ && grep { /claude-code/ } @a)) {
       { my @op = grep { !/^-/ } @a; if (@op >= 2 && (($op[0] =~ /^plugins?$/ && $op[1] =~ /^(?:enable|disable|install|uninstall|remove|update|marketplace)$/) || ($op[0] eq 'config' && $op[1] =~ /^(?:set|add|remove|delete)$/))) { push @hits, ['Claude Code settings (this command edits them)', "claude $op[0] $op[1]", 'change'] } }
-      my $hf = cfg_hookfree(\@a, \%env, $cfgdir, $cmd, $cur); push @hits, ['a Claude Code session without these hooks', "claude $hf", 'start'] if $hf; next;
+      my $hf = cfg_hookfree(\@a, \%env, $cfgdir, $cmd, $cur, \%vars); push @hits, ['a Claude Code session without these hooks', "claude $hf", 'start'] if $hf; next;
     }
     if ($b ne 'claude' && $b !~ /^(?:echo|printf|grep|egrep|fgrep|rg|cat|git|gh|sed|awk|head|tail|less|more|jq|wc|ls|find|which|man|type|test|tr|cut|sort|uniq|diff|tee|sponge)$/) { my $hft = cfg_hookfree_text(join(' ', @a, cfg_code_args($b, \@a))); push @hits, ['a Claude Code session without these hooks', "claude $hft", 'start'] if $hft }   # claude started by another program, in a terminal multiplexer or from inline code
-    if (($b eq 'launchctl' && grep { $_ eq 'CLAUDE_CONFIG_DIR' } @a) || (@{$c->{r}} && grep { /CLAUDE_CONFIG_DIR\s*=/ } @w)) { push @hits, ['a Claude Code session without these hooks', 'CLAUDE_CONFIG_DIR set for later sessions', 'start'] }
+    { my ($pn) = ($b eq 'launchctl' || $b =~ /^setx(?:\.exe)?\z/i) ? (grep { /^(?:CLAUDE_CONFIG_DIR\z|$CFG_HFNAME)/ } @a) : ();   # launchctl setenv, and Windows' setx: every later session gets it
+      ($pn) = map { /(CLAUDE_CONFIG_DIR|$CFG_HFNAME)\s*=/ ? $1 : () } @w if !defined $pn && @{$c->{r}};   # written into a file: a shell's startup file
+      push @hits, ['a Claude Code session without these hooks', "$pn set for later sessions", 'start'] if defined $pn }
     push @hits, cfg_installer($w[0], $cur, \@a);
     if (lc($b) eq 'find') {   # find -exec, -execdir, -ok and -okdir run a command, read here as one (G12-2): {} and a word the line can't resolve are unknown words, and -execdir runs in each found file's folder, which can't be told
       my @x = @a;
@@ -2948,9 +2965,11 @@ sub cfg_bulk_dest {   # [why, folder] when a bulk copy or extract command puts i
 }
 sub cfg_hookfree_text {   # a command that mentions claude together with a way to start it without these hooks: a wrapper program, a terminal multiplexer or inline code around it
   my $t = shift // ''; return undef unless $t =~ /(?<![\w.\/-])claude(?:-code)?(?![\w-])/;
-  return '--bare' if $t =~ /(?<![\w-])--bare(?![\w-])/;
+  return $1 if $t =~ /(?<![\w-])(--bare|--safe-mode)(?![\w-])/;
   return 'with CLAUDE_CONFIG_DIR set' if $t =~ /CLAUDE_CONFIG_DIR/;
-  return 'with disableAllHooks' if $t =~ /disableAllHooks/;
+  return "with $1 set" if $t =~ $CFG_HFSET;
+  return "with $1 changed" if $t =~ /(?<![\w\$-])(HOME|PATH|PERL5OPT|PERL5LIB|PERLLIB|PERL5DB|XDG_CONFIG_HOME|CLAUDE_PROJECT_DIR|DYLD_\w+|LD_\w+)=/;   # an assignment in the text: a prefix of claude there, or one earlier in it
+  for my $s (cfg_unescape_views($t)) { return "with $1" if $s =~ /(disableAllHooks|allowManagedHooksOnly)/ }
   return '--setting-sources without user' if $t =~ /--setting-sources(?:=|\s+)(?![^\s]*user)/;
   return undef;
 }
@@ -3227,7 +3246,7 @@ sub bash_config_gate {   # D2 for Bash and Monitor: writes to settings files or 
   my $cmd = $ti->{command}; return undef unless defined $cmd && !ref $cmd && length $cmd;
   $cmd =~ tr/\0//d;   # a NUL byte cannot reach a program argument; dropping it keeps '~/.cla<NUL>ude/settings.json' protected and keeps Perl from warning about NUL in a path
   if (my $rk = reg_policy_text($cmd, 0)) { return config_gate($in, "command text $rk", 'a managed settings location of Claude Code') }   # Windows' policy registry keys of Claude Code: the plain-text check the PowerShell tool gets, for reg, regedit, regini, .NET and a powershell run
-  if (length($cmd) > 262_144) { my $c2 = $cmd =~ /\.claude\/projects/i ? cfg_strip_projects($cmd) : $cmd; return config_gate($in, 'a command longer than 256 KB', 'Claude Code settings or the code-guard files (too long to check)') if $c2 =~ /\.claude\/settings|disableAllHooks|CLAUDE_CONFIG_DIR|code-guard/ }
+  if (length($cmd) > 262_144) { my $c2 = $cmd =~ /\.claude\/projects/i ? cfg_strip_projects($cmd) : $cmd; return config_gate($in, 'a command longer than 256 KB', 'Claude Code settings or the code-guard files (too long to check)') if grep { /\.claude\/settings|disableAllHooks|allowManagedHooksOnly|CLAUDE_CONFIG_DIR|code-guard/ || $_ =~ $CFG_HFNAME } cfg_unescape_views($c2) }
   my $cwd = $in->{cwd}; $cwd = '/' unless defined $cwd && !ref $cwd && length $cwd;
   %CFG_FLAG = (); %CFG_B = (); %CFG_LINKS = (); %PT_STATC = (); %CFG_LIVE = (); $CFG_UNKCWD = 0; $CFG_GDIRTY = 0; $CFG_GITEND = undef; $CFG_DOTS = ($cmd =~ /g_*l_*o_*b_*d_*o_*t_*s|d_*o_*t_*g_*l_*o_*b|\((?:#q)?[A-Za-z.^\/=@*+<>0-9-]*D[A-Za-z.^\/=@*+<>0-9-]*\)/i) ? 1 : 0;
   my ($h) = cfg_hits($cmd, $cwd);
@@ -3277,9 +3296,11 @@ sub text_config_gate {   # PowerShell only: the plain-text check (the rules abov
   my $hit; my $home = $ENV{HOME} // '';
   (my $n = $cmd) =~ tr{\\}{/};
   $n =~ s{\$env:(?:USERPROFILE|HOME)\b|\$\{env:(?:USERPROFILE|HOME)\}|\$HOME\b|\$\{HOME\}}{$home}g if length $home;
-  if ($n =~ /(\.claude\/settings[\w.-]*\.json|disableAllHooks|CLAUDE_CONFIG_DIR)/) { $hit = $1 }
+  if ($n =~ /(\.claude\/settings[\w.-]*\.json|disableAllHooks|allowManagedHooksOnly|CLAUDE_CONFIG_DIR)/) { $hit = $1 }
+  elsif ($n =~ $CFG_HFSET) { $hit = "$1 set" }   # Claude Code's own variables that start it without these hooks or change how they run, being set (reading one is fine)
+  elsif (my ($ek) = map { /(disableAllHooks|allowManagedHooksOnly)/ ? $1 : () } cfg_unescape_views($cmd)) { $hit = "$ek (written with escapes)" }   # the key spelled with JSON or PowerShell escapes (G18-1)
   elsif ($n =~ /\bJoin-Path\b/i && cfg_text_pair($n)) { $hit = 'a .claude path joined from parts' }
-  elsif ($cmd =~ /\bclaude\b/ && $cmd =~ /(?<![\w-])(--bare|--settings)(?![\w-])/) { $hit = "claude $1" }
+  elsif ($cmd =~ /\bclaude\b/ && $cmd =~ /(?<![\w-])(--bare|--safe-mode|--settings)(?![\w-])/) { $hit = "claude $1" }
   else {
     (my $c2 = $cmd) =~ s{\S*/sessions/[\w.-]+/(?:out/\d+\.txt|ledger\.jsonl)}{}g;   # reading a saved output or a ledger is fine
     for my $g (guard_dirs(), '.claude/code-guard') { if (index($c2, $g) >= 0 || index($n, $g) >= 0) { $hit = $g; last } }
