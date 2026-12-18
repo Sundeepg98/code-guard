@@ -48,6 +48,7 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - `.github/workflows/selftest.yml`: the self-test on macOS, Linux and Windows for every push and pull request, with the red-check step on lane branches.
 - 7ebf80362a2f, external calls: a script listed in an optional `external-tools` file in the guard folder counts as an external call when it runs (a ledger entry, a line the External calls check asks for, the repeat hint), told apart by its kind, its words, the content of the input files and the values of the variables the list names for it. Without the file nothing changes. With or without it, `dig` and `nslookup` run from a script leave a possible-call note, and `perl -e 'alarm shift; exec @ARGV' SECONDS` is read like `timeout`, so the command it starts is the one judged. It adds 27 self-test checks.
 - The OS switch and path key that the cross-platform port builds on (`cg_os`, `cg_path_key`), with 7 checks.
+- The GitHub self-test runs the system Perl on every OS (`/usr/bin/perl`; on macOS that is 5.34.1, not the newer Perl that Homebrew puts first) and prints which Perl it found and which it used. Branches made only to prove a test can fail run on Linux only.
 
 ## Pending in this round (17, plus 2 from the macOS review)
 
