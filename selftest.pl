@@ -3464,14 +3464,19 @@ EOD
   File::Find::find({wanted => sub { push @files, $File::Find::name if -f $File::Find::name }, no_chdir => 1}, $ss);
   for my $f (@files) { open my $fh, '<', $f or next; local $/; my $x = <$fh> // ''; close $fh; my $hits = grep { index($x, $_) >= 0 } @secrets; push @clear, substr($f, length $ss) . " ($hits)" if $hits }
   check('what it stores: no file under the state folder keeps any of these secrets in clear (the ledger, the key and pending files, the saved output, the decision log, the rest)', @files > 3 && !@clear, scalar(@files) . ' files; in clear in: ' . join(', ', @clear));
+  $st->('pre', {hook_event_name => 'PreToolUse', tool_name => 'Write', tool_input => {file_path => "$root/.claude/settings.local.json", content => '{}'}, tool_use_id => 'st-cfg'});   # a settings change, refused: a line in the log of settings changes
+  $st->('post', {hook_event_name => 'PostToolUse', tool_name => 'Workflow', tool_input => {script => 'x'}, tool_response => {status => 'launched', runId => 'wf_stmode', taskId => 't_stmode'}, tool_use_id => 'st-wf'});   # a workflow launch: the workflow list and the log of launches
+  $st->('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'please update the code-guard settings'});   # an approval, then an agent launched while it is on: a grant and the log of held approvals
+  $st->('pre', {hook_event_name => 'PreToolUse', tool_name => 'Agent', tool_input => {description => 'a job', prompt => 'do the job'}, tool_use_id => 'st-agent'});
   my $mp = "$t/mode-probe"; mkdir $mp or die "$mp: $!"; chmod 0700, $mp; my $mf = "$mp/f"; { open my $fh, '>', $mf or die "$mf: $!"; close $fh } chmod 0600, $mf;
   my $md = sub { my @s = stat $_[0]; return @s ? sprintf('%04o', $s[2] & 07777) : 'missing' };
   my $keeps = ($md->($mp) eq '0700' && $md->($mf) eq '0600') ? 1 : 0;   # does this file system keep a chmod? On Windows it does not (a mode reads back as 0755 or 0644, or the like, whatever was set): nothing to check there
-  my @dirs = map { "$ss$_" } ('', '/sessions', "/sessions/$sid", "/sessions/$sid/out", "/sessions/$sid/keys", '/pending', '/log');
-  my @fs = ("$ss/sessions/$sid/ledger.jsonl", @out, glob("$ss/sessions/$sid/keys/*"), glob("$ss/pending/*"));
+  my @dirs = map { "$ss$_" } ('', '/sessions', "/sessions/$sid", "/sessions/$sid/out", "/sessions/$sid/keys", "/sessions/$sid/grants", '/pending', '/log', '/workflows');
+  my @gr = glob("$ss/sessions/$sid/grants/*.json");   # the one grant of the agent launched above: none would leave the check without a grant to look at
+  my @fs = ("$ss/sessions/$sid/ledger.jsonl", @out, glob("$ss/sessions/$sid/keys/*"), glob("$ss/pending/*"), "$ss/sessions/$sid/prompt.json", @gr, "$ss/workflows/active.json", map { "$ss/$_" } "sessions/$sid/held-grants.jsonl", 'workflows/history.jsonl', "sessions/$sid/config-writes.jsonl");
   my $nm = sub { (substr($_[0], length $ss) || 'the state folder') . ' ' . $md->($_[0]) };
   my @wrong = !$keeps ? () : ((map { $nm->($_) } grep { !-d $_ || $md->($_) ne '0700' } @dirs), (map { $nm->($_) } grep { !-f $_ || $md->($_) ne '0600' } @fs));
-  check('what it stores: where the file system keeps modes, the folders it makes are 0700, and the ledger, the saved output and the key and pending files are 0600', @fs > 3 && !@wrong, $keeps ? join(' | ', @wrong) : 'modes are not kept here (a 0700 folder shows ' . $md->($mp) . ', a 0600 file ' . $md->($mf) . '): not checked');
+  check('what it stores: where the file system keeps modes, the folders it makes are 0700, and the ledger, the saved output, the small JSON state files (keys, pending, prompt.json, a grant, the workflow list) and the logs of held approvals, workflow launches and settings changes are 0600', @fs > 3 && @gr == 1 && !@wrong, @gr != 1 ? scalar(@gr) . ' grant files, not 1' : $keeps ? join(' | ', @wrong) : 'modes are not kept here (a 0700 folder shows ' . $md->($mp) . ', a 0600 file ' . $md->($mf) . '): not checked');
   umask($um) if defined $um;
 }
 # ---- install.sh keeps a copy of every file it replaces, and the hook commands are made for the guard folder and the root it is given ----
