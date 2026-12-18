@@ -3993,6 +3993,13 @@ EOD
       my $gsh = $onwin ? '/bin/bash' : '/bin/sh';
       my @gin = ([$gwp->("$gl/to-root/in"), 'a cwd through a link to the root'], [$gwp->("$gl/to-in"), 'a cwd through a link to a folder in the root'],
         [$gwp->($gb), 'CLAUDE_PROJECT_DIR through a link to the root, with the cwd outside it', $gwp->("$gl/to-root")], [$gwp->("$gl/dangle/sub"), 'a cwd under a link that does not resolve']);
+      # GW8-3: with no tr or sed on PATH there is no key, and each folder is looked up on disk as written, a drive path's backslashes (doubled, as JSON
+      # writes them, or single) taken as / (the commands spell the root D:/x); with no cat the hook input is not read, and CLAUDE_PROJECT_DIR alone decides
+      push @gin, [$gwp->($gb), 'with no tr, sed or cat on PATH, CLAUDE_PROJECT_DIR through a link to the root, spelled D:\x on Windows (GW8-3)', $gwp->("$gl/to-root"), "$ih/no-tools"],
+        [$gwp->($gb), 'with no tr, sed or cat on PATH, CLAUDE_PROJECT_DIR in the root, spelled D:\x on Windows (GW8-3)', $gwp->("$gr/in"), "$ih/no-tools"];
+      my $gcat = "$ih/only-cat"; mkdir $gcat; my ($rcat) = grep { -x } '/usr/bin/cat', '/bin/cat'; $rcat //= '/nonexistent/cat';   # a PATH with cat and nothing else
+      if (open(my $cfh, '>', "$gcat/cat")) { print $cfh "#!/bin/sh\nexec $rcat \"\$@\"\n"; close $cfh; chmod 0755, "$gcat/cat" }
+      push @gin, [$gwp->("$gl/to-root/in"), 'with cat but no tr or sed on PATH, a cwd through a link to the root, read from the hook input (D:\\\\x in its JSON on Windows) (GW8-3)', undef, $gcat];
       my $gsd;   # Windows: a subst drive for the root, the first free letter from Z down
       if ($onwin) {
         ($gsd) = grep { !-e "$_:/" } reverse('M' .. 'Z');
@@ -4000,9 +4007,11 @@ EOD
         push @gin, [defined $gsd ? "$gsd:\\in" : 'no subst drive could be made', 'a cwd on a subst drive for the root'];
       }
       my @gout = ([$gwp->("$gl/to-beside"), 'a cwd through a link to a folder beside the root'], [$gwp->($gb), 'a cwd beside the root']);
+      push @gout, [$gwp->($gb), 'with no tr, sed or cat on PATH, CLAUDE_PROJECT_DIR beside the root (GW8-3)', $gwp->($gb), "$ih/no-tools"];
+      push @gout, [$gwp->($gb), 'with cat but no tr or sed on PATH, a cwd beside the root (GW8-3)', undef, $gcat];
       my (@gbad, @gopen);
-      for my $c (@gin) { my ($o, $rc) = $brun->($gp, $hin->($c->[0]), $c->[2], $gsh); push @gbad, "$c->[1] ($c->[0]" . (defined $c->[2] ? ", project $c->[2]" : '') . "): rc=$rc $o" unless $rc == 0 && $o =~ /"permissionDecision":"deny"/ }
-      for my $c (@gout) { my ($o, $rc) = $brun->($gp, $hin->($c->[0]), undef, $gsh); push @gopen, "$c->[1] ($c->[0]): rc=$rc $o" unless $rc == 0 && $o eq '' }
+      for my $c (@gin) { my ($o, $rc) = $brun->($gp, $hin->($c->[0]), $c->[2], $gsh, $c->[3]); push @gbad, "$c->[1] ($c->[0]" . (defined $c->[2] ? ", project $c->[2]" : '') . "): rc=$rc $o" unless $rc == 0 && $o =~ /"permissionDecision":"deny"/ }
+      for my $c (@gout) { my ($o, $rc) = $brun->($gp, $hin->($c->[0]), $c->[2], $gsh, $c->[3]); push @gopen, "$c->[1] ($c->[0]" . (defined $c->[2] ? ", project $c->[2]" : '') . "): rc=$rc $o" unless $rc == 0 && (defined $c->[3] ? $o !~ /permissionDecision/ : $o eq '') }
       if (defined $gsd) { local $ENV{MSYS2_ARG_CONV_EXCL} = '*'; my $su = qx(subst.exe $gsd: /D 2>&1) }
       my $gdiag = !@gbad && !@gopen ? '' : do {   # on a failure, what this shell makes of a link in a path spelled as the walk spells it (the key's form: d:/x on Windows)
         my @p = map { my $x = $gwp->($_); $onwin ? lc($x =~ tr{\\}{/}r) : $x } "$gl/dangle", "$gl/to-in";

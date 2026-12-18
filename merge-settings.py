@@ -27,7 +27,9 @@ with the root as the guard's path key does (path_key below): @KEY@ is the shell 
 folder it reads into that form, and @ROOT_KEY@ the root's key. On Windows that takes \\ and /, D:, /d and
 /cygdrive/d alike, in any letter case; on macOS any letter case; on Linux the case counts. When the keys differ it
 asks the disk, as the launcher does: the session's folder, or a folder above it with every link resolved, is the root's
-own folder (test -ef), and a link on the way that does not resolve counts as under the root.
+own folder (test -ef), and a link on the way that does not resolve counts as under the root. With no tr or sed on
+PATH there is no key: the folders are looked up on disk as written, a drive path's backslashes (doubled, as JSON
+writes them, or single) taken as /; with no cat the hook input can't be read, and CLAUDE_PROJECT_DIR alone decides.
 
 install first removes any code-guard hooks already there (so a reinstall never runs the guard twice
 for one call), then appends the snippet's hook groups with the guard folder set to DEST, the root
