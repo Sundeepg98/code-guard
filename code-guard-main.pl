@@ -208,7 +208,7 @@ sub classify_call {
   if ($tool eq 'Bash' || $tool eq 'Monitor' || $tool eq 'PowerShell') {
     my $cmd = $ti->{command} // '';
     local ($R1_END, $R1_OVER) = (Time::HiRes::time() + ($O{rule1_secs} // 8), 0);
-    analyze_script($cmd, {cwd => $cwd, vars => {}, budget => 400, r => $r, infile => 0}, 0);
+    analyze_script($cmd, {cwd => $cwd, vars => {}, xenv => {}, budget => 400, r => $r, infile => 0}, 0);
     $r->{refresh} = $1 if $cmd =~ /#\s*refresh:\s*(\S[^\n]{7,}?)\s*$/;
   } elsif ($tool eq 'WebFetch') {
     my $u = $ti->{url} // '';
@@ -2670,9 +2670,10 @@ sub analyze_script {
   for my $c (@$cmds) {
     my (@w, @d);
     for my $x (@{$c->{words}}) { my ($v, $dy) = resolve($x, $ctx); push @w, $v; push @d, $dy }
-    while (@w && $w[0] =~ /^([A-Za-z_]\w*)=(.*)$/s) { if ($d[0]) { delete $ctx->{vars}{$1} } else { $ctx->{vars}{$1} = $2 } shift @w; shift @d }
+    while (@w && $w[0] =~ /^([A-Za-z_]\w*)=(.*)$/s) { $ctx->{xenv}{$1} = $d[0] ? undef : $2; if ($d[0]) { delete $ctx->{vars}{$1} } else { $ctx->{vars}{$1} = $2 } shift @w; shift @d }
     next unless @w;
     exec_words(\@w, \@d, $c->{heredoc} // $c->{herestring} // stdin_file_text($c, $ctx) // pipe_text($c->{pipe}, $ctx), $ctx, $depth, $c->{pipe} ? 1 : 0);
+    $ctx->{prior} = 1 unless $w[0] =~ m{^(?:.*/)?(?:cd|pushd|popd|export|unset)$};   # a command other than these ran ahead of the ones that follow: it may have written a file one of them reads
   }
 }
 sub abspath { my ($p, $cwd) = @_; return $p if $p =~ m{^/}; return ($cwd // '.') . "/$p" }
@@ -2684,9 +2685,10 @@ sub take_opts {
 sub exec_words {
   my ($wr, $dr, $stdin, $ctx, $depth, $piped) = @_;
   my @w = @$wr; my @d = @$dr;
+  my $uns = sub { return ((grep { $_ } @d) || defined $stdin || $piped) ? 1 : 0 };   # 1 when a word of the command is built at run time or its input comes from a pipe, a here-document or a file: a listed script is then counted but never hinted as a repeat
   while (@w) {
     my $a0 = $w[0];
-    if ($a0 =~ /^([A-Za-z_]\w*)=(.*)$/s) { if ($d[0]) { delete $ctx->{vars}{$1} } else { $ctx->{vars}{$1} = $2 } shift @w; shift @d; next }
+    if ($a0 =~ /^([A-Za-z_]\w*)=(.*)$/s) { $ctx->{xenv}{$1} = $d[0] ? undef : $2; if ($d[0]) { delete $ctx->{vars}{$1} } else { $ctx->{vars}{$1} = $2 } shift @w; shift @d; next }
     if ($d[0] && ($a0 eq '' || $a0 !~ m{^[\w./+-]+$})) {
       add_possible($ctx, 'dynamic-command', 'command name built at run time: ' . head(join(' ', @w))) unless $ctx->{infile};
       return;
@@ -2697,11 +2699,11 @@ sub exec_words {
       shift @w; shift @d; take_opts(\@w, \@d, qr/^-a$/) if $b eq 'exec'; take_opts(\@w, \@d) if $b eq 'time'; next;
     }
     return if $LOCALCMD{$b};
-    if ($b eq 'export') { shift @w; shift @d; for my $i (0 .. $#w) { $ctx->{vars}{$1} = $2 if !$d[$i] && $w[$i] =~ /^([A-Za-z_]\w*)=(.*)$/s } return }
+    if ($b eq 'export') { shift @w; shift @d; for my $i (0 .. $#w) { $ctx->{xenv}{$1} = $d[$i] ? undef : $2 if $w[$i] =~ /^([A-Za-z_]\w*)=(.*)$/s } for my $i (0 .. $#w) { $ctx->{vars}{$1} = $2 if !$d[$i] && $w[$i] =~ /^([A-Za-z_]\w*)=(.*)$/s } return }
     if ($b eq 'command') { shift @w; shift @d; if (@w && $w[0] =~ /^-[pvV]+$/) { my $o = shift @w; shift @d; return if $o =~ /[vV]/ } next }
     if ($b eq 'env') { shift @w; shift @d;
       while (@w && ($w[0] =~ /^-/ || $w[0] =~ /^[A-Za-z_]\w*=/)) {
-        my $o = shift @w; shift @d;
+        my $o = shift @w; my $od = shift @d; $ctx->{xenv}{$1} = $od ? undef : $2 if $o =~ /^([A-Za-z_]\w*)=(.*)$/s;
         if ($o =~ /^(?:-S|--split-string)(?:=(.*))?$/s) { my $str = defined $1 ? $1 : (shift(@w) // ''); shift @d unless defined $1; return analyze_script(join(' ', $str, @w), $ctx, $depth + 1) }
         if ($o =~ /^-(?:u|C|P)$|^--(?:unset|chdir)$/) { shift @w; shift @d }
       } next }
@@ -2727,19 +2729,19 @@ sub exec_words {
       return;
     }
     if ($SHELL{$b}) {
-      shift @w; shift @d;
+      shift @w; shift @d; my $chk = 0;   # $chk: -n, the shell only parses the script
       while (@w && $w[0] =~ /^[-+]/) {
-        my $o = shift @w; shift @d;
+        my $o = shift @w; shift @d; $chk = 1 if $o =~ /^-[a-zA-Z]*n[a-zA-Z]*$/;
         if ($o =~ /^-[a-zA-Z]*c[a-zA-Z]*$/) { add_possible($ctx, 'dynamic-script', "$b -c with a script built at run time: " . head(join(' ', @w))) if $d[0] && !$ctx->{infile}; return analyze_script($w[0] // '', $ctx, $depth + 1) }
         if ($o =~ /^-[a-zA-Z]*s/) { return defined $stdin ? analyze_script($stdin, $ctx, $depth + 1) : ($ctx->{infile} ? undef : add_possible($ctx, 'shell-stdin', "$b reads its script from stdin")) }
         if ($o eq '-o' && @w) { shift @w; shift @d }
       }
-      return analyze_file($w[0], $ctx, $depth, 0, 'sh') if @w;
+      return analyze_file($w[0], $ctx, $depth, 0, 'sh', ($chk ? undef : [@w[1 .. $#w]]), $uns->()) if @w;
       return analyze_script($stdin, $ctx, $depth + 1) if defined $stdin;
       return $ctx->{infile} ? undef : add_possible($ctx, 'shell-stdin', "$b reads its script from stdin (a pipe)");
     }
     if ($b eq 'eval') { shift @w; shift @d; add_possible($ctx, 'dynamic-script', 'eval of text built at run time: ' . head(join(' ', @w))) if (grep { $_ } @d) && !$ctx->{infile}; return analyze_script(join(' ', @w), $ctx, $depth + 1) }
-    if ($b eq 'source' || $b eq '.') { return analyze_file($w[1], $ctx, $depth, 0, 'sh') }
+    if ($b eq 'source' || $b eq '.') { return analyze_file($w[1], $ctx, $depth, 0, 'sh', [@w[2 .. $#w]], $uns->()) }
     if ($b eq 'trap') { return analyze_script($w[1], $ctx, $depth + 1) }
     if ($b eq 'cd' || $b eq 'pushd') { my $t = $w[1]; if (defined $t && !$d[1] && $t !~ /^-/) { $ctx->{cwd} = abspath($t, $ctx->{cwd}) } return }
     if ($b eq 'git') { return git_cmd(\@w, \@d, $ctx, $depth) }
@@ -2763,11 +2765,12 @@ sub exec_words {
     if ($b =~ /^g?make$/) { return make_target(\@w, $ctx, $depth) }
     if (my $k = pkg_net($b, \@w)) { return add_item($ctx, {kind => $k, key => join(' ', @w) . ' @ ' . $ctx->{cwd}, summary => head(join(' ', @w)), nodedupe => ($k eq 'pkg-exec' ? 1 : 0)}) }
     if ($b eq 'docker' || $b eq 'podman') { my $s = $w[1] // ''; return add_item($ctx, {kind => 'docker', key => join(' ', @w), summary => head(join(' ', @w))}) if $s =~ /^(?:pull|push|login|search)$/; add_possible($ctx, 'docker', head(join(' ', @w)) . ' (may pull images)') if $s =~ /^(?:run|build|compose|buildx)$/; return }
-    if ($INTERP{$b} || $b =~ /^python\d(?:\.\d+)?$/) { return interp_cmd($b, \@w, $stdin, $ctx, $depth) }
+    if ($b eq 'perl' && @w > 4 && $w[1] eq '-e' && $w[2] =~ /\A\s*alarm\s*\(?\s*shift(?:\s+\@ARGV)?\s*\)?\s*;\s*exec\s*\(?\s*\@ARGV\s*\)?\s*;?\s*\z/) { splice(@w, 0, 4); splice(@d, 0, 4); next }   # perl -e 'alarm shift; exec @ARGV' SECONDS COMMAND: a timeout where there is no timeout command (a Mac); the command is what runs
+    if ($INTERP{$b} || $b =~ /^python\d(?:\.\d+)?$/) { return interp_cmd($b, \@w, $stdin, $ctx, $depth, $uns->()) }
     if ($a0 =~ m{/}) {
       my $f = abspath($a0, $ctx->{cwd});
       if (-l $f) { my $t = readlink($f) // ''; my $tb = basename1($t); if (length $tb && $tb ne $b && ($NETCMD{$tb} || $CLOUD{$tb} || $tb =~ /^(?:gh|git|ssh|scp|rsync)$/)) { $w[0] = $t; next } }
-      return analyze_file($a0, $ctx, $depth, 1);
+      return analyze_file($a0, $ctx, $depth, 1, undef, [@w[1 .. $#w]], $uns->());
     }
     return;
   }
@@ -2810,7 +2813,8 @@ sub pkg_net {
   return undef;
 }
 my $NET_API = qr/\b(?:urllib|urlopen|requests\.(?:get|post|put|patch|delete|head|request|Session)|import\s+requests|http\.client|httpx|aiohttp|socket\.(?:socket|create_connection)|ftplib|smtplib|paramiko|websocket|fetch\s*\(|XMLHttpRequest|require\(\s*['"](?:https?|net|tls|dgram|axios|node-fetch|undici|got|ws|request)['"]\s*\)|from\s+['"](?:https?|node:https?|net|axios|node-fetch|undici|got|ws)['"]|Net::HTTP|open-uri|URI\.open|Faraday|HTTParty|RestClient|TCPSocket|LWP::|HTTP::Tiny|IO::Socket::(?:INET|IP|SSL)|WWW::Mechanize|URLSession|NSURLSession|NSURLRequest|NSURLConnection|curl_easy|Invoke-WebRequest|Invoke-RestMethod|do shell script|open location)/;
-my $NET_CMD_IN_CODE = qr/(?:\b(?:system|exec|spawn|execSync|spawnSync|popen|run|call|check_output|check_call|Popen|execFile|execFileSync)\s*\(\s*\[?\s*['"]|qx\(|\x60)\s*(?:\/\S*\/)?(?:gh|curl|wget|ssh|scp|nc)\b|['"]git['"]\s*,\s*['"](?:fetch|clone|pull|push|ls-remote)['"]|['"](?:gh|curl|wget)['"]\s*,/;
+# dig and nslookup do nothing but ask a name server, so a script that names one as a command is noted. host is left out on purpose: it is an everyday word in code that makes no call (['host', 'port'], "host",).
+my $NET_CMD_IN_CODE = qr/(?:\b(?:system|exec|spawn|execSync|spawnSync|popen|run|call|check_output|check_call|Popen|execFile|execFileSync)\s*\(\s*\[?\s*['"]|qx\(|\x60)\s*(?:\/\S*\/)?(?:gh|curl|wget|ssh|scp|nc|dig|nslookup)\b|['"]git['"]\s*,\s*['"](?:fetch|clone|pull|push|ls-remote)['"]|['"](?:gh|curl|wget|dig|nslookup)['"]\s*,/;
 sub code_scan {
   my ($code, $what, $ctx, $extra) = @_;
   return unless defined $code;
@@ -2824,8 +2828,9 @@ my %INLINE = (python => qr/^-c$/, node => qr/^(?:-e|-p|--eval|--print)$/, ruby =
   osascript => qr/^-e$/, lua => qr/^-e$/, Rscript => qr/^-e$/, groovy => qr/^-e$/, tclsh => qr/^$/, swift => qr/^-e$/, kotlin => qr/^-e$/, deno => qr/^$/);
 my %ARGOPT = (python => qr/^-[WXQ]$/, node => qr/^(?:-r|--require|--import|--loader|-C|--conditions|--env-file|--input-type)$/, ruby => qr/^-[IrCE]$/,
   perl => qr/^-[Ix]$/, php => qr/^-[dcz]$/, osascript => qr/^-[ls]$/, lua => qr/^-l$/);
+my %SYNTAXOPT = (node => qr/^(?:-c|--check)$/, perl => qr/^-[acnpsStTuUwWXl]*c[acnpsStTuUwWXl]*$/, ruby => qr/^-c$/, php => qr/^-l$/);   # the option with which the interpreter only checks the syntax of a script and does not run it
 sub interp_cmd {
-  my ($b, $w, $stdin, $ctx, $depth) = @_;
+  my ($b, $w, $stdin, $ctx, $depth, $unsure) = @_;
   my @w = @$w; shift @w;
   (my $fam = $b) =~ s/^(?:python\d?(?:\.\d+)?|pypy\d?)$/python/; $fam = 'node' if $fam eq 'nodejs';
   if ($fam eq 'python' && grep { $_ eq '-m' } @w) {
@@ -2839,23 +2844,94 @@ sub interp_cmd {
   for (my $i = 0; $i <= $#w; $i++) {
     my $o = $w[$i];
     if ($o =~ $inl && length $o) { push @code, $w[++$i] // ''; next }
-    if ($o eq '--') { $i++; return code_scan(join("\n", @code), "$b inline code", $ctx, join(' ', @opts)) if @code; return analyze_file($w[$i], $ctx, $depth, 0, $fam) if defined $w[$i]; last }
+    if ($o eq '--') { $i++; return code_scan(join("\n", @code), "$b inline code", $ctx, join(' ', @opts)) if @code; return analyze_file($w[$i], $ctx, $depth, 0, $fam, (($SYNTAXOPT{$fam} && grep { $_ =~ $SYNTAXOPT{$fam} } @opts) ? undef : [@w[$i + 1 .. $#w]]), $unsure) if defined $w[$i]; last }
     if ($o =~ /^-/ && $o ne '-') { push @opts, $o; if ($o =~ $argo && $i < $#w) { push @opts, $w[++$i] } next }
     last if @code;
-    return analyze_file($o, $ctx, $depth, 0, $fam) if $o ne '-';
+    return analyze_file($o, $ctx, $depth, 0, $fam, (($SYNTAXOPT{$fam} && grep { $_ =~ $SYNTAXOPT{$fam} } @opts) ? undef : [@w[$i + 1 .. $#w]]), $unsure) if $o ne '-';
     last;
   }
   return code_scan(join("\n", @code), "$b inline code", $ctx, join(' ', @opts)) if @code;
   return code_scan($stdin, "$b code from stdin", $ctx, join(' ', @opts)) if defined $stdin;
   return;
 }
+# ---------- listed scripts: a run of a script named in GUARD_DIR/external-tools is an external call ----------
+# The guard can't see into a script that makes calls for you (a wrapper around dig or gh, a database client, an HTTP API), so by itself it can only suspect one (a note in the ledger).
+# The list says which scripts those are. One line each:   KIND PATH [state|content|write] [files=N,N] [env=NAME,NAME]   (a # starts a comment; PATH is absolute or starts with ~/)
+# A run of a listed script is then a real call, like gh or curl: the ledger records it, the External calls check counts it, and an exact repeat gets the repeat hint. The file sits in the
+# guard folder, so a change to it needs the same approval as any guard file. Nothing in the guard names a script: the list is the user's.
+my ($XT_DONE, @XT);
+sub xt_report {   # list lines the guard could not use go to errors.log, and the same set is not written again on the same day
+  my @m = @_; return unless @m;
+  my $mark = strftime('%Y%m%d', gmtime(now())) . ' ' . sha1_hex(join("\n", @m));
+  my $d = "$O{state}/log"; mkp($d); my $mk = "$d/external-tools-errors";
+  return if (slurp($mk, 256) // '') eq $mark;
+  if (open my $fh, '>', $mk) { print $fh $mark; close $fh }
+  note_error('external-tools list, left out: ' . clip(join('; ', @m), 600));
+}
+sub ext_tools {   # the usable lines of GUARD_DIR/external-tools, read once per process: {kind, path, class, files, env, dev, ino}. No file lists nothing; a path that is no file now (a script not written yet) is skipped without a word; a line or an option that can't be read is logged and left out
+  return @XT if $XT_DONE; $XT_DONE = 1;
+  my $t = slurp("$O{guard_dir}/external-tools", 262_144); return unless defined $t && length $t;
+  my (@err, %seen); my $n = 0;
+  for my $l (split /\n/, $t) {
+    last if ++$n > 1000 || @XT >= 200;
+    (my $c = $l) =~ s/\r\z//; $c =~ s/(?:\A|\s)#.*\z//s;
+    my ($kind, $path, @opt) = split ' ', $c; next unless defined $kind;
+    if ($kind !~ /\A[A-Za-z0-9][A-Za-z0-9._-]{0,31}\z/) { push @err, "line $n: '" . clip($kind, 40) . "' is not a kind (letters, digits, . _ -)"; next }
+    if (!defined $path || $path !~ m{\A(?:/|~/)\S+\z}) { push @err, "line $n: no path (absolute, or starting with ~/)"; next }
+    my %e = (kind => $kind, class => 'content', files => [], env => []);
+    for my $o (@opt) {
+      if ($o =~ /\A(state|content|write)\z/) { $e{class} = $1 }
+      elsif ($o =~ /\Afiles=([1-9]\d?(?:,[1-9]\d?){0,7})\z/) { my $v = $1; $e{files} = [split /,/, $v] }
+      elsif ($o =~ /\Aenv=([A-Za-z_]\w{0,63}(?:,[A-Za-z_]\w{0,63}){0,15})\z/) { my $v = $1; $e{env} = [split /,/, $v] }
+      else { push @err, "line $n: '" . clip($o, 40) . "' is not an option (state, content, write, files=N,N, env=NAME,NAME), ignored" }
+    }
+    (my $p = $path) =~ s{\A~/}{($ENV{HOME} // '') . '/'}e;
+    my @s = stat($p); next unless @s && -f _;
+    next if $seen{"$s[0]:$s[1]"}++;   # a script listed twice counts by its first line
+    push @XT, {%e, path => $p, dev => $s[0], ino => $s[1]};
+  }
+  xt_report(@err);
+  return @XT;
+}
+sub ext_match {   # the listed tool this script file is, or undef. The file is told by device and inode, so a symlink to it, another spelling of its path or another letter case finds it; a copy of it does not
+  my $f = shift; my @t = ext_tools(); return undef unless @t;
+  my @s = stat($f); return undef unless @s;
+  for my $e (@t) { return $e if $e->{dev} == $s[0] && $e->{ino} == $s[1] }
+  return undef;
+}
+sub ext_show { my $f = shift; my $h = $ENV{HOME} // ''; $h =~ s{/+\z}{}; return (length $h && index($f, "$h/") == 0) ? '~' . substr($f, length $h) : $f }   # the script as a message names it: ~/... when it is under the home folder
+sub ext_item {   # one run of a listed script: a real call (a note when the run is inside a script file, as for any call), or nothing when it only asks for usage
+  my ($e, $f, $args, $unsure, $ctx) = @_; my @a = @{ref $args eq 'ARRAY' ? $args : []};
+  return if grep { /\A(?:--help|-h|--version)\z/ } @a;   # prints usage only, as for the built-in network commands
+  my $it = {kind => $e->{kind}, summary => head(join(' ', ext_show($f), @a)), save => 0, state => ($e->{class} eq 'state' ? 1 : 0), mutation => ($e->{class} eq 'write' ? 1 : 0)};   # the output is never saved: it is not a GitHub call, and a script's output can hold anything
+  return add_item($ctx, $it) if $ctx->{infile};
+  my $nod = ($e->{class} eq 'write' || $unsure) ? 1 : 0;   # a write is counted and never hinted, as git push is; so is a run whose words or input can't be read from the command
+  my (@ka, @env); @ka = @a;
+  $nod = 1 if @{$e->{files}} && $ctx->{prior};   # a command ahead of it in the same line may write the file it reads, so the file as it is now is not what it will read
+  for my $n (@{$e->{files}}) {   # the files this run reads are told by content, not by name: the same command line on changed files is another call, and the same content under another name is the same call
+    my $w = $a[$n - 1]; next unless defined $w && length $w;
+    my $af = abspath($w, $ctx->{cwd});
+    if (!-e $af) { $ka[$n - 1] = "absent:$af" } elsif (-d _) { $ka[$n - 1] = "dir:$af" }
+    else { my $x = readable_text($af); if (defined $x) { $ka[$n - 1] = 'file:' . sha1_hex($x) } else { $nod = 1 } }   # a secret-named, binary or large file is not opened: the run can't be judged
+  }
+  for my $nm (sort @{$e->{env}}) {   # variables the run reads, told by value: a value goes into the key as a hash and nowhere else
+    if (!exists $ctx->{xenv}{$nm}) { push @env, "$nm=unset" } elsif (!defined $ctx->{xenv}{$nm}) { $nod = 1 } else { push @env, "$nm=" . sha1_hex($ctx->{xenv}{$nm}) }
+  }
+  @$it{qw(key nodedupe)} = (join(' ', 'tool', $e->{kind}, $e->{path}, @ka) . ' | ' . join(' ', @env), $nod);
+  return add_item($ctx, $it);
+}
 sub analyze_file {
-  my ($p, $ctx, $depth, $exec, $interp) = @_;
+  my ($p, $ctx, $depth, $exec, $interp, $args, $unsure) = @_;   # $args: the words after the script, or undef when the interpreter only checks its syntax (node --check, bash -n); $unsure: 1 when a word of the command is built at run time or its input is piped, so a listed script's repeat can't be judged
   return unless defined $p && length $p;
   my $f = abspath($p, $ctx->{cwd});
   return if secret_path($f);
   return unless -f $f;
   my $size = -s _;
+  if (ref $args eq 'ARRAY') {   # a run of the script (undef: the interpreter only checks its syntax): a script on the list is a call, so it is not scanned; a failure here only logs, and the file is then scanned as before
+    my $e = eval { ext_match($f) };
+    if (my $err = $@) { note_error('external-tools: ' . clip($err, 200)) }
+    elsif ($e) { return if eval { ext_item($e, $f, $args, $unsure, $ctx); 1 }; note_error('external-tools: ' . clip($@, 200)) }
+  }
   return add_possible($ctx, 'large-script', "runs $p (not scanned: " . int($size / 1024) . ' KB)') if $size > 1_048_576 && !$ctx->{infile};
   my $t = slurp($f, 1_048_576) // ''; return if $t =~ /\x00/;
   my $lang = $interp // '';

@@ -779,6 +779,129 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
     check('repeat: a marker folder that cannot be made does not turn the hint into an internal error or a block every time: the call is allowed and recorded, and errors.log says why', $rc == 0 && !denied($o) && $o =~ /recorded as #2/ && $o !~ /internal error/ && do { open(my $eh, '<', "$state/log/errors.log") or die; seek($eh, $e5, 0); local $/; my $x = <$eh>; close $eh; ($x // '') =~ /repeat hint marker: the call is allowed \(this rule is about waste, not safety\)/ }, $o);
   }
 
+  # ---- 3b. scripts listed in external-tools count as calls: the list is in the guard folder (--guard-dir here), nothing in the guard names a script ----
+  {
+    my $xd = "$t/xt"; mkdir $xd; for my $s (qw(bin gd gd0 gdbad gdhome inst work)) { mkdir "$xd/$s" }
+    my ($B, $Wk) = ("$xd/bin", "$xd/work");
+    my $put = sub { my ($p, $c, $m) = @_; open(my $fh, '>', $p) or die "$p: $!"; print $fh $c; close $fh; chmod $m, $p if $m };
+    $put->("$B/lookup.js", "// a listed script: it asks a name server\n");
+    $put->("$B/query.py", "#!/usr/bin/env python3\n", 0755);
+    $put->("$B/sync.sh", "#!/bin/sh\n", 0755);
+    $put->("$B/writer.js", "// a listed script: it changes a database\n");
+    $put->("$B/wrap.sh", "#!/bin/sh\nnode $B/lookup.js inside.example.test\n", 0755);
+    $put->("$B/digs.js", "const { spawnSync } = require('child_process');\nspawnSync(process.env.DIG || 'dig', ['example.test']);\n");
+    $put->("$B/hostcfg.js", "const keys = ['host', 'port'];\nconsole.log(keys);\n");
+    $put->("$Wk/q.json", qq({"q":"one"}\n));
+    $put->("$Wk/credentials.json", "{}\n");
+    symlink("$B/lookup.js", "$B/lk.js") or die; copy("$B/lookup.js", "$B/lookup-copy.js") or die;
+    $put->("$xd/gd/external-tools", "# the list\ndns $B/lookup.js\nnrql $B/query.py state files=1 env=WHO,MODE   # a comment after the options\nsync $B/sync.sh state\ndb $B/writer.js write\nlater $B/not-written-yet.js state\n");
+    $put->("$xd/gdhome/external-tools", "dns ~/bin/lookup.js\n");
+    my $xcl = sub {   # classify a list of commands with a guard folder: one decoded answer each
+      my ($gd, @cmds) = @_; my $in = "$t/xt-in.jsonl";
+      open(my $fh, '>', $in) or die "$in: $!"; print $fh $J->encode({idx => $_, name => 'Bash', input => {command => $cmds[$_]}, cwd => $root}), "\n" for 0 .. $#cmds; close $fh;
+      my $cl = join(' ', map { quotemeta } '/usr/bin/perl', $guard, 'classify', '--root', $root, '--state', $state, '--guard-dir', $gd) . ' < ' . quotemeta($in) . ' 2>&1';
+      my $out = qx($cl);
+      return map { my $r = eval { $J->decode($_) }; ref $r eq 'HASH' ? $r : {items => [], possible => [], err => "not JSON: $_"} } grep { /\S/ } split /\n/, $out;
+    };
+    my %C = (
+      base => "node $B/lookup.js www.example.test A", cd => "cd $B && node lookup.js www.example.test A", envp => "FOO=1 node $B/lookup.js www.example.test A", bashc => "bash -c 'node $B/lookup.js www.example.test A'",
+      time => "time node $B/lookup.js www.example.test A", tmo => "timeout 90 node $B/lookup.js www.example.test A", alarm => "perl -e 'alarm shift; exec \@ARGV' 90 node $B/lookup.js www.example.test A", perlm => "perl -Mcarp $B/lookup.js www.example.test A", alarmno => "perl -e 'print 1' 90 node $B/lookup.js www.example.test A", sudo => "sudo -n node $B/lookup.js www.example.test A", link => "node $B/lk.js www.example.test A", copy => "node $B/lookup-copy.js www.example.test A", ahead => "ls && node $B/lookup.js www.example.test A",
+      aaaa => "node $B/lookup.js www.example.test AAAA", noargs => "node $B/lookup.js",
+      help => "node $B/lookup.js --help", h => "node $B/lookup.js -h", ver => "node $B/lookup.js --version", check => "node --check $B/lookup.js x", checkc => "node -c $B/lookup.js x", bashn => "bash -n $B/sync.sh", perlc => "perl -c $B/lookup.js",
+      dyn => "node $B/lookup.js \"\$NAME\" A", sub => "node $B/lookup.js \$(echo x) A", known => "NAME=x; node $B/lookup.js \$NAME A", pipe => "echo hi | node $B/lookup.js www.example.test A", here => "node $B/lookup.js www.example.test A <<EOF\nhi\nEOF",
+      direct => "$B/sync.sh a b", bash => "bash $B/sync.sh a b", sh => "sh $B/sync.sh a b", source => "source $B/sync.sh a b", write => "node $B/writer.js plan", later => "node $B/not-written-yet.js x", wrap => "bash $B/wrap.sh",
+      q1 => "python3 $B/query.py $Wk/q.json out.json", qrel => "cd $Wk && python3 $B/query.py q.json out.json", qdot => "cd $Wk && python3 $B/query.py ./q.json out.json", qahead => "true && python3 $B/query.py $Wk/q.json out.json",
+      qgen => "echo '{}' > $Wk/q.json && python3 $B/query.py $Wk/q.json out.json", qpipe => "cat $Wk/q.json | python3 $B/query.py $Wk/q.json out.json", qsub => "(cd $Wk && python3 $B/query.py q.json out.json)",
+      qsecret => "python3 $B/query.py $Wk/credentials.json out.json", qgone => "python3 $B/query.py $Wk/gone.json out.json", qdir => "python3 $B/query.py $Wk out.json", qnone => "python3 $B/query.py",
+      ea => "WHO=zz-synthetic-value python3 $B/query.py $Wk/q.json out.json", eexp => "export WHO=zz-synthetic-value; python3 $B/query.py $Wk/q.json out.json", eenv => "env WHO=zz-synthetic-value python3 $B/query.py $Wk/q.json out.json",
+      eb => "WHO=other python3 $B/query.py $Wk/q.json out.json", eu => "python3 $B/query.py $Wk/q.json out.json", e2 => "WHO=zz-synthetic-value MODE=x python3 $B/query.py $Wk/q.json out.json", e2r => "MODE=x WHO=zz-synthetic-value python3 $B/query.py $Wk/q.json out.json",
+      eother => "OTHER=1 WHO=zz-synthetic-value python3 $B/query.py $Wk/q.json out.json", esub => "WHO=\$(cat x) python3 $B/query.py $Wk/q.json out.json", evar => "WHO=\$X python3 $B/query.py $Wk/q.json out.json", eenvsub => "env WHO=\$(cat x) python3 $B/query.py $Wk/q.json out.json",
+      pyinline => q{python3 -c "import subprocess; subprocess.run(['nslookup', 'example.test'])"}, alarmcurl => "perl -e 'alarm shift; exec \@ARGV' 90 curl https://example.test/x", digs => "node $B/digs.js", hostcfg => "node $B/hostcfg.js",
+    );
+    my @ids = sort keys %C; my %R; @R{@ids} = $xcl->("$xd/gd", map { $C{$_} } @ids);
+    my $it = sub { my $r = $R{$_[0]}; return ($r && @{$r->{items}}) ? $r->{items}[0] : undef };
+    my $key = sub { my $i = $it->($_[0]); return $i ? $i->{key} : '' };
+    my $nitems = sub { my $r = $R{$_[0]}; return $r ? scalar @{$r->{items}} : -1 };
+    my $flags = sub { my $i = $it->($_[0]) or return 'none'; return join(',', $i->{kind}, map { $i->{$_} ? $_ : () } qw(state nodedupe mutation save)) };
+    my @bad;
+    push @bad, "$_: " . $flags->($_) for grep { $nitems->($_) != 1 || $key->($_) ne $key->('base') || $it->($_)->{kind} ne 'dns' } qw(base cd envp bashc time tmo alarm sudo link ahead perlm);
+    check('listed scripts: a run of a listed script is one counted call of its kind, whichever way the command spells it (path, cd, env prefix, bash -c, time, timeout, the perl alarm timeout, sudo, a symlink to it, a command ahead) and with the same key', !@bad, join(' | ', @bad));
+    check('listed scripts: a copy of the script is not the script, a listed path that is no file yet counts nothing, and perl running other code is not the timeout idiom', $nitems->('copy') == 0 && $nitems->('later') == 0 && $nitems->('alarmno') == 0, join(' / ', map { $flags->($_) } qw(copy later alarmno)));
+    @bad = grep { $nitems->($_) != 0 } qw(help h ver check checkc bashn perlc);
+    check('listed scripts: a run that only asks for usage (--help, -h, --version) or only checks the syntax (node --check, node -c, bash -n, perl -c) is not a call', !@bad, join(' ', @bad));
+    check('listed scripts: the default class is content (24 hours), state is the short window, write is counted and never hinted and releases the state windows; the output is never saved', $flags->('base') eq 'dns' && $flags->('q1') eq 'nrql,state' && $flags->('write') eq 'db,nodedupe,mutation' && $flags->('direct') eq 'sync,state' && $flags->('bash') eq 'sync,state' && $flags->('sh') eq 'sync,state' && $flags->('source') eq 'sync,state',
+      join(' ', map { "$_=" . $flags->($_) } qw(base q1 write direct bash sh source)));
+    check('listed scripts: other words are another call (the key differs), no words at all is still a call', $key->('base') ne $key->('aaaa') && $nitems->('noargs') == 1 && $key->('noargs') ne $key->('base'), '');
+    @bad = grep { $flags->($_) ne 'dns,nodedupe' } qw(dyn sub pipe here);
+    check('listed scripts: a run whose words are built at run time or whose input is piped or a here-document is counted and never hinted', !@bad && $flags->('known') eq 'dns', join(' ', map { "$_=" . $flags->($_) } qw(dyn sub pipe here known)));
+    check('listed scripts: a command ahead of the script matters only for the files it reads: no files declared, no change; files declared, anything but cd, export or an assignment ahead of it (true, a generator, a pipe) makes the run never hinted; cd is no such command', $flags->('ahead') eq 'dns' && $flags->('qahead') eq 'nrql,state,nodedupe' && $flags->('qgen') eq 'nrql,state,nodedupe' && $flags->('qpipe') eq 'nrql,state,nodedupe' && $flags->('qrel') eq 'nrql,state' && $flags->('qsub') eq 'nrql,state',
+      join(' ', map { "$_=" . $flags->($_) } qw(ahead qahead qgen qpipe qrel qsub)));
+    check('listed scripts: a file named in files= tells the call by its content, not its name (the same file by a relative, a ./ or an absolute path is one call)', $key->('q1') eq $key->('qrel') && $key->('q1') eq $key->('qdot') && $key->('q1') ne $key->('qgone'), $key->('q1') . ' ' . $key->('qrel'));
+    check('listed scripts: a secret-named file is not opened (the run is never hinted), a file that is not there or a folder is told by its path', $flags->('qsecret') eq 'nrql,state,nodedupe' && $flags->('qgone') eq 'nrql,state' && $flags->('qdir') eq 'nrql,state' && $key->('qgone') ne $key->('qdir') && $nitems->('qnone') == 1,
+      join(' ', map { "$_=" . $flags->($_) } qw(qsecret qgone qdir qnone)));
+    $put->("$Wk/q.json", qq({"q":"two"}\n)); my @r2 = $xcl->("$xd/gd", $C{q1}, $C{qrel});
+    $put->("$Wk/q.json", qq({"q":"one"}\n)); my @r3 = $xcl->("$xd/gd", $C{q1});
+    check('listed scripts: the same command line on changed content is another call (the key changes with the file, in every spelling), and the old content is the old call again', $r2[0]{items}[0]{key} ne $key->('q1') && $r2[0]{items}[0]{key} eq $r2[1]{items}[0]{key} && $r3[0]{items}[0]{key} eq $key->('q1'), '');
+    check('listed scripts: env= names the variables whose values tell the call: a prefix, an export and env give one key; another value, no value and a second variable give others; a variable not on the list changes nothing', $key->('ea') eq $key->('eexp') && $key->('ea') eq $key->('eenv') && $key->('ea') eq $key->('eother') && $key->('ea') ne $key->('eb') && $key->('ea') ne $key->('eu') && $key->('e2') eq $key->('e2r') && $key->('e2') ne $key->('ea'),
+      join(' ', map { "$_=" . substr($key->($_), 0, 6) } qw(ea eexp eenv eother eb eu e2 e2r)));
+    @bad = grep { $flags->($_) ne 'nrql,state,nodedupe' } qw(esub evar eenvsub);
+    check('listed scripts: a declared variable that is set from a command substitution or an unknown variable makes the run never hinted', !@bad, join(' ', map { "$_=" . $flags->($_) } qw(esub evar eenvsub)));
+    check('listed scripts: a value of a declared variable is in no summary', !grep({ index($_->{summary}, 'zz-synthetic-value') >= 0 } map { @{$R{$_}{items}} } qw(ea eexp eenv e2 eother)), '');
+    check('listed scripts: a listed script that another script file runs is a note (script-calls-KIND), not a call', $nitems->('wrap') == 0 && @{$R{wrap}{possible}} == 1 && $R{wrap}{possible}[0]{kind} eq 'script-calls-dns', $J->encode($R{wrap}));
+    my %N; @N{qw(base digs hostcfg pyinline alarmcurl)} = $xcl->("$xd/gd0", @C{qw(base digs hostcfg pyinline alarmcurl)});
+    check('listed scripts: with no list nothing is counted, a script that runs dig, or code that runs nslookup, is a note, as one that runs gh or curl is (host is not a command name, so a script with the word host in a list is not), and a command run through the perl alarm timeout is read like one run through timeout',
+      !@{$N{base}{items}} && !@{$N{base}{possible}} && @{$N{alarmcurl}{items}} == 1 && $N{alarmcurl}{items}[0]{kind} eq 'curl' && @{$N{digs}{possible}} == 1 && $N{digs}{possible}[0]{kind} eq 'script-runs-network-command' && @{$N{pyinline}{possible}} == 1 && $N{pyinline}{possible}[0]{kind} eq 'script-runs-network-command' && !@{$N{hostcfg}{possible}} && !@{$N{hostcfg}{items}},
+      $J->encode(\%N));
+    { local $ENV{HOME} = $xd; my @h = $xcl->("$xd/gdhome", "node ~/bin/lookup.js x", "node $B/lookup.js x");
+      check('listed scripts: a path in the list may start with ~/, and it finds the script however the command spells it', @{$h[0]{items}} == 1 && @{$h[1]{items}} == 1 && $h[0]{items}[0]{key} eq $h[1]{items}[0]{key}, $J->encode(\@h)); }
+    $put->("$xd/gdbad/external-tools", "dns $B/lookup.js bogus files=0 env=1BAD\nbad-kind! $B/query.py\nnrql\nsync relative/path.sh\ndb $B/writer.js write # fine\ndns $B/lookup.js state\n");
+    my $elog = "$state/log/errors.log"; my $e0 = -s $elog || 0; my @bl = $xcl->("$xd/gdbad", "node $B/lookup.js x", "node $B/writer.js p"); my $e1 = -s $elog || 0; $xcl->("$xd/gdbad", "node $B/lookup.js x"); my $e2 = -s $elog || 0;
+    my $etx = ''; if (open(my $eh, '<', $elog)) { seek($eh, $e0, 0); local $/; $etx = <$eh> // ''; close $eh }
+    check('listed scripts: list lines the guard cannot use are left out and named in errors.log once (the line numbers, the words), and the usable lines still count (a script listed twice counts by its first line)',
+      @{$bl[0]{items}} == 1 && $bl[0]{items}[0]{kind} eq 'dns' && !$bl[0]{items}[0]{state} && @{$bl[1]{items}} == 1 && $bl[1]{items}[0]{kind} eq 'db' && $e1 > $e0 && $e2 == $e1
+      && $etx =~ /external-tools list, left out: .*line 1: 'bogus' is not an option.*line 1: 'files=0' is not an option.*line 1: 'env=1BAD' is not an option.*line 2: 'bad-kind!' is not a kind.*line 3: no path.*line 4: no path/s, "$e0 $e1 $e2 $etx");
+    my $ig = "$xd/inst"; copy($guard, "$ig/code-guard.pl") or die; copy("$dir/code-guard-main.pl", "$ig/code-guard-main.pl") or die; $put->("$ig/external-tools", "dns $B/lookup.js\n");
+    ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'xt-inst', tool_name => 'Bash', tool_input => {command => $C{base}}, tool_use_id => 'xt-inst-a'}, guard => "$ig/code-guard.pl");
+    check('listed scripts: with no --guard-dir the list is the external-tools file next to the launcher (the installed place), and the call is recorded', $rc == 0 && !denied($o) && $o =~ /recorded as #1 in the ledger \S*ledger\.jsonl: \S*lookup\.js www\.example\.test A\./, $o);
+
+    my $xcall = sub { my ($sid, $cmd, $tid) = @_; return $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_use_id => $tid}, args => ['--guard-dir', "$xd/gd"]) };
+    my $xpost = sub { my ($sid, $cmd, $tid, $out) = @_; return $h4->('post', $sid, {hook_event_name => 'PostToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_response => {stdout => $out // 'answer', stderr => ''}, tool_use_id => $tid}) };
+    my $xage = sub { my ($sid, $min) = @_; for my $kf (glob("$state/sessions/$sid/keys/*")) { my $j = $jfile->($kf) or next; $j->{ts} -= $min * 60; open(my $fh, '>', $kf) or die; print $fh $J->encode($j); close $fh } };
+    my ($sid, $m);
+    $sid = 'xt-1'; ($o, $rc) = $xcall->($sid, $C{base}, 'xt-1-a'); my $first = ($rc == 0 && !denied($o) && $o =~ /recorded as #1/) ? 1 : 0; $xpost->($sid, $C{base}, 'xt-1-a');
+    my @en = $notes->($sid); ($o, $rc) = $xcall->($sid, $C{base}, 'xt-1-b'); $m = $reason->($o);
+    check('listed scripts: a run is a ledger entry of its kind (a call, not a note); its output is not saved; its exact repeat gets the repeat hint once, which says the output was not saved', $first && @en == 1 && $en[0]{kind} eq 'dns' && !$en[0]{possible} && !-e "$state/sessions/$sid/out/1.txt"
+      && denied($o) && $m =~ /already ran/ && $m =~ /was not saved/ && $m !~ /may run again from/ && $m =~ /This is a hint, shown once for this call/, "$first " . scalar(@en) . " $m");
+    ($o, $rc) = $xcall->($sid, $C{base}, 'xt-1-c');
+    check('listed scripts: ... and the same run again goes through and is recorded', $rc == 0 && !denied($o) && $o =~ /recorded as #2/ && $o =~ /repeat of #1; repeat hint already given/, $o);
+    $xpost->($sid, $C{base}, 'xt-1-c'); $xage->($sid, 11);
+    ($o, $rc) = $xcall->($sid, $C{base}, 'xt-1-d');
+    check('listed scripts: a content script is still a repeat after 11 minutes (its window is 24 hours)', $rc == 0 && !denied($o) && $o =~ /recorded as #3/ && $o =~ /repeat of #/, $o);
+    $sid = 'xt-2'; ($o, $rc) = $xcall->($sid, $C{q1}, 'xt-2-a'); $first = ($rc == 0 && $o =~ /recorded as #1/) ? 1 : 0; $xpost->($sid, $C{q1}, 'xt-2-a');
+    $put->("$Wk/q.json", qq({"q":"two"}\n)); ($o, $rc) = $xcall->($sid, $C{q1}, 'xt-2-b'); my $changed = ($rc == 0 && !denied($o) && $o =~ /recorded as #2/) ? 1 : 0; $xpost->($sid, $C{q1}, 'xt-2-b');
+    ($o, $rc) = $xcall->($sid, $C{q1}, 'xt-2-c'); $m = $reason->($o); my $again = (denied($o) && $m =~ /already ran/ && $m =~ /ledger #2\b/ && $m =~ /as a state call it may run again from/) ? 1 : 0;
+    $put->("$Wk/q.json", qq({"q":"one"}\n)); ($o, $rc) = $xcall->($sid, $C{q1}, 'xt-2-d'); $m = $reason->($o); my $old = (denied($o) && $m =~ /ledger #1\b/) ? 1 : 0;
+    check('listed scripts: the same command line on a changed input file is not a repeat; the same content again is, and so is the earlier content', $first && $changed && $again && $old, "first=$first changed=$changed again=$again old=$old $m");
+    $xpost->($sid, $C{q1}, 'xt-2-e'); $xage->($sid, 11);
+    ($o, $rc) = $xcall->($sid, $C{q1}, 'xt-2-f');
+    check('listed scripts: a state script may run again after 10 minutes with no hint', $rc == 0 && !denied($o) && $o =~ /recorded as #\d+/ && $o !~ /repeat of #/, $o);
+    $sid = 'xt-3'; $xcall->($sid, $C{q1}, 'xt-3-a'); $xpost->($sid, $C{q1}, 'xt-3-a'); $xcall->($sid, $C{write}, 'xt-3-b'); $xpost->($sid, $C{write}, 'xt-3-b');
+    ($o, $rc) = $xcall->($sid, $C{q1}, 'xt-3-c'); my $after = (!denied($o) && $o =~ /recorded as #3/) ? 1 : 0;
+    ($o, $rc) = $xcall->($sid, $C{write}, 'xt-3-d'); my $w2 = (!denied($o) && $o =~ /recorded as #4/) ? 1 : 0; $xpost->($sid, $C{write}, 'xt-3-d');
+    ($o, $rc) = $xcall->($sid, $C{write}, 'xt-3-e'); my $w3 = (!denied($o) && $o =~ /recorded as #5/) ? 1 : 0;
+    $sid = 'xt-3b'; $xcall->($sid, $C{q1}, 'xt-3b-a'); $xpost->($sid, $C{q1}, 'xt-3b-a'); ($o, $rc) = $xcall->($sid, $C{q1}, 'xt-3b-b');
+    check('listed scripts: a write script is never hinted and, once it has run, releases the state windows (a state script run again is no repeat); without it the repeat is hinted', $after && $w2 && $w3 && denied($o) && $reason->($o) =~ /already ran/, "after=$after w2=$w2 w3=$w3 $o");
+    $sid = 'xt-4'; $xcall->($sid, $C{base}, 'xt-4-a'); $xpost->($sid, $C{base}, 'xt-4-a'); ($o) = $stop->($sid, 'Done.'); $m = $reason->($o);
+    my $b1 = ($blocked->($o) && $m =~ /no 'External calls:' line/ && $m =~ /\[dns\] \S*lookup\.js www\.example\.test A/ && $m !~ /heuristic/) ? 1 : 0;
+    ($o) = $stop->($sid, "Done.\nExternal calls: none"); my $b2 = $blocked->($o) ? 1 : 0;
+    $sid = 'xt-4b'; $xcall->($sid, $C{base}, 'xt-4b-a'); $xpost->($sid, $C{base}, 'xt-4b-a'); ($o) = $stop->($sid, "Done.\nExternal calls: " . $C{base});
+    check('listed scripts: the External calls check counts a run of a listed script: a reply with no line is blocked and the block lists it by kind, "none" is blocked as wrong, a reply that lists it passes', $b1 && !$b2 ? 1 : 0, "$b1 $b2");
+    $sid = 'xt-5'; $xcall->($sid, $C{wrap}, 'xt-5-a'); ($o) = $stop->($sid, 'Done.'); my @wn = $notes->($sid);
+    check('listed scripts: a listed script that another script file runs is only a note: the ledger holds it as a possible call and the report check does not count it', @wn == 1 && $wn[0]{possible} && $wn[0]{kind} eq 'script-calls-dns' && !$blocked->($o) && $o !~ /\S/, $o . ' ' . $J->encode(\@wn));
+    $sid = 'xt-6'; ($o, $rc) = $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Write', tool_input => {file_path => "$xd/gd/external-tools", content => "dns /bin/ls\n"}, tool_use_id => 'xt-6-a'}, args => ['--guard-dir', "$xd/gd"]);
+    check('listed scripts: the list sits in the guard folder, so a Write to it is refused without the approval words', denied($o) && $reason->($o) =~ /would change the code-guard folder \S*external-tools/, $o);
+  }
+
   # ---- 4A. a plain go-ahead is approval only right after a main-thread reply that ends with the approval line ----
   my $ASK = 'Reply "go" to approve this code-guard change.';
   my $swrite = sub { my ($sid, $tid, %x) = @_; return $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Write', tool_input => {file_path => "$root/.claude/settings.local.json", content => '{}'}, tool_use_id => $tid, %x}) };
