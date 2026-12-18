@@ -259,7 +259,8 @@ sub classify_call {
   if ($tool eq 'Bash' || $tool eq 'Monitor' || $tool eq 'PowerShell') {
     my $cmd = $ti->{command} // '';
     local ($R1_END, $R1_OVER) = (Time::HiRes::time() + ($O{rule1_secs} // 8), 0);
-    analyze_script($cmd, {cwd => $cwd, vars => {}, xenv => {}, budget => 400, r => $r, infile => 0}, 0);
+    my $ps = $tool eq 'PowerShell' ? 1 : 0;   # PowerShell's text is rewritten into the form the sh reader takes, and its names are read in any case
+    analyze_script($ps ? ps_text($cmd) : $cmd, {cwd => $cwd, vars => {}, xenv => {}, budget => 400, r => $r, infile => 0, ps => $ps}, 0);
     $r->{refresh} = $1 if $cmd =~ /#\s*refresh:\s*(\S[^\n]{7,}?)\s*$/;
   } elsif ($tool eq 'WebFetch') {
     my $u = $ti->{url} // '';
@@ -2614,6 +2615,13 @@ sub text_config_gate {   # PowerShell only: the plain-text check (the rules abov
   return config_gate($in, "command text $hit", 'Claude Code settings or the code-guard files');
 }
 # ---------- shell analysis ----------
+my %PS_WEB = ('invoke-webrequest' => 'Invoke-WebRequest', iwr => 'Invoke-WebRequest', 'invoke-restmethod' => 'Invoke-RestMethod', irm => 'Invoke-RestMethod');   # PowerShell's web cmdlets and their aliases, in lower case
+my %PS_PARAM = ((map { $_ => 0 } qw(usebasicparsing usedefaultcredentials disablekeepalive passthru skipcertificatecheck skipheadervalidation skiphttperrorcheck noproxy allowunencryptedauthentication
+    allowinsecureredirect preserveauthorizationonredirect preservehttpmethodonredirect resume proxyusedefaultcredentials followrellink verbose debug vb db)),
+  (map { $_ => 1 } qw(uri method custommethod body infile outfile headers contenttype useragent websession sessionvariable sv credential certificate certificatethumbprint proxy proxycredential
+    timeoutsec connectiontimeoutseconds operationtimeoutseconds maximumredirection maximumretrycount retryintervalsec transferencoding authentication token sslprotocol form httpversion
+    responseheadersvariable rhv statuscodevariable unixsocket maximumfollowrellink erroraction warningaction informationaction progressaction errorvariable warningvariable informationvariable
+    outvariable outbuffer pipelinevariable ea wa infa proga ev wv iv ov ob pv)));   # their parameters, in lower case: 1 takes a value, 0 is a switch
 my %NETCMD = map { $_ => 1 } qw(curl wget http https xh httpie curlie aria2c axel lynx links w3m elinks nc ncat netcat socat telnet ftp tftp lftp
   dig nslookup host whois ping ping6 traceroute traceroute6 mtr arping nmap networkquality networkQuality speedtest speedtest-cli iperf iperf3);
 my %CLOUD = map { $_ => 1 } qw(aws gcloud gsutil bq az kubectl helm terraform pulumi doctl flyctl fly heroku vercel netlify firebase wrangler supabase
@@ -2718,8 +2726,8 @@ sub lex {
   return (\@cmds, \@subs);
 }
 sub resolve {
-  my ($w, $ctx) = @_; my $dyn = 0;
-  $w =~ s{\x02([^\x03]*)\x03}{ my $n = $1; exists $ctx->{vars}{$n} ? $ctx->{vars}{$n} : $n eq 'HOME' ? ($ENV{HOME} // '') : $n eq 'PWD' ? $ctx->{cwd} : do { $dyn = 1; '' } }ge;
+  my ($w, $ctx) = @_; my $dyn = 0; my $ps = $ctx->{ps};   # PowerShell's variable names are read in lower case
+  $w =~ s{\x02([^\x03]*)\x03}{ my $n = $ps ? lc $1 : $1; exists $ctx->{vars}{$n} ? $ctx->{vars}{$n} : $n eq ($ps ? 'home' : 'HOME') ? ($ENV{HOME} // '') : $n eq ($ps ? 'pwd' : 'PWD') ? $ctx->{cwd} : do { $dyn = 1; '' } }ge;
   $dyn = 1 if $w =~ s/\x01[A-Z]//g;
   $w =~ s{^~(?=/|$)}{$ENV{HOME} // '~'}e;
   return ($w, $dyn);
@@ -2783,6 +2791,7 @@ sub analyze_script {
       local @{$ctx->{vars}}{@mv} = @$vals; local @{$ctx->{multi}}{@mv};
       my (@w, @d);
       for my $x (@raw) { my ($v, $dy) = resolve($x, $ctx); push @w, $v; push @d, ($dy || (@mv && $x =~ /\x02(?:$mre)\x03/)) ? 1 : 0 }   # a word that takes a loop value still counts as built at run time
+      next if $ctx->{ps} && !ps_stmt(\@raw, \@w, \@d, $ctx);   # PowerShell: an assignment, or an expression that runs nothing
       while (@w && $w[0] =~ /^([A-Za-z_]\w*)=(.*)$/s) { $ctx->{xenv}{$1} = $d[0] ? undef : $2; if ($d[0]) { delete $ctx->{vars}{$1} } else { $ctx->{vars}{$1} = $2 } shift @w; shift @d }
       next unless @w;
       $w0 //= $w[0];
@@ -2873,6 +2882,11 @@ sub exec_words {
       return;
     }
     my $b = basename1($a0);
+    if ($ctx->{ps}) {   # PowerShell: a name in any case, with its module (Microsoft.PowerShell.Utility\) or .exe
+      $b = lc $b; $b =~ s/\A.*\\//s; $b =~ s/\.exe\z//;
+      return ps_web($PS_WEB{$b}, \@w, $ctx) if $PS_WEB{$b};
+      return ps_web('Invoke-WebRequest', \@w, $ctx) if ($b eq 'curl' || $b eq 'wget') && $a0 !~ /\.exe\z/i && grep { /\A-([A-Za-z]{3,})(?::.*)?\z/s && defined ps_param($1, 1) } @w[1 .. $#w];   # Windows PowerShell's curl and wget aliases: a PowerShell parameter tells them from the programs
+    }
     if ($b eq 'function') { shift @w; shift @d; shift @w; shift @d; next }
     if ($b =~ /^(?:if|then|else|elif|fi|do|done|while|until|!|\{|\}|\[\[|time|coproc|nohup|builtin|unbuffer|chronic|noglob|exec)$/) {
       shift @w; shift @d; take_opts(\@w, \@d, qr/^-a$/) if $b eq 'exec'; take_opts(\@w, \@d) if $b eq 'time'; next;
@@ -2940,7 +2954,9 @@ sub exec_words {
       }
       return;
     }
+    if ($b =~ /\A(?:pwsh(?:-preview)?|powershell)(?:\.exe)?\z/i) { return ps_host(\@w, \@d, $stdin, $ctx, $depth, $uns->()) }
     if ($SHELL{$b}) {
+      local $ctx->{ps} = 0;   # a shell started from PowerShell reads sh
       shift @w; shift @d; my $chk = 0;   # $chk: -n, the shell only parses the script
       while (@w && $w[0] =~ /^[-+]/) {
         my $o = shift @w; shift @d; $chk = 1 if $o =~ /^-[a-zA-Z]*n[a-zA-Z]*$/;
@@ -3149,10 +3165,12 @@ sub analyze_file {
   my $lang = $interp // '';
   if (!$lang) {
     if ($t =~ /^#!\s*(\S+)(?:[ \t]+(.*))?/) { my ($i1, $rest) = ($1, $2 // ''); $lang = basename1($i1); if ($lang eq 'env') { ($lang) = grep { !/^-/ && !/=/ } split ' ', $rest; $lang //= 'sh' } }
-    else { $lang = 'sh' }
+    else { $lang = $f =~ /\.ps1\z/i ? 'ps' : 'sh' }
   }
+  $lang = 'ps' if $lang =~ /\A(?:pwsh|powershell)(?:\.exe)?\z/i;
   $lang =~ s/[\d.]+$// if $lang =~ /^(?:python|ruby|perl|node)\d/;
-  if ($SHELL{$lang} || $lang eq 'sh') { return analyze_script($t, {%$ctx, vars => {%{$ctx->{vars}}}, multi => {}, infile => 1}, $depth + 1) }
+  if ($lang eq 'ps') { return analyze_script(ps_text($t), {%$ctx, vars => {}, multi => {}, infile => 1, ps => 1}, $depth + 1) }
+  if ($SHELL{$lang} || $lang eq 'sh') { return analyze_script($t, {%$ctx, vars => {%{$ctx->{vars}}}, multi => {}, infile => 1, ps => 0}, $depth + 1) }
   return code_scan($t, "$lang script $p", $ctx);
 }
 sub url_local { my $u = shift; return $u =~ m{^(?:file://|https?://(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\])(?::\d+)?(?:/|$))}i ? 1 : 0 }
@@ -3167,6 +3185,132 @@ sub net_cmd {
   my ($deny) = ((grep { !ref $_ || $_->{hard} } @dn), @dn);   # a block (a pinned commit) wins over a hint when one command reads both
   add_item($ctx, {kind => $b, key => join(' ', $b, @a), summary => head(join(' ', $b, @a)), local_deny => $deny,
     save => ((@urls && !grep { !github_url($_) } @urls) ? 1 : 0), state => ((grep { url_state($_) } @urls) ? 1 : 0)});
+}
+sub ps_param {   # the parameter that -NAME stands for (PowerShell takes any prefix that names only one; $exact: the whole name only), or undef
+  my ($n, $exact) = @_; $n = lc $n;
+  return $n if exists $PS_PARAM{$n};
+  return undef if $exact;
+  my @m = grep { index($_, $n) == 0 } keys %PS_PARAM;
+  return @m == 1 ? $m[0] : undef;
+}
+sub ps_web {   # Invoke-WebRequest or Invoke-RestMethod ($k): the URL is -Uri or the first plain word; a call that sends data (a -Method other than GET or HEAD, -CustomMethod, -Body, -InFile or -Form) is a write
+  my ($k, $w, $ctx) = @_; my @a = @$w[1 .. $#$w];
+  my ($uri, $wr, @pos);
+  for (my $i = 0; $i < @a; $i++) {
+    if ($a[$i] =~ /\A-([A-Za-z][\w-]*)(?::(.*))?\z/s) {
+      my ($n, $v) = ($1, $2); my $p = ps_param($n);
+      next unless defined $p && $PS_PARAM{$p};   # a switch, or a name it does not know
+      $v = $a[++$i] // '' unless defined $v;
+      if ($v =~ /\A\@\{/) { my $bal = ($v =~ tr/{//) - ($v =~ tr/}//); while ($bal > 0 && $i + 1 < @a) { my $x = $a[++$i]; $bal += ($x =~ tr/{//) - ($x =~ tr/}//) } }   # a hashtable's words (-Headers @{...})
+      if ($p eq 'uri') { $uri = $v } elsif ($p eq 'method') { $wr = 1 if $v !~ /\A(?:get|head)\z/i } elsif ($p =~ /\A(?:custommethod|body|infile|form)\z/) { $wr = 1 }
+      next;
+    }
+    push @pos, $a[$i];
+  }
+  $uri //= (grep { m{\A[A-Za-z][A-Za-z0-9+.-]*://} || github_url($_) } @pos)[0] // $pos[0];   # the first plain word, or the first that is a URL
+  return if defined $uri && url_local($uri);
+  my $ok = (defined $uri && length $uri) ? 1 : 0;
+  add_item($ctx, {kind => $k, key => join(' ', $k, @a), summary => head(join(' ', $w->[0], @a)), local_deny => ($ok ? github_local_deny($uri, $wr ? {skip => 1} : undef) : undef),
+    save => ($ok && github_url($uri)) ? 1 : 0, state => ($ok && url_state($uri)) ? 1 : 0});
+}
+sub ps_decode {   # the text of a -EncodedCommand (base64 of UTF-16LE), or undef
+  my $b64 = shift; return undef unless defined $b64 && $b64 =~ m{\A[A-Za-z0-9+/]+={0,2}\z};
+  require MIME::Base64; my $raw = MIME::Base64::decode_base64($b64);
+  return undef if !length($raw) || length($raw) % 2;
+  return join('', map { ($_ >= 0xD800 && $_ <= 0xDFFF) ? '?' : chr($_) } unpack('v*', $raw));
+}
+sub ps_host {   # pwsh or powershell: the PowerShell its -Command, -EncodedCommand or -File runs (Windows PowerShell also takes the command as its first plain word, pwsh a script file)
+  my ($w, $d, $stdin, $ctx, $depth, $uns) = @_;
+  my $win = $w->[0] =~ /powershell(?:\.exe)?\z/i ? 1 : 0;
+  my $run = sub {
+    my ($t, $dy) = @_;
+    add_possible($ctx, 'dynamic-script', 'PowerShell with a script built at run time: ' . head(join(' ', @$w))) if $dy && !$ctx->{infile};
+    return analyze_script(ps_text($t), {%$ctx, ps => 1, vars => {}, xenv => {%{$ctx->{xenv} || {}}}, multi => {}}, $depth + 1);
+  };
+  for (my $i = 1; $i < @$w; $i++) {
+    my $x = $w->[$i];
+    if ($x !~ ($win ? qr{\A[-/]} : qr{\A-})) {   # the first plain word
+      return $win ? $run->(join(' ', @$w[$i .. $#$w]), (grep { $_ } @$d[$i .. $#$d]) ? 1 : 0) : analyze_file($x, $ctx, $depth, 0, 'ps', [@$w[$i + 1 .. $#$w]], $uns);
+    }
+    (my $o = lc $x) =~ s{\A(?:--?|/)}{}; my $att = $o =~ s/:.*\z//s;
+    if ($o =~ /\A(?:c|co|com|comm|comma|comman|command)\z/) {
+      my @r = @$w[$i + 1 .. $#$w]; return unless @r;
+      if (@r == 1 && $r[0] eq '-') { return defined $stdin ? $run->($stdin, 0) : ($ctx->{infile} ? undef : add_possible($ctx, 'shell-stdin', "$w->[0] reads its script from stdin")) }
+      return $run->(join(' ', @r), (grep { $_ } @$d[$i + 1 .. $#$d]) ? 1 : 0);
+    }
+    if ($o =~ /\A(?:cwa|commandwithargs)\z/) { return $run->($w->[$i + 1] // '', $d->[$i + 1]) }
+    if ($o =~ /\A(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc\w*)\z/) {
+      my $t = $d->[$i + 1] ? undef : ps_decode($w->[$i + 1]);
+      return defined $t ? $run->($t, 0) : ($ctx->{infile} ? undef : add_possible($ctx, 'dynamic-script', 'PowerShell with an encoded script the guard can not read: ' . head(join(' ', @$w))));
+    }
+    if ($o =~ /\A(?:f|fi|fil|file)\z/) { return analyze_file($w->[$i + 1], $ctx, $depth, 0, 'ps', [@$w[$i + 2 .. $#$w]], $uns) }
+    return if $o =~ /\A(?:\?|h|help)\z/ || (!$win && $o =~ /\A(?:v|ve|ver|vers|versi|versio|version)\z/);
+    $i++ if !$att && $o =~ /\A(?:v|ve\w*|ex|ep|exe\w*|inp|if|inputf\w*|o|of|ou\w*|w|wi\w*|wd|wo\w*|config\w*|cu\w*|settings\w*|ps\w*|ea|encodeda\w*)\z/;   # a parameter that takes a value
+  }
+  return;
+}
+sub ps_stmt {   # PowerShell: $name = value sets the variable when the value is one word; more words run as a command and leave the variable unknown. Any other statement that starts with a variable is an expression that runs nothing. Returns 0 when nothing is left to run
+  my ($raw, $w, $d, $ctx) = @_;
+  return 1 unless @$raw && $raw->[0] =~ /\A\x02([^\x03]*)\x03(.*)\z/s;
+  my ($n, $rest) = (lc $1, $2); my ($op, @vw, @vd);
+  if ($rest eq '' && @$raw > 1 && $raw->[1] =~ /\A(?:[-+*\/%]|\?\?)?=\z/) { $op = $raw->[1]; @vw = @$w[2 .. $#$w]; @vd = @$d[2 .. $#$d] }
+  elsif ($rest =~ /\A((?:[-+*\/%]|\?\?)?=)(.*)\z/s) { $op = $1; my $v1 = $2; my ($v, $dy) = resolve($v1, $ctx); @vw = ((length $v1 ? $v : ()), @$w[1 .. $#$w]); @vd = ((length $v1 ? $dy : ()), @$d[1 .. $#$d]) }
+  else { return 0 }
+  delete $ctx->{vars}{$n};
+  if (@vw == 1) { $ctx->{vars}{$n} = $vw[0] if $op eq '=' && !$vd[0]; return 0 }
+  return 0 unless @vw;
+  @$w = @vw; @$d = @vd; return 1;
+}
+sub ps_text {   # PowerShell text in the form the sh reader takes: its quotes, backtick escapes and literal backslashes rewritten, a script block's braces as statement breaks (a hashtable's, and braces inside a word, stay), comments dropped, $env:NAME and $scope:name as the plain name
+  my $s = shift // ''; return $s if length($s) > 262_144;   # too large to read: analyze_script says so
+  my $len = length $s; pos($s) = 0;
+  my $sq = sub { my $t = shift; $t =~ s/'/'"'"'/g; return "'$t'" };
+  my ($code, $str);
+  my $var = sub {   # at a $
+    return '${' . $1 . '}' if $s =~ /\G\$\{(?:[A-Za-z]\w*:(?!:))?([^}\n]{0,512})\}/gc;
+    return '${' . $1 . '}' if $s =~ /\G\$[A-Za-z]\w*:(?!:)([A-Za-z_]\w*)/gc;
+    $s =~ /\G\$/gc; return '$';
+  };
+  $str = sub {   # a double-quoted string, from after its opening quote; $end: the end of a here-string
+    my $end = shift; my $o = '"';
+    while (pos($s) < $len) {
+      if (defined $end ? $s =~ /\G$end/gc : $s =~ /\G"(?!")/gc) { return $o . '"' }
+      if (!defined $end && $s =~ /\G""/gc) { $o .= '\\"'; next }
+      if ($s =~ /\G\x60(.)/gcs) { my $c = $1; $o .= $c eq 'n' ? "\n" : $c eq 't' ? "\t" : $c =~ /[0abefrv]/ ? '' : $c =~ /["\\\$\x60]/ ? "\\$c" : $c; next }
+      if ($s =~ /\G\$\(/gc) { $o .= '$(' . $code->(1) . ')'; next }
+      if (substr($s, pos($s), 1) eq '$') { $o .= $var->(); next }
+      if ($s =~ /\G\\/gc) { $o .= '\\\\'; next }
+      if ($s =~ /\G"/gc) { $o .= '\\"'; next }   # a quote inside a here-string
+      $s =~ /\G([^"\x60\$\\]+|.)/gcs; $o .= $1;
+    }
+    return $o . '"';
+  };
+  $code = sub {   # code, up to the ) that closes a $( when $close is set
+    my $close = shift; my ($o, $par, $start, @br) = ('', 0, 1);   # @br: the open braces (0 a script block, 1 a hashtable, 2 a brace inside a word)
+    while (pos($s) < $len) {
+      if ($s =~ /\G<#.*?(?:#>|\z)/gcs) { $o .= ' '; $start = 1; next }
+      if ($start && $s =~ /\G#[^\n]*/gc) { next }
+      if ($s =~ /\G\x60\r?\n/gc) { $o .= ' '; $start = 1; next }   # a line continuation
+      if ($s =~ /\G\x60(.)/gcs) { $o .= "\\$1"; $start = 0; next }
+      if ($s =~ /\G\@'[ \t]*\r?\n(.*?)(?:\r?\n'\@|\z)/gcs) { $o .= $sq->($1); $start = 0; next }
+      if ($s =~ /\G\@"[ \t]*\r?\n/gc) { $o .= $str->(qr/\r?\n"\@/); $start = 0; next }
+      if ($s =~ /\G'((?:[^']|'')*)'?/gc) { (my $t = $1) =~ s/''/'/g; $o .= $sq->($t); $start = 0; next }
+      if ($s =~ /\G"/gc) { $o .= $str->(undef); $start = 0; next }
+      if ($s =~ /\G\$\(/gc) { $o .= '$(' . $code->(1) . ')'; $start = 0; next }
+      if (substr($s, pos($s), 1) eq '$') { $o .= $var->(); $start = 0; next }
+      if ($s =~ /\G\@\{/gc) { push @br, 1; $o .= '@{'; $start = 1; next }
+      if ($s =~ /\G\{/gc) { push @br, ($start ? 0 : 2); $o .= $start ? ' ; ' : '{'; next }
+      if ($s =~ /\G\}/gc) { my $h = pop(@br) // 2; $o .= $h ? '}' : ' ; '; $start = $h ? 0 : 1; next }
+      if ($s =~ /\G([;\n])/gc) { $o .= (@br && $br[-1] == 1) ? ' ' : $1; $start = 1; next }   # in a hashtable, ; and a new line part its entries
+      if ($s =~ /\G\(/gc) { $par++; $o .= '('; $start = 1; next }
+      if ($s =~ /\G\)/gc) { return $o if $close && !$par; $par-- if $par; $o .= ')'; $start = 1; next }
+      if ($s =~ /\G\\/gc) { $o .= '\\\\'; $start = 0; next }
+      if ($s =~ /\G([ \t\r|&]+)/gc) { $o .= $1; $start = 1; next }
+      $s =~ /\G([^\s'"\x60\$\@{}();\\|&#<]+|.)/gcs; $o .= $1; $start = 0;
+    }
+    return $o;
+  };
+  my $r = $code->(0); undef $code; undef $str; return $r;
 }
 my %CLONE_VAL = map { $_ => 1 } qw(-j --jobs --template --reference --reference-if-able -o --origin -b --branch --revision -u --upload-pack --depth --shallow-since --shallow-exclude --separate-git-dir --ref-format -c --config --server-option --filter --bundle-uri);   # git clone options that take their value as the next word
 sub clone_bundle_opt { my $x = shift; return ($x =~ /^--[\w-]+\z/ && length($x) >= 4 && index('--bundle-uri', $x) == 0) ? 1 : 0 }   # --bundle-uri, or a prefix of it down to --bu (git takes a long option by any prefix that names only it)

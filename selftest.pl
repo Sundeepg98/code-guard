@@ -696,10 +696,23 @@ EOD
       ['file at a branch whose local copy is behind the remote, raw URL', 'Bash', "curl -s $RAW/stale/a.txt", 'hint', 'CL show origin/stale:a.txt', 'a.txt: the working tree is checked out at that commit).'],
       ['file at a branch that only a local branch has, contents API', 'Bash', "$gh '$R/contents/a.txt?ref=local-only'", 'soft', 'CL fetch origin local-only once'],
       ['file at a branch given as heads/NAME, contents API', 'Bash', "$gh '$R/contents/a.txt?ref=heads/release'", 'hint', 'CL show origin/release:a.txt'],
+      ['file at a full SHA, Invoke-WebRequest -Uri in PowerShell', 'PowerShell', "Invoke-WebRequest -Uri $RAW/\@c3\@/a.txt -UseBasicParsing", 'deny', 'CL show @c3@:a.txt', 'never changes'],
+      ['file at a full SHA, iwr piped on in PowerShell', 'PowerShell', "iwr $RAW/\@c3\@/a.txt | Select-Object -ExpandProperty Content", 'deny', 'CL show @c3@:a.txt', 'never changes'],
+      ['commit at a SHA, Invoke-RestMethod in PowerShell', 'PowerShell', "Invoke-RestMethod $A/commits/\@c3\@", 'deny', 'CL show --stat @c3@.', 'never changes'],
+      ['commit at a SHA, irm into a variable in PowerShell', 'PowerShell', "\$c = irm $A/commits/\@c3\@; \$c.commit.message", 'deny', 'CL show --stat @c3@.'],
+      ['file at a full SHA, curl.exe in PowerShell', 'PowerShell', "curl.exe -s $RAW/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, IWR -URI in capitals in PowerShell', 'PowerShell', "IWR -URI $RAW/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, iwr with a header table before the URL in PowerShell', 'PowerShell', "iwr -Headers \@{Accept = 'text/plain'} $RAW/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, the URL in a PowerShell variable', 'PowerShell', "\$u = '$RAW/\@c3\@/a.txt'; Invoke-WebRequest \$u", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, pwsh -Command in Bash', 'Bash', "pwsh -NoProfile -Command \"iwr $RAW/\@c3\@/a.txt\"", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, powershell.exe -c in Bash', 'Bash', "powershell.exe -c 'Invoke-WebRequest -Uri $RAW/\@c3\@/a.txt'", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, pwsh -EncodedCommand in Bash', 'Bash', "pwsh -NoProfile -EncodedCommand B64LE<iwr $RAW/\@c3\@/a.txt>", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a branch, iwr in PowerShell', 'PowerShell', "iwr $RAW/release/a.txt", 'hint', 'CL show origin/release:a.txt'],
+      ['a POST with Invoke-RestMethod in PowerShell is a write', 'PowerShell', "Invoke-RestMethod -Method Post -Uri $A/git/refs -Body '{}'", 'allow'],
     );
     my ($n, $nrows, @bad) = (0, 0);
     my $reason = sub { my $o = shift; my $d = eval { $J->decode($o) }; return ref $d eq 'HASH' ? ($d->{hookSpecificOutput}{permissionDecisionReason} // $o) : $o };
-    my $run = sub { my ($sid, $tool, $text, $tid) = @_; return hook('pre', {hook_event_name => 'PreToolUse', session_id => $sid, tool_name => $tool, tool_input => ($tool eq 'Bash' ? {command => $text} : {url => $text, prompt => 'x'}), tool_use_id => $tid}) };
+    my $run = sub { my ($sid, $tool, $text, $tid) = @_; return hook('pre', {hook_event_name => 'PreToolUse', session_id => $sid, tool_name => $tool, tool_input => ($tool eq 'WebFetch' ? {url => $text, prompt => 'x'} : {command => $text}), tool_use_id => $tid}) };
     my $HINT = 'shown once per repo per session, so running the same call again sends it';   # the last sentence of every name hint
     my $fill = sub { my ($s, $cmd) = @_; $s =~ s/\@(\w+)\@/$id{$1}/g; $s =~ s/\bCL\b/$cmd ? $cl : "git -C $cl"/ge; return $s };
     my $judge = sub {   # what one call must do: allow = goes through and is recorded; deny = a block; hint = the name hint; soft = the missing-object hint. Returns '' when right
@@ -717,6 +730,7 @@ EOD
     for my $r (@rows) {
       my ($name, $tool, $text, $want, @need) = @$r; $n++; $nrows++;
       $text = $fill->($text, 1); @need = map { $fill->($_, 0) } @need;
+      $text =~ s{B64LE<([^>]*)>}{ require MIME::Base64; MIME::Base64::encode_base64(pack('v*', map { ord } split //, $1), '') }ge;   # what pwsh -EncodedCommand takes: base64 of UTF-16LE
       my $sid = "fam-$n"; ($o, $rc) = $run->($sid, $tool, $text, "$sid-a"); my $why = $judge->($want, $o, $rc, @need);
       if (!length $why && $want ne 'allow') {   # the same call again: a block stays a block; a hint is shown once, so the repeat goes through and is recorded
         ($o, $rc) = $run->($sid, $tool, $text, "$sid-b"); my $m2 = $reason->($o); my $given = $want eq 'hint' ? 'name hint already given' : 'fetch hint already given';
@@ -934,6 +948,25 @@ EOD
     push @pbad, "$cmd: $why" if length $why;
   }
   check('notes: ' . (@pk - @pbad) . ' of ' . @pk . ' package commands get the wanted decision (npm with the bare --offline is not recorded; --prefer-offline, --no-offline, --offline=false, a later --no-offline, pnpm and yarn are)', !@pbad, join(' | ', @pbad));
+  my @psw = (   # PowerShell's web cmdlets, from the PowerShell tool and from pwsh or powershell run in Bash: [name, tool, command, recorded as a call]
+    ['Invoke-WebRequest -Uri', 'PowerShell', 'Invoke-WebRequest -Uri https://example.org/data.json -UseBasicParsing', 1],
+    ['iwr piped on', 'PowerShell', 'iwr https://example.org/data.json | Select-Object -ExpandProperty Content', 1],
+    ['Invoke-RestMethod in capitals', 'PowerShell', 'INVOKE-RESTMETHOD https://example.org/data.json', 1],
+    ['irm into a variable', 'PowerShell', '$r = irm https://example.org/data.json; $r.name', 1],
+    ['curl.exe', 'PowerShell', 'curl.exe -s https://example.org/data.json', 1],
+    ['the module-qualified name', 'PowerShell', 'Microsoft.PowerShell.Utility\Invoke-WebRequest https://example.org/data.json', 1],
+    ['pwsh -Command in Bash', 'Bash', 'pwsh -NoProfile -Command "iwr https://example.org/data.json"', 1],
+    ['powershell.exe -c in Bash', 'Bash', q{powershell.exe -c 'Invoke-RestMethod -Uri https://example.org/data.json'}, 1],
+    ['a local file is not a web call', 'PowerShell', 'Get-Content data.json', 0],
+    ['a web call to this machine is not recorded', 'PowerShell', 'Invoke-WebRequest -Uri http://localhost:8080/x', 0],
+  );
+  $k = 0;
+  for my $r (@psw) {
+    my ($nm, $tool, $cmd, $want) = @$r; my $sid = 'psw-' . ++$k;
+    ($o, $rc) = $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => $tool, tool_input => {command => $cmd}, tool_use_id => "$sid-a"}); my @n = $notes->($sid);
+    my $why = $rc != 0 ? "exit $rc" : $want ? ((@n == 1 && !$n[0]{possible} && $o =~ /recorded as #1/) ? '' : "not recorded as a call: $o") : ((@n || $o =~ /\S/) ? "recorded: $o" : '');
+    check("PowerShell web call: $nm", !length $why, $why);
+  }
   ($o, $rc) = $call->('np-real', $R1, 'np-real-a');
   check('notes: a real call is recorded with its ledger number and summary, and the note has no "List it under External calls" sentence (the one nudge at the end of the turn covers that)', $rc == 0 && $o =~ /recorded as #1 in the ledger \S*ledger\.jsonl: gh pr view 1 --repo example-org\/example-repo\./ && $o !~ /List it/ && $o !~ /External calls/, $o);
   $call->('nt-rep', "python3 $root/uses-net.py", 'nt-rep-a'); $call->('nt-rep', 'eval "$CMD"', 'nt-rep-b');
