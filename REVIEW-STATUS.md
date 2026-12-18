@@ -38,7 +38,9 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 19 adds the refusal of a claude start with hooks switched off, as a class: a settings key spelled with escapes, an exported home folder, the Claude Code variables and flag that start it without hooks (setting them, not reading them), a settings env block, USERPROFILE, BASH_ENV, NODE_OPTIONS, PowerShell and wrapper forms, an unreadable settings file and the persistence forms; plus rows for the existing refusals. Lane runs: 50376764050 on batch 18, Windows 1576 passed, 0 failed, 12 skipped, its red-check failing exactly the 41 new deny rows (its Linux job failed in actions/checkout, before the self-test ran); 50369111129 on batch 16, Linux 1563 passed, 0 failed, 3 skipped, Windows 1546 passed, 0 failed, 12 skipped.
 - Batch 19 on this branch (run 50383257269): macOS 1592 passed, 0 failed, 4 skipped; Linux 1593 passed, 0 failed, 3 skipped; Windows 1576 passed, 0 failed, 12 skipped.
 - Batch 20 adds F11's code as the owner decided (only a message that asks for the change counts as approval; only a plain go after code-guard's own stop line lets Claude stop a running workflow; the kept stop sentence is masked before it is cut), and four self-test gaps: the logs' file modes, the kept stop sentence, the error log's clean-up, and a setup call that dies now fails one check instead of ending the run. Lane run 50380290805: Linux 1527 passed, 0 failed, 3 skipped; Windows 1510 passed, 0 failed, 12 skipped; the red-check failed exactly the 11 F11 cases.
+- Batch 20 on this branch (run 50386228502): macOS 1598 passed, 0 failed, 4 skipped; Linux 1599 passed, 0 failed, 3 skipped; Windows 1582 passed, 0 failed, 12 skipped.
 - Batch 21 adds the last git items: a git worktree move is judged by the folder it moves the worktree to (a move to a folder under the root is refused, in the same fail-closed class the owner kept); the repository check compares each system's managed folders by their path key; and a pin for a treeless clone, with an in-test control that must change what the clone lacks. Lane run 50386956835: Linux 1603 passed, 0 failed, 3 skipped; Windows 1586 passed, 0 failed, 12 skipped; the red-check failed exactly the 2 new deny checks.
+- Batch 22 adds the N1 wording (the docs say how Claude Code ranks the Windows policy registry keys and no longer say who can write them), the listed-scripts class (other spellings of the timeout idiom, more name lookups, a listed script run by its bare name), and doc corrections (the missing-perl message, the Git Bash recovery, the Windows root, the placeholder list and the record modes). Lane run 50389549912 on batch 20: Linux 1603 passed, 0 failed; Windows 1586 passed, 0 failed; the red-check failed exactly the four new checks. Rebased onto batch 21 with no conflict.
 
 ## How to check
 
@@ -126,8 +128,10 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - Git: all 7 gap classes closed (3 medium, 4 low): git and gh spellings, git started through other programs, gh aliases and extensions, commands whose changes can't be told beforehand, a worktree move, the managed folders by path key, and a treeless clone.
 - Turning hooks off: 7 gap classes closed (2 high, 4 medium, 1 low); every way the fresh check found to start claude with hooks switched off is refused as a class, and reading the variables involved stays allowed.
 - Self-test: 4 gap classes closed (low): the logs' file modes, the kept stop sentence, the error log's clean-up, and a setup call that dies.
+- Scripts listed in external-tools: all 3 gap classes closed (1 medium, 2 low).
+- Docs: 5 of the 6 doc gaps closed (one by batch 20's F11 docs); the last waits for the installer's new text.
 
-## Pending in this round (58 of the 77 gap classes from the fresh checks, plus 4 from the macOS review)
+## Pending in this round (50 of the 77 gap classes from the fresh checks, plus 4 from the macOS review)
 
 From 2026-12-18 each merged batch is re-checked by an agent that wrote none of its code, asking whether the fix closes the whole class of its finding or only the cases listed. These are the classes still open, counted by area and severity; each is fixed with its own cases, and the agent that found it re-runs its check before the fix is merged. Exact routes stay off this branch until their fix ships.
 
@@ -137,16 +141,16 @@ From 2026-12-18 each merged batch is re-checked by an agent that wrote none of i
 | Git commands that rewrite a settings file | 0 | 0 | 0 | P |
 | PowerShell | 0 | 2 | 2 | B |
 | GitHub reads and network calls | 0 | 1 | 9 | B |
-| Scripts listed in external-tools | 0 | 1 | 2 | E |
+| Scripts listed in external-tools | 0 | 0 | 0 | E |
 | Windows paths and the launcher | 0 | 3 | 2 | A |
 | Workflow rules | 0 | 0 | 10 | D |
 | Installer | 0 | 3 | 14 | I |
 | Session state and refusal wording | 0 | 0 | 3 | A |
 | Self-test | 0 | 0 | 0 | G |
-| Docs | 0 | 0 | 6 | E |
-| **Total** | **0** | **10** | **48** | |
+| Docs | 0 | 0 | 1 | E |
+| **Total** | **0** | **9** | **41** | |
 
-Also pending: 7 installer follow-ups from the port (lane I), and one workflow-rule question that may come to the owner.
+Also pending: 7 installer follow-ups from the port (lane I), and one workflow-rule question that may come to the owner, and one docs sentence on what follows from a root reached through a junction, which waits for the installer half of that fix.
 
 
 Code fixes, one commit each, each with self-test cases that fail before the fix and pass after it:
