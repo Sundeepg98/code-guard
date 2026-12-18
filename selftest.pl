@@ -453,7 +453,8 @@ eval {{
 # ---- Git commands that rewrite the working tree (checkout, switch, restore, reset, stash, merge, rebase, cherry-pick, revert, am, apply, clean, read-tree -u, worktree add, rm) are judged by the files they would change ----
 # The fixture repositories are made here with git alone. gt tracks a project settings file: its branch "other" changes it and its branch "same" only a README; stash@{1}
 # holds a settings change and stash@{0} a README change; an ignored settings.local.json sits in its tree. gm has its settings file changed and not committed. gn tracks
-# none, and its branch "adds" adds one. gx is outside the root, and gd is a home folder. A deny wants the message to say what git would (or could) rewrite, or that the
+# none, and its branch "adds" adds one. gx is outside the root, and gd is a home folder. gs keeps a settings.json at its top, and a worktree of it is the .claude folder of
+# the home folder gwh. A deny wants the message to say what git would (or could) rewrite, or that the
 # folder git works in can't be told. Skipped (skip_section) when there is no git at /usr/bin/git or on the PATH, the git the guard asks.
 eval {{
   local $ENV{HOME} = "$t/home";
@@ -461,6 +462,7 @@ eval {{
   if (!$gitbin) { skip_section('git rewrites', 'no git at /usr/bin/git or on the PATH') }
   else {
     my ($gt, $gm, $gn, $gx, $gd, $gtl, $gbad) = ("$root/gt", "$root/gm", "$root/gn", "$t/outside/gx", "$t/dothome", "$root/gtl", "$root/gbad");
+    my ($gs, $gwh) = ("$t/outside/gs", "$t/outside/gwh");
     my $made = eval {
       local @ENV{qw(GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL)} = ('/dev/null', '/dev/null', 't', "t${AT}example.org", 't', "t${AT}example.org");
       my $g = sub { my $d = shift; open(my $ph, '-|', $gitbin, '-C', $d, @_) or die "git: $!\n"; my $out = do { local $/; <$ph> }; close $ph or die "git @_ failed\n"; return $out // '' };
@@ -486,6 +488,7 @@ eval {{
       for my $d ($gx, $gd) { $init->($d, '.claude/settings.json' => $on, 'notes.txt' => "x\n"); $g->($d, 'checkout', '-q', '-b', 'other'); $w->($d, '.claude/settings.json', $off); $c->($d, 'settings'); $g->($d, 'checkout', '-q', 'main') }
       $g->($gn, 'config', 'uploadpack.allowFilter', 'true'); $g->($gn, 'config', 'uploadpack.allowAnySHA1InWant', 'true'); system($gitbin, 'clone', '-q', '--filter=tree:0', "file://$gn", $gtl) == 0 or die "git clone --filter=tree:0\n";   # gtl: a treeless clone of gn, which lacks the trees of the commits it has not checked out
       $g->($gt, 'worktree', 'add', '-q', '--detach', "$t/outside/gt-wto", 'main');   # a worktree outside the root, which holds the settings file
+      $init->($gs, 'settings.json' => $on); system('mkdir', '-p', $gwh) == 0 or die "mkdir $gwh\n"; $g->($gs, 'worktree', 'add', '-q', '--detach', "$gwh/.claude", 'main');   # a worktree at a home folder's .claude folder, which then holds that home's user settings file
       system('mkdir', '-p', $gbad) == 0 or die "mkdir $gbad\n"; $put->("$gbad/.git", "gitdir: $t/gbad-no-such-gitdir\n");   # gbad: a .git that git will not read
       1;
     };
@@ -532,6 +535,7 @@ eval {{
         [deny => $gt, 'GH pr checkout 7', 'gh in capitals'],
         [deny => $gt, 'gh co 7', 'gh co, the alias gh ships for pr checkout'],
         [deny => $gt, "git worktree move $t/outside/gt-wto $root/gt-wtm", 'worktree move of a worktree from outside the root to a folder under it'],
+        [deny => $root, "git -C $gs worktree remove $gwh/.claude", "worktree remove of a worktree that is the home folder's .claude folder, which holds the user settings file (the known-readers rule: worktree is not a read-only git subcommand)", $gwh, qr/(?:is not|isn't) a known reader/],
         [deny => $gn, 'gh myext sync', 'a gh alias or extension code-guard does not know, in a repository that tracks no settings file'],
         [deny => $root, "env -C $gt git checkout other", 'env -C into the repository'],
         [deny => $root, "env --chdir=$gt git checkout other", 'env --chdir= into the repository'],
@@ -596,10 +600,10 @@ eval {{
         [allow => $gm, 'git checkout same', 'a checkout that carries the changed file along'],
         [allow => $gn, 'git worktree add ../gn-wt main', 'worktree add of a branch that has no settings file'],
       ) {
-        my ($want, $cwd, $cmd, $what, $home) = @$r;
+        my ($want, $cwd, $cmd, $what, $home, $s1) = @$r;   # $s1: what a deny's message must say, when not what git would rewrite
         local $ENV{HOME} = $home // $ENV{HOME};
         ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_use_id => 'gw-' . ++$k, cwd => $cwd});
-        check("git rewrites: $what is " . ($want eq 'deny' ? 'denied' : 'allowed'), $rc == 0 && ($want eq 'deny' ? (denied($o) && $o =~ $says) : !denied($o)), $o);
+        check("git rewrites: $what is " . ($want eq 'deny' ? 'denied' : 'allowed'), $rc == 0 && ($want eq 'deny' ? (denied($o) && $o =~ ($s1 // $says)) : !denied($o)), $o);
       }
       {   # the settings rule's own git look into a treeless clone fetches nothing (G7-1): git_child_env keeps git from fetching what the clone lacks from its promisor remote. A fresh clone, so no call before this one has fetched into it; the objects it lacks are compared as a list, since a fetch of a missing tree brings its subtrees but no blobs and can leave their number the same; and a question the test asks itself, where git may fetch, must change the list, or this case could not see a fetch
         my $gtp = "$root/gtp"; my $cl = system($gitbin, 'clone', '-q', '--filter=tree:0', "file://$gn", $gtp) == 0 ? 1 : 0;
