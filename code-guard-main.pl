@@ -2656,6 +2656,7 @@ sub cfg_names_word {   # [why, what] when one word of a command names a protecte
 }
 sub cfg_one {   # one expanded word: [why, what] when it names a protected path (or the folder that holds a settings file)
   my ($w, $cw, $lit) = @_; return undef unless defined $w && length $w;
+  cfg_tick();   # a path to look up is a unit of work, as a word is: a word with many values costs one each
   my $e = cfg_expand($w);
   if ($e =~ /[\$\x60]/) {   # a variable or substitution we could not resolve: judge by the literal tail, and with each unresolved span as a wildcard
     my $l = fc(cg_path_walk($e) // $e);   # on windows a \ separates, so the tail rules below see /
@@ -2840,15 +2841,20 @@ sub cfg_drop_subs {   # the word without its live $( ) and backtick spans (their
     $o .= $c; $i++;
   }
   return $o;
-}my %CFG_B;   # work limits for one command: characters lexed, command substitutions followed, and time
+}
+my %CFG_B;   # limits for one command's known-readers pass: characters lexed, code bodies followed, and work (words looked at and paths looked up), with the clock as a fail-safe only
 sub cfg_with_vars {   # the text followed by the values of every variable it mentions, so a path that reaches the code through $NAME (eval "prog $P", python3 -c "open('$P')") is seen
   my ($t, $vars) = @_; return $t unless defined $t && $t =~ /\$/ && $vars && %$vars;
   my (%seen, @extra);
   while ($t =~ /\$(?:\{([A-Za-z_]\w*)[^}]*\}|([A-Za-z_]\w*))/g) { my $n = $1 // $2; next if $seen{$n}++; push @extra, @{$vars->{$n}} if $vars->{$n} }
   return @extra ? $t . ' ' . join(' ', @extra[0 .. ($#extra > 40 ? 40 : $#extra)]) : $t;
 }
-sub cfg_budget_start { %CFG_B = (chars => 1_500_000, subs => 400, n => 0, t_end => Time::HiRes::time() + 2.5) }
-sub cfg_tick { die "known-readers pass over its time limit\n" if ++$CFG_B{n} % 64 == 0 && Time::HiRes::time() > ($CFG_B{t_end} // 9e18) }
+sub cfg_budget_start { %CFG_B = (chars => 1_500_000, subs => 400, work => 10_000, secs => 15, n => 0); $CFG_B{t_end} = Time::HiRes::time() + $CFG_B{secs} }
+sub cfg_tick {   # one unit of work, a word looked at or a path looked up: past the work limit the pass stops, so a command gets the same answer on a busy machine as on an idle one; the clock is read every 64 units, a fail-safe for a slow disk, far above what the work limit takes
+  return unless defined $CFG_B{work};   # outside the known-readers pass nothing is counted
+  die "known-readers pass over its work limit: more than $CFG_B{work} words and paths to look at\n" if ++$CFG_B{n} > $CFG_B{work};
+  die "known-readers pass over its time limit: more than $CFG_B{secs} seconds\n" if $CFG_B{n} % 64 == 0 && Time::HiRes::time() > $CFG_B{t_end};
+}
 my %CFG_BULK = map { $_ => 1 } qw(tar bsdtar gtar unzip ditto rsync patch);
 sub cfg_bulk_dest {   # [why, folder] when a bulk copy or extract command puts its files in a folder that holds settings, the code-guard folder or a managed folder, or a folder above one (an archive or a copy of a folder could carry a settings file); folders it only reads from do not count
   my ($b, $a, $cw, $vars) = @_; my @a = @{$a || []}; my (@dest, $extract);
@@ -3110,7 +3116,7 @@ sub bash_config_gate {   # D2 for Bash and Monitor: writes to settings files or 
   $cmd =~ tr/\0//d;   # a NUL byte cannot reach a program argument; dropping it keeps '~/.cla<NUL>ude/settings.json' protected and keeps Perl from warning about NUL in a path
   if (length($cmd) > 262_144) { my $c2 = $cmd =~ /\.claude\/projects/i ? cfg_strip_projects($cmd) : $cmd; return config_gate($in, 'a command longer than 256 KB', 'Claude Code settings or the code-guard files (too long to check)') if $c2 =~ /\.claude\/settings|disableAllHooks|CLAUDE_CONFIG_DIR|code-guard/ }
   my $cwd = $in->{cwd}; $cwd = '/' unless defined $cwd && !ref $cwd && length $cwd;
-  %CFG_FLAG = (); %CFG_LINKS = (); %PT_STATC = (); %CFG_LIVE = (); $CFG_UNKCWD = 0; $CFG_GDIRTY = 0; $CFG_GITEND = undef; $CFG_DOTS = ($cmd =~ /g_*l_*o_*b_*d_*o_*t_*s|d_*o_*t_*g_*l_*o_*b|\((?:#q)?[A-Za-z.^\/=@*+<>0-9-]*D[A-Za-z.^\/=@*+<>0-9-]*\)/i) ? 1 : 0;
+  %CFG_FLAG = (); %CFG_B = (); %CFG_LINKS = (); %PT_STATC = (); %CFG_LIVE = (); $CFG_UNKCWD = 0; $CFG_GDIRTY = 0; $CFG_GITEND = undef; $CFG_DOTS = ($cmd =~ /g_*l_*o_*b_*d_*o_*t_*s|d_*o_*t_*g_*l_*o_*b|\((?:#q)?[A-Za-z.^\/=@*+<>0-9-]*D[A-Za-z.^\/=@*+<>0-9-]*\)/i) ? 1 : 0;
   my ($h) = cfg_hits($cmd, $cwd);
   if (!$h) {
     %CFG_RPC = (); delete $CFG_FLAG{nsub};   # each pass counts the substitutions it follows on its own, so the limit of 300 holds per pass (the two passes together tripped it at 151)

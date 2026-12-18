@@ -376,7 +376,9 @@ substitution (`X=$(echo path) prog`), a `$(...)` or here-string that prints one,
 `settings.json` by its bare name, by a listing of the folder or by a pattern. When the guard hits
 a limit while reading a line (more than 300 command substitutions, more than 2048 values for one
 word, a `$(...)` longer than 20000 characters, more than 5000 different `.claude` names in the
-text, more than 300 relative or wildcard path literals in inline code) and the text is not
+text, more than 300 relative or wildcard path literals in inline code, more than 10000 words and
+paths for the second check to look at, which gives the same answer on a busy machine as on an
+idle one, or 15 seconds spent on that check, a fail-safe for a slow disk) and the text is not
 clearly innocent, the command counts as a change: it fails closed.
 
 The deny message for case 2 says the command runs code the guard can't inspect or isn't a known
@@ -520,7 +522,8 @@ one is logged as "settings/guard change allowed".
   prove they only read; use cat, jq or grep), text in inline code that names `.claude` and
   settings as prose, a shell function you define on the line, a variable reused for something
   else, an unresolved variable next to `code-guard`, a line with more than 300 command
-  substitutions or a word with more than 2048 values, and `perl ~/.claude/code-guard/selftest.pl`
+  substitutions, a word with more than 2048 values or a line with more than 10000 words and paths
+  to look at, and `perl ~/.claude/code-guard/selftest.pl`
   (it runs only after a message that mentions code-guard). Only managed settings (last section)
   close the routes above.
 

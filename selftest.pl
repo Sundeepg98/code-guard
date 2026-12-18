@@ -372,6 +372,32 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   check('known readers: the same command passes after a message that names settings or hooks, and the log says why', $rc == 0 && !denied($o) && $logged, $o);
   hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn'});
 }
+# ---- The known-readers check stops at an amount of work, not at a time, so a command gets the same answer on a busy machine as on an idle one. A child loads the guard and moves the clock that check reads, only while it runs ----
+{
+  my $h = "$t/home"; local $ENV{HOME} = $h;
+  my $drv = "$t/kr-clock-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
+  print $fh <<'EOD'; close $fh;
+use strict; use warnings; use JSON::PP (); use Time::HiRes ();
+my ($dir, $root, $state, $tp, $jump, $n, $tid) = @ARGV;
+do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
+our ($in, $base, $calls) = (0, 0, 0);
+{ no warnings;
+  my $real = \&Time::HiRes::time; my $orig = \&CodeGuard::cfg_opaque;
+  *Time::HiRes::time = sub { return $real->() unless $in; return $base + ($calls++ ? $jump : 0) };   # in the check, its first reading is the real time and every later one is $jump seconds on
+  *CodeGuard::cfg_opaque = sub { local $in = $in + 1; ($base, $calls) = ($real->(), 0) if $in == 1; return $orig->(@_) };
+}
+CodeGuard::run('pre', JSON::PP->new->encode({hook_event_name => 'PreToolUse', session_id => 'selftest', transcript_path => $tp, cwd => $root, permission_mode => 'default', tool_name => 'Bash', tool_input => {command => 'ls ' . join(' ', map { "~/kr$_" } 1 .. $n)}, tool_use_id => $tid}), {root => $root, state => $state});
+print "\ndriver done\n";
+EOD
+  my $gd = Cwd::abs_path($dir) // $dir;
+  my $kr = sub { my ($jump, $n, $tid) = @_; return scalar qx(/usr/bin/perl \Q$drv\E \Q$gd\E \Q$root\E \Q$state\E \Q$t/t.jsonl\E $jump $n $tid 2>&1) };
+  my $out = $kr->(5, 100, 'kc-1');
+  check('known readers, work not time: a pass that the clock says took 5 s (a busy machine) still finishes: a command of 100 home paths is allowed', $out =~ /driver done/ && !denied($out), $out);
+  $out = $kr->(0, 10500, 'kc-2');
+  check('known readers, work not time: ... and a command of 10500 home paths goes over the work limit with the clock standing still, so on any machine: denied, and the deny says the guard could not finish checking it, and why', denied($out) && $out =~ /could not finish checking this Bash \(it went over its work limit: more than 10000 words and paths to look at\)/, substr($out, 0, 600));
+  $out = $kr->(16, 100, 'kc-3');
+  check('known readers, work not time: ... and a pass that the clock says took 16 s stops all the same (the fail-safe for a slow disk): denied, and the deny names the time limit', denied($out) && $out =~ /could not finish checking this Bash \(it went over its time limit: more than 15 seconds\)/, $out);
+}
 # ---- The installer rule: install.sh, uninstall.sh and merge-settings.py of a code-guard folder, with and without --dry-run ----
 {
   my $h = "$t/home"; mkdir $h; mkdir "$h/.claude";
