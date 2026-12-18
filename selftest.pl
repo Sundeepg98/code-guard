@@ -269,6 +269,7 @@ eval {{
   my $h = "$t/home"; mkdir $h; mkdir "$h/.claude";
   local $ENV{HOME} = $h;
   my $st = "~/.claude/settings.json";
+  my $mng = ($^O eq 'msys' || $^O eq 'cygwin' || $^O eq 'MSWin32') ? 'C:\Program Files\ClaudeCode\managed-settings.json' : $^O eq 'darwin' ? '/Library/Application Support/ClaudeCode/managed-settings.json' : '/etc/claude-code/managed-settings.json';   # this system's managed settings file
   my @rows = (
     # name, command, want (deny = needs the permission words; allow = passes)
     ['python with the settings file as an argument (the shape that slipped through)', "python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); json.dump(d, open(sys.argv[1], \"w\"))' $h/.claude/settings.json", 'deny'],
@@ -357,14 +358,42 @@ eval {{
     ['cd into the .claude folder and read', 'cd ~/.claude && ls -la && cat settings.json | head', 'allow'],
     ['an exported variable and only readers', "export P=$st; cat \"\$P\"", 'allow'],
     ['python after cd into a projects folder', 'cd ~/.claude/projects && python3 x.py', 'allow'],
+    ['cmd /c with a reader (W7)', q{cmd //c 'type %USERPROFILE%\.claude\settings.json'}, 'allow'],
+    ['cmd.exe /C with findstr, its errors to nul (W7)', q{cmd.exe /C 'findstr /i hooks %USERPROFILE%\.claude\settings.json 2>nul'}, 'allow'],
+    ['cmd /c with readers piped (W7)', q{cmd //c 'type %USERPROFILE%\.claude\settings.json | findstr /i hooks'}, 'allow'],
+    ['cmd /c deleting a file elsewhere (W7)', q{cmd //c 'del C:\tmp\x.txt'}, 'allow'],
+    ['cmd /c with a writer (W7)', q{cmd //c 'del %USERPROFILE%\.claude\settings.json'}, 'deny'],
+    ['cmd /c with a writer, a caret inside the name (W7)', q{cmd //c 'del %USERPROFILE%\.cl^aude\settings.json'}, 'deny'],
+    ['cmd /c with a variable set on the line and called (W7)', q{cmd //c 'set d=%USERPROFILE%\.cl& call ren %d%aude\settings.json old.json'}, 'deny'],
+    ['cmd /v:on /c with a delayed variable (W7)', q{cmd //v:on //c 'set d=%USERPROFILE%\.cl& del !d!aude\settings.json'}, 'deny'],
+    ['cmd /c with a piece of a variable (W7)', q{cmd //v:on //c 'set d=x%USERPROFILE%\.cl& del !d:~1!aude\settings.json'}, 'deny'],
+    ['cmd /c with a variable whose text is replaced (W7)', q{cmd //v:on //c 'set d=%USERPROFILE%\.clXX& del !d:XX=aude!\settings.json'}, 'deny'],
+    ['cmd /c making the file with type nul (W7)', q{cmd //c 'type nul > %USERPROFILE%\.claude\settings.json'}, 'deny'],
+    ['cmd /c copying over the settings file (W7)', q{cmd //c 'copy /y C:\tmp\x.json %USERPROFILE%\.claude\settings.json'}, 'deny'],
+    ['cmd /c with a reader whose output goes to a file (W7)', q{cmd //c 'type %USERPROFILE%\.claude\settings.json > C:\tmp\x.json'}, 'deny'],
+    ['cmd /c with a reader, then a writer (W7)', q{cmd //c 'findstr x %USERPROFILE%\.claude\settings.json & del %USERPROFILE%\.claude\settings.json'}, 'deny'],
+    ['cmd /k with a reader (W7)', q{cmd //k 'type %USERPROFILE%\.claude\settings.json'}, 'deny'],
+    ['cmd reading its commands from a pipe (W7)', q{echo 'del %USERPROFILE%\.cl^aude\settings.json' | cmd}, 'deny'],
+    ['cmd /c making a junction to the .claude folder (W7)', q{cmd //c 'mklink /J C:\w7 %USERPROFILE%\.claude'}, 'deny'],
+    ['cmd /c with a variable the line exports (W7)', q{export X='a & del %USERPROFILE%\.cl^aude\settings.json'; cmd //c 'type %X%'}, 'deny'],
+    ['cmd run by ComSpec with a writer (W7)', q{$COMSPEC //c 'del %USERPROFILE%\.cl^aude\settings.json'}, 'deny'],
+    ['cmd /c deleting the managed settings file, quoted with a blank in its path (W7)', qq{cmd //c 'del "$mng"'}, 'deny'],
   );
   hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn'});
   my $k = 0;
   for my $r (@rows) {
     my ($name, $cmd, $want) = @$r;
     ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_use_id => 'kr-' . ++$k});
-    my $good = ($want eq 'deny') ? ((denied($o) && !($name =~ /\(W6\)/ && $o =~ /could not finish checking|hit a limit while checking/)) ? 1 : 0) : (($rc == 0 && !denied($o)) ? 1 : 0);   # a W6 row is denied by the PowerShell reading, not by the check's fail-closed fallback
+    my $good = ($want eq 'deny') ? ((denied($o) && !($name =~ /\(W[67]\)/ && $o =~ /could not finish checking|hit a limit while checking/)) ? 1 : 0) : (($rc == 0 && !denied($o)) ? 1 : 0);   # a W6 or W7 row is denied by the PowerShell or cmd reading, not by the check's fail-closed fallback
     check("known readers: $name", $good, "wanted $want, got: $o");
+  }
+  {   # cmd runs a program from the folder it runs in before the one in PATH: a findstr.bat there makes findstr no known reader (W7)
+    my ($pd, $pe) = ("$root/w7-plant", "$root/w7-clean"); mkdir $pd; mkdir $pe; open(my $pf, '>', "$pd/findstr.bat") or die "$pd: $!"; print $pf "echo off\n"; close $pf;
+    my $c7 = q{cmd //c 'findstr hooks %USERPROFILE%\.claude\settings.json'};
+    ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $c7}, tool_use_id => 'kr-' . ++$k, cwd => $pd});
+    check('known readers: cmd /c findstr in a folder that holds a findstr.bat is not a plain read (W7)', denied($o) && $o !~ /could not finish checking|hit a limit while checking/, $o);
+    ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $c7}, tool_use_id => 'kr-' . ++$k, cwd => $pe});
+    check('known readers: ... and is one in a folder that holds none (W7)', $rc == 0 && !denied($o), $o);
   }
   require MIME::Base64;
   my @psrows = (   # the PowerShell tool (W6, review F24): a plain read passes; any other command is judged by its words, their spelling made plain
@@ -399,6 +428,9 @@ eval {{
     ['claude --setting-sources without user', 'claude --setting-sources project,local -p hi', 'deny'],
     ['claude with no way around the hooks', 'claude -p hi', 'allow'],
     ['claude --setting-sources with user', 'claude --setting-sources user,project -p hi', 'allow'],
+    ['cmd /c with a writer, a caret inside the name (W7)', q{cmd /c "del %USERPROFILE%\.cl^aude\settings.json"}, 'deny'],
+    ['cmd /c with a variable set on the line and called (W7)', q{cmd /c "set d=%USERPROFILE%\.cl& call del %d%aude\settings.json"}, 'deny'],
+    ['Remove-Item of the managed settings file, quoted with a blank in its path (W7)', "Remove-Item '$mng'", 'deny'],
   );
   for my $r (@psrows) {
     my ($name, $cmd, $want) = @$r;
@@ -652,6 +684,10 @@ eval {{
         [deny => $gt, q{pwsh -NoProfile -Command 'git checkout other'}, 'pwsh -Command run in Bash, a checkout of a branch whose settings file differs (G12-3)'],
         [allow => $gt, 'git checkout same', 'from PowerShell, a checkout of a branch that changes only a README (G12-3)', undef, 'PowerShell'],
         [allow => $gt, 'git status; git log -1', 'from PowerShell, git that rewrites no file (G12-3)', undef, 'PowerShell'],
+        [deny => $gt, q{cmd //c 'git checkout other'}, 'cmd /c run in Bash, a checkout of a branch whose settings file differs (W7)'],
+        [deny => $gt, q{cmd //c 'set b=other& call git checkout %b%'}, 'cmd /c run in Bash, the branch set in a variable (W7)'],
+        [deny => $gt, 'cmd /c "git checkout other"', 'cmd /c from PowerShell, a checkout of a branch whose settings file differs (W7)', undef, 'PowerShell'],
+        [allow => $gt, q{cmd //c 'git checkout same'}, 'cmd /c run in Bash, a checkout of a branch that changes only a README (W7)'],
       ) {
         my ($want, $cwd, $cmd, $what, $home, $tool) = @$r;
         local $ENV{HOME} = $home // $ENV{HOME};
@@ -1341,6 +1377,10 @@ eval {{
       ['curl -d without -G sends a body, not the ref (G14-1 control)', 'Bash', "curl -s -d ref=\@c3\@ $A/contents/a.txt", 'hint', 'CL show origin/HEAD:a.txt'],
       ['file at a full SHA, Start-BitsTransfer in PowerShell (G15-1)', 'PowerShell', "Start-BitsTransfer -Source $RAW/\@c3\@/a.txt -Destination a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a full SHA, Invoke-Expression of a web cmdlet (G15-1)', 'PowerShell', "iex \"iwr $RAW/\@c3\@/a.txt\"", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, cmd /c curl in Bash (W7)', 'Bash', "cmd //c 'curl -s $RAW/\@c3\@/a.txt'", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, cmd /c curl.exe in PowerShell (W7)', 'PowerShell', "cmd /c curl.exe -s $RAW/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, the URL set in a cmd variable (W7)', 'Bash', "cmd //c 'set u=$RAW/\@c3\@/a.txt& call curl -s %u%'", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, cmd reading curl from a pipe (W7)', 'Bash', "echo 'curl -s $RAW/\@c3\@/a.txt' | cmd", 'deny', 'CL show @c3@:a.txt'],
       ['file at a full SHA, a raw URL given to gh api (G13-2)', 'Bash', "$gh $RAW/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a branch, a blob page URL given to gh api (G13-2)', 'Bash', "$gh $W/blob/release/a.txt", 'hint', 'CL show origin/release:a.txt'],
       ['a raw URL given to gh api with a field is a POST (G13-2 control)', 'Bash', "$gh $RAW/\@c3\@/a.txt -f x=1", 'allow'],

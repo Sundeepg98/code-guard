@@ -284,7 +284,7 @@ Two decisions stay yours, through your own messages:
 
 ## Counting your own scripts
 
-The guard counts a network command when a command line names it (`gh`, `curl`, `dig` and the like). In PowerShell (the PowerShell tool, and `pwsh` or `powershell` run with `-Command`, `-EncodedCommand` or `-File`), `Invoke-WebRequest`, `Invoke-RestMethod` and their aliases `iwr` and `irm` count too, in any case, with the URL from `-Uri` or the first plain word (a splatted table, `@p` after `$p = @{Uri = ...}`, gives its keys as parameters), and rule 1 judges their GitHub URLs as it does curl's; `curl` and `wget` count as `Invoke-WebRequest` when they carry a PowerShell parameter (Windows PowerShell's aliases), and `curl.exe` counts as curl. `Start-BitsTransfer` counts as a web read of its `-Source` (a write with `-TransferType Upload`), and `Invoke-Expression` (`iex`) is read as the PowerShell it runs when its text is written out, or is a possible-call note when the text is built at run time. PowerShell that reaches the network another way (the .NET network classes such as `Net.WebClient` and `HttpClient`, a COM HTTP object, the other BITS cmdlets, remoting, `Test-NetConnection` and the like) is a possible-call note, as `python -c` network code is. A script of yours that runs one, or reaches a database or an API on its own, is only a possible-call note, which no check counts. To count its runs as real calls (a ledger entry, a line in the "External calls:" block, the repeat hint), list it in the file `external-tools` in the guard folder (`~/.claude/code-guard/external-tools`, or the folder given by `--guard-dir`). The file is yours: it is not in the package, `install.sh` never replaces it and `uninstall.sh --purge` removes it with the folder. Changing it needs the approval any guard file needs ("Settings and guard files"). With no file the list does nothing; the `dig` and `nslookup` notes and the `perl -e 'alarm shift; exec @ARGV' SECONDS` reading described below apply either way. The file is read by each hook, so a change applies from the next call.
+The guard counts a network command when a command line names it (`gh`, `curl`, `dig` and the like). In PowerShell (the PowerShell tool, and `pwsh` or `powershell` run with `-Command`, `-EncodedCommand` or `-File`), `Invoke-WebRequest`, `Invoke-RestMethod` and their aliases `iwr` and `irm` count too, in any case, with the URL from `-Uri` or the first plain word (a splatted table, `@p` after `$p = @{Uri = ...}`, gives its keys as parameters), and rule 1 judges their GitHub URLs as it does curl's; `curl` and `wget` count as `Invoke-WebRequest` when they carry a PowerShell parameter (Windows PowerShell's aliases), and `curl.exe` counts as curl. `Start-BitsTransfer` counts as a web read of its `-Source` (a write with `-TransferType Upload`), and `Invoke-Expression` (`iex`) is read as the PowerShell it runs when its text is written out, or is a possible-call note when the text is built at run time. PowerShell that reaches the network another way (the .NET network classes such as `Net.WebClient` and `HttpClient`, a COM HTTP object, the other BITS cmdlets, remoting, `Test-NetConnection` and the like) is a possible-call note, as `python -c` network code is. The command that `cmd` runs with `/c`, `/r` or `/k` (Git Bash's `//c` too), or reads from standard input, is read as a command line of its own once its `^` escapes are undone and a variable set on the line (`set NAME=value`) is put in, so `cmd /c curl ...` counts as curl does. cmd's own `if` and `for` forms are not read as cmd, so a call inside one may be only a possible-call note. A script of yours that runs one, or reaches a database or an API on its own, is only a possible-call note, which no check counts. To count its runs as real calls (a ledger entry, a line in the "External calls:" block, the repeat hint), list it in the file `external-tools` in the guard folder (`~/.claude/code-guard/external-tools`, or the folder given by `--guard-dir`). The file is yours: it is not in the package, `install.sh` never replaces it and `uninstall.sh --purge` removes it with the folder. Changing it needs the approval any guard file needs ("Settings and guard files"). With no file the list does nothing; the `dig` and `nslookup` notes and the `perl -e 'alarm shift; exec @ARGV' SECONDS` reading described below apply either way. The file is read by each hook, so a change applies from the next call.
 
 One line per script; `#` starts a comment:
 
@@ -419,6 +419,22 @@ its direction is not read; Get-Content reads the file. Not seen: PowerShell prof
 (like shell startup files), scripts PowerShell runs by name,
 encodings other than base64, paths built at run time in other ways, and variables set by other
 means.
+
+cmd commands (`cmd` or `cmd.exe` run from Bash or from PowerShell with `/c`, `/r` or `/k`, Git
+Bash's `//c` included, or reading its commands from standard input) are read as cmd. A plain read
+passes: every command in it is a known reader (type, dir, echo, more, findstr, find, where, tree,
+fc, ver, vol), a redirect goes only to `nul`, nothing is grouped or escaped, the only variable is
+the home folder's, find has no option of the GNU find that Git Bash puts first in PATH, and no file
+named for a reader (findstr.bat) is in the folder it runs in, since cmd runs that one first; `/k`,
+which then reads more commands, is never a plain read. Any other command is judged as PowerShell
+text is above, with `^` escapes undone and a variable set on the line (`set NAME=value`, then
+`%NAME%`, `!NAME!` or their `:~` and `:old=new` forms) replaced by its value; when the text uses any
+other variable, the whole Bash line is judged that way. PowerShell text that runs cmd gets the same
+reading. A quoted path with a blank in it (`"C:\Program Files\ClaudeCode\managed-settings.json"`)
+counts as one word, in PowerShell too. A cmd copy whose words name a protected file (copy, xcopy and
+the like) is refused the same way; type reads the file. Not seen: commands cmd runs from its AutoRun
+setting (`/d` turns it off; like shell startup files), batch files it runs by name, and paths built
+at run time in other ways.
 
 Bash and Monitor commands get three checks:
 1. **Writers.** A redirection, tee, cp, mv, ln, rm, chmod, sed -i, or inline python, perl or

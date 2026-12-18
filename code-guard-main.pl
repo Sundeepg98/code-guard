@@ -3062,7 +3062,7 @@ sub cfg_opaque {   # [why, what, 'opaque', who] for each command that names a pr
         if (defined $itxt) { $i->{inline} = $itxt; $i->{iextra} = $iextra; $i->{reader} = 0; $i->{plain} = 1; $i->{se} = 0 }
       }
       if (!defined $i->{inline} && !$shadow{$b} && (my $fx = cfg_foreign($c, \@w))) {   # pwsh and powershell run PowerShell text, not sh: a plain read of it is a known reader; anything else is judged by its words below (cfg_ps_floor)
-        if (defined $fx->[1] && !$fx->[2] && !@envn && !$taint && ($i->{wrapper} // '') !~ /\bxargs\b/ && $cmd !~ /psmodulepath/i && ps_reads_only($fx->[1])) { $i->{reader} = 1; $i->{se} = 0 }   # xargs adds words to the text
+        if (defined $fx->[1] && !$fx->[2] && !@envn && !$taint && ($i->{wrapper} // '') !~ /\bxargs\b/ && ($fx->[0] eq 'cmd' ? (!$fx->[5] && !(grep { $_->{cd} } @info) && $cmd !~ /(?<![\w\$])(?:USERPROFILE|HOMEDRIVE|HOMEPATH|HOME|PATHEXT|ComSpec|NoDefaultCurrentDirectoryInExePath)\+?=/i && cmd_reads_only($fx->[1], $cwd)) : ($cmd !~ /psmodulepath/i && ps_reads_only($fx->[1])))) { $i->{reader} = 1; $i->{se} = 0 }   # xargs adds words to the text; cmd (W7): not /K, no folder change before it, nothing on the line that sets the home folder or how cmd finds a program
         else { $i->{foreign} = $fx; $i->{reader} = 0; $i->{se} = 1 if $fx->[5] }
       }
     }
@@ -3503,12 +3503,14 @@ sub bash_word {   # a shell word as written, unquoted the way sh does it: [its t
 sub cfg_foreign {   # pwsh or powershell run from a shell line: [kind ('ps'), the text it runs (undef when it reads it from standard input or a file), 1 when that text is not known in full or more than it may run, the folder it is told to start in, operands handed to the text, 1 when it reads commands from standard input]
   my ($c, $w) = @_; return undef unless @$w;
   (my $p0 = $w->[0]) =~ tr{\\}{/}; (my $b = lc basename1($p0)) =~ s/\.(?:exe|com|bat|cmd)\z//;
-  return undef unless $b =~ /\A(?:pwsh(?:-preview)?|powershell)\z/;
+  $b = 'cmd' if $b =~ /\A\$\{?comspec\}?\z/;   # cmd by the variable that names it
+  return undef unless $b =~ /\A(?:pwsh(?:-preview)?|powershell|cmd)\z/;
   my ($cw0, $cwr) = ($c->{w} || [], $c->{wr} || []); my $off = @$cw0 - @$w;
   my $al = ($off >= 0 && @$cwr == @$cw0) ? 1 : 0;   # the words as written line up with the words given (a wrapper in front was peeled off): read them unquoted the way sh does (bash_word)
   if ($al) { for my $k (1 .. $#$w) { if (($cw0->[$off + $k] // "\0") ne $w->[$k]) { $al = 0; last } } }
   my (@t, @dy);
   for my $k (1 .. $#$w) { my $bw = $al ? bash_word($cwr->[$off + $k]) : [$w->[$k], 1]; push @t, $bw->[0]; push @dy, $bw->[1] }
+  if ($b eq 'cmd') { my $p = cmd_parse(\@t, \@dy); return ['cmd', $p->[0], $p->[1], undef, undef, $p->[2]] }   # cmd.exe (W7)
   my $any = sub { my $from = shift; return (grep { $_ } @dy[$from .. $#dy]) ? 1 : 0 };
   my ($win, $wd, $odd) = ($b eq 'powershell' ? 1 : 0, undef, 0);
   for (my $k = 0; $k < @t; $k++) {
@@ -3525,6 +3527,107 @@ sub cfg_foreign {   # pwsh or powershell run from a shell line: [kind ('ps'), th
     $odd = 1 unless $o =~ /\A(?:nop\w*|noni\w*|nol\w*|sta|mta)\z/;   # any other option (a login shell, no exit, a server mode, a version) can run more than the text
   }
   return ['ps', undef, 1, $wd, undef, 1];   # no command: it reads one from standard input
+}
+sub cmd_parse {   # cmd.exe's words after its name, unquoted (W7): [the command its /C, /R or /K runs (undef when it reads its commands from standard input), 1 when that text is not known in full (a word the shell builds, a variable other than the home folder's, a switch the guard does not know), 1 when it reads commands from standard input after it (/K) or instead of it]. Git Bash's //c is /c, switches may run together (/q/c), and the command may start inside the switch word (/cdir runs dir)
+  my ($t, $dy) = @_; my $odd = 0;
+  for (my $k = 0; $k < @$t; $k++) {
+    (my $s = $t->[$k]) =~ s{\A/+}{} or return [undef, 1, 1];   # a plain word before /C: cmd starts and reads standard input
+    while (length $s) {
+      if ($s =~ s{\A([ckr])}{}i) {
+        my $stay = lc($1) eq 'k' ? 1 : 0;
+        my $txt = join(' ', (length $s ? ($s) : ()), @$t[$k + 1 .. $#$t]);
+        return [$txt, ($odd || (grep { $_ } @$dy[$k .. $#$dy]) || cmd_has_vars($txt)) ? 1 : 0, $stay];
+      }
+      next if $s =~ s{\A(?:[qdasuxy]|[efv](?::(?:on|off))?|t:[0-9a-f]{1,2})(?:/+|\z)}{}i;
+      $odd = 1; last;   # a switch the guard does not know
+    }
+  }
+  return [undef, 1, 1];   # no /C, /R or /K: it reads its commands from standard input
+}
+sub cmd_has_vars {   # 1 when cmd text has a variable other than the home folder's (%USERPROFILE%, %HOMEDRIVE%%HOMEPATH%, %HOME%): %NAME% or !NAME!, or their :~ and := forms (W7)
+  my $t = shift // '';
+  while ($t =~ /([%!])([A-Za-z_][^%!\s"&|<>^=:]*)(:[^%!\r\n]*)?\1/g) { return 1 unless $1 eq '%' && !defined $3 && $2 =~ /\A(?:USERPROFILE|HOMEDRIVE|HOMEPATH|HOME)\z/i }
+  return 0;
+}
+sub cmd_var_mod {   # a cmd variable's value with its modifier (W7): ~start,length takes a piece (a negative number counts from the end), old=new replaces each old, *old=new everything up to the first old; letter case is ignored
+  my ($v, $m) = @_; return $v unless defined $m && length $m;
+  if ($m =~ /\A~(-?\d+)(?:,(-?\d+))?\z/) {
+    my ($s, $l, $n) = ($1, $2, length $v);
+    $s += $n if $s < 0; $s = 0 if $s < 0; $s = $n if $s > $n;
+    my $e = !defined $l ? $n : $l < 0 ? $n + $l : $s + $l; $e = $n if $e > $n;
+    return $e > $s ? substr($v, $s, $e - $s) : '';
+  }
+  return $v unless $m =~ /\A(\*?)([^=]+)=(.*)\z/s;
+  my ($star, $old, $new) = ($1, $2, $3);
+  if ($star) { my $i = index(lc $v, lc $old); return $i < 0 ? $v : $new . substr($v, $i + length $old) }
+  $v =~ s/\Q$old\E/$new/gi; return $v;
+}
+sub cmd_expand {   # cmd text with its variables put in (W7): one set on the line before it (set NAME=value, set "NAME=value"; the /A and /P forms leave it not known) takes that value, in %NAME% and !NAME! and their :~ and := forms; the home folder's is $HOME, and any other becomes the braced $NAME, which the readers take as not known
+  my $t = shift // ''; my @ev;
+  my $look = sub { my ($k, $pos) = @_; my $v; for my $e (@ev) { last if $e->[0] > $pos; $v = $e->[2] if $e->[1] eq $k } return $v };
+  my $put = sub {
+    my ($s, $at) = @_;
+    $s =~ s{([%!])([A-Za-z_][^%!\s"&|<>^=:]*)(?::([^%!\r\n]*))?\1}{ my ($nm, $md, $p0) = ($2, $3, $-[0]); my $v = $look->(lc $nm, $at // $p0); defined $v ? cmd_var_mod($v, $md) : (!defined $md && $nm =~ /\A(?:USERPROFILE|HOME)\z/i) ? '$HOME' : '$' . '{' . $nm . '}' }ge;
+    return $s;
+  };
+  while ($t =~ /(?:\A|[\s&|(@"'])set\s+(\/[ap]\s+)?(?:"([A-Za-z_][^="\r\n]*)=([^"\r\n]*)"|([A-Za-z_][^=\s"&|<>]*)=([^&|\r\n]*))/gi) {
+    my ($o, $k, $v, $at, $end) = ($1, defined $2 ? $2 : $4, defined $2 ? $3 : $5, $-[0], pos($t));
+    push @ev, [$end, lc $k, $o ? undef : $put->($v, $at)];
+  }
+  return $put->($t);
+}
+my %CMD_READ = map { $_ => 1 } qw(type more findstr find dir echo where tree fc ver vol);   # cmd's known readers: its own type, dir, echo, ver and vol, and programs that only read (W7)
+my %CMD_OWN = map { $_ => 1 } qw(type dir echo ver vol);
+sub cmd_reads_only {   # 1 when cmd text only reads (W7): every command a known reader, no redirect but to nul, nothing grouped or escaped, no variable but the home folder's, find with no option of the GNU find that Git Bash puts first in PATH, and no file of a reader's name in the folder it runs in (cmd runs that one first); 0 for anything else
+  my ($s, $cw) = @_; return 0 unless defined $s && length $s && length($s) <= 65_536 && $s !~ /[^\t\x20-\x7e]/;
+  if ($s =~ /\A\s*"/) { $s =~ s/"//; $s =~ s/"([^"]*)\z/$1/ }   # /C takes away the first and the last quote when the text starts with one
+  my (@cmds, $q); my $cur = '';
+  for my $ch (split //, $s) {
+    if ($q) { $cur .= $ch; $q = 0 if $ch eq '"'; next }
+    if ($ch eq '"') { $q = 1; $cur .= $ch; next }
+    return 0 if $ch =~ /[\^()!]/;
+    if (($ch eq '&' || $ch eq '|') && $cur !~ /[<>]\z/) { push @cmds, $cur; $cur = ''; next }   # &, &&, | and || part commands (2>&1 does not)
+    $cur .= $ch;
+  }
+  return 0 if $q; push @cmds, $cur; my $n = 0;
+  for my $c (@cmds) {
+    next unless $c =~ /\S/; $n++; my @w; pos($c) = 0;
+    while (1) {
+      $c =~ /\G\s*/gc; last if pos($c) >= length $c;
+      if ($c =~ /\G\d?(>>?|<)(&\d)?\s*/gc) {
+        my ($op, $dup) = ($1, $2);
+        if (defined $dup) { return 0 if $op eq '<'; next }   # 2>&1
+        $c =~ /\G((?:"[^"]*"|[^\s"<>&|])+)/gc or return 0;
+        (my $tg = $1) =~ tr/"//d;
+        return 0 if $op ne '<' && $tg !~ /\Anul:?\z/i;   # output goes only to nul
+        next;
+      }
+      $c =~ /\G((?:"[^"]*"|[^\s"<>])+)/gc or return 0;
+      push @w, $1;
+    }
+    $w[0] =~ s/\A\@+// if @w; shift @w if @w && !length $w[0];
+    return 0 unless @w;
+    (my $nm = lc shift @w) =~ s/\.(?:exe|com)\z//; $nm = 'echo' if $nm =~ /\Aecho[.:]/;
+    return 0 unless $nm =~ /\A[a-z]+\z/ && $CMD_READ{$nm};
+    return 0 if $nm eq 'find' && grep { /\A-/ } @w;   # GNU find: -delete, -exec and -fprint write
+    return 0 if !$CMD_OWN{$nm} && cmd_planted($nm, $cw);
+    for my $x (@w) { (my $y = $x) =~ s/%(?:USERPROFILE|HOMEDRIVE|HOMEPATH|HOME)%//gi; return 0 if $y =~ /%/ }
+  }
+  return $n ? 1 : 0;
+}
+sub cmd_planted {   # 1 when the folder cmd runs in has a file named for the program with any extension (findstr.bat), which cmd runs before the one in PATH, or when the folder can't be read (W7)
+  my ($nm, $cw) = @_; return 1 unless defined $cw && length $cw;
+  my $dh; opendir($dh, $cw) or (cg_os() eq 'windows' && opendir($dh, cg_path_walk($cw))) or return 1;
+  my $hit = grep { /\A\Q$nm\E\./i } readdir $dh; closedir $dh;
+  return $hit ? 1 : 0;
+}
+sub cmd_sh {   # cmd text in the form the sh reader takes (W7): its variables put in (cmd_expand), \ as /, ^ escapes as sh escapes, and the @ that hides a command, call in front of one and the .exe or .com of a program's name dropped
+  my $t = cmd_expand(shift // '');
+  $t =~ tr{\\}{/}; $t =~ s/\^(.)/\\$1/gs;
+  $t =~ s/(\A|[&|(]\s*)\@+\s*/$1/g;
+  $t =~ s/(\A|[&|(]\s*)call\s+/$1/gi;
+  $t =~ s/(\A|[&|(]\s*)([^\s&|()<>]+)\.(?:exe|com)(?=[\s&|()<>]|\z)/$1$2/gi;
+  return $t;
 }
 sub ps_b64_texts {   # the readable texts a base64 string decodes to: as UTF-16LE (what -EncodedCommand takes) and as plain bytes
   my $b = shift; require MIME::Base64; my $raw = MIME::Base64::decode_base64($b); my @o;
@@ -3548,11 +3651,13 @@ sub cfg_ps_floor {   # PowerShell (or cmd) text that is not a plain read: [why, 
   my ($t, $cw, $kind, $unk) = @_; return undef unless defined $t && length $t; $kind //= 'ps';
   if (defined $cw && cg_os() eq 'windows') { $cw =~ tr{\\}{/}; $cw =~ s{\A([A-Za-z]):(?=/|\z)}{'/' . lc $1}e }   # C:\x as Git Bash writes it
   my $n = $t; $n =~ tr/\0//d;
+  my $cmdish = ($kind eq 'cmd' || $n =~ /(?<![\w.\$-])cmd(?:\.exe)?(?![\w.-])/i) ? 1 : 0;   # cmd text, or PowerShell text that runs cmd: cmd's own spelling is made plain too (W7)
   { my @dec; while ($n =~ /(?<![A-Za-z0-9+\/=])([A-Za-z0-9+\/]{12,}={0,2})(?![A-Za-z0-9+\/=])/g) { my $b = $1; next if length($b) % 4; push @dec, ps_b64_texts($b); last if @dec > 20 } $n .= "\n" . join("\n", @dec) if @dec }   # an encoded command, or a path decoded as it runs
   $n =~ s/\x60\r?\n/ /g; $n =~ s/\x60(.)/$1/gs;   # the escape character
-  $n =~ s/\^(.)/$1/gs if $kind eq 'cmd';
+  $n =~ s/\^(.)/$1/gs if $cmdish;
   $n =~ tr{\\}{/};
   $n =~ s{\$\{env:(?:USERPROFILE|HOME)\}|\$env:(?:USERPROFILE|HOME)\b|\$\{HOME\}|\$HOME\b|\$\{?env:HOMEDRIVE\}?\$\{?env:HOMEPATH\}?|%(?:USERPROFILE|HOME)%|%HOMEDRIVE%%HOMEPATH%}{\$HOME}gi;
+  $n = cmd_expand($n) if $cmdish;   # a variable set on the line takes its value, any other is not known (W7)
   $n =~ s/(?<=\s)(-[A-Za-z]\w*):(?=\S)/$1 /g;   # -Path:value
   for my $round (1 .. 6) {   # pieces joined with + become one, and a plain variable set from text takes its value
     my $was = $n;
@@ -3586,30 +3691,38 @@ sub cfg_ps_floor {   # PowerShell (or cmd) text that is not a plain read: [why, 
     if (++$cnt > 3000) { return ['a settings or guard path (more words than code-guard can check)', 'command text'] if $n =~ /\.claude|code-guard|settings/i; last }
     my $r = cfg_names_word($x, $cw, {}, 0, ($x =~ /[*?\[\$]/ ? 0 : 1)); return $r if $r;
   }
+  pos($n) = undef;
+  while ($n =~ /(["'])([^"'\r\n]*\s[^"'\r\n]*)\1/g) {   # a quoted path with a blank in it (C:\Program Files\...) is one word (W7)
+    my $x = $2; $x =~ s/\A\s+|\s+\z//g; next unless $x =~ m{/} && length $x < 4096;
+    if (++$cnt > 3000) { return ['a settings or guard path (more words than code-guard can check)', 'command text'] if $n =~ /\.claude|code-guard|settings/i; last }
+    my $r = cfg_names_word($x, $cw, {}, 1, ($x =~ /[*?\[\$]/ ? 0 : 1)); return $r if $r;
+  }
   return ['a .claude folder (it can hold settings files)', '.claude'] if $n =~ m{(?:\A|[\s'"\x60,;()<>|&=\[\]{}])\.claude/?(?=\z|[\s'"\x60,;()<>|&=\[\]{}])}i;
   (my $pt = $n) =~ s/(?<![\w-])(code-guard|settings)(?=-)/$1 . 'x'/gie;   # code-guard-notes and settings-old are other names
   return ['text that mentions .claude together with settings or code-guard', 'command text'] if cfg_text_pair($pt);
   my $rcw = real_path($cw // '/', '/'); my $cp = defined $rcw ? (protected_target("$rcw/x") // cfg_parent($rcw)) : undef;   # run in a folder that holds settings, or in the code-guard folder: it can change them without naming them
   return [$cp, $rcw] if $cp;
-  if ($kind eq 'ps' && $n =~ /(?<![\w.-])(?:git|gh)(?:\.exe)?(?![\w-])/i) { my $g = cfg_ps_git($n, $cw, $unk); return $g if $g }   # git that rewrites the working tree, asked of git as for Bash (review G12-3)
+  if (($kind eq 'ps' || $cmdish) && $n =~ /(?<![\w.-])(?:git|gh)(?:\.exe)?(?![\w-])/i) { my $g = cfg_ps_git($n, $cw, $unk, $kind); return $g if $g }   # git that rewrites the working tree, asked of git as for Bash (review G12-3; cmd, W7)
   return undef;
 }
 sub cfg_ps_git {   # PowerShell text: [why, what, 'change'] for the first protected file a git (or gh) command in it would rewrite in a working tree, asked of git as for a Bash command (cfg_git_tree). Set-Location, cd, Push-Location and the like move the folder git is asked in; one the text can't resolve, Pop-Location, or git's folder set through the environment leaves it unknown, which refuses the git command
-  my ($t, $cw, $unk) = @_;
-  my $cmds = cfg_lex(ps_text($t)); my ($cur, $cunk) = ($cw // '/', $unk ? 1 : 0);
+  my ($t, $cw, $unk, $kind) = @_;
+  my $cmds = cfg_lex(($kind // 'ps') eq 'cmd' ? $t : ps_text($t)); my ($cur, $cunk) = ($cw // '/', $unk ? 1 : 0);
   $cunk = 1 if $t =~ /\bGIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM)\b/i;
   for my $c (@$cmds) {
     my @w = grep { length } @{$c->{w}}; shift @w while @w && $w[0] =~ /\A[&.]\z/;   # the call and dot operators
+    if (($kind // 'ps') eq 'cmd') { $w[0] =~ s/\A\@+// if @w; shift @w if @w && !length $w[0]; shift @w if @w && lc $w[0] eq 'call' }   # cmd: the @ that hides a command, and call
     next unless @w;
     (my $b = lc basename1($w[0])) =~ s/\.exe\z//;
     my @a = @w[1 .. $#w];
     if ($b =~ /\A(?:cd|chdir|sl|set-location|pushd|push-location|popd|pop-location)\z/) {
-      my @p; for (my $i = 0; $i < @a; $i++) { my $x = $a[$i]; if ($x =~ /\A-(?:path|literalpath|lp|pspath)\z/i) { push @p, $a[++$i] if $i + 1 < @a; next } next if $x =~ /\A-/; push @p, $x }
+      my @p; for (my $i = 0; $i < @a; $i++) { my $x = $a[$i]; if ($x =~ /\A-(?:path|literalpath|lp|pspath)\z/i) { push @p, $a[++$i] if $i + 1 < @a; next } next if $x =~ /\A-/ || $x =~ m{\A/d\z}i; push @p, $x }   # cmd's cd /d
       my $e = (@p == 1 && $b !~ /\Apop/) ? cfg_expand($p[0]) : undef;
       my $r = (defined $e && $e !~ /[\$\x60*?\[{]/) ? real_path($e, $cur) : undef;
       if (defined $r && -d $r) { $cur = $r } else { $cunk = 1 }
       next;
     }
+    if ($b eq 'cmd') { my $p = cmd_parse(\@a, [(0) x @a]); if (defined $p->[0]) { my $g = cfg_ps_git($p->[0], $cur, $cunk, 'cmd'); return $g if $g } next }   # cmd /c git ... (W7)
     next unless $b eq 'git' || $b eq 'gh';
     my @h = cfg_git_tree(\@a, $cur, $cunk, {}, {}, 0, $c, $b eq 'gh', 0);
     return $h[0] if @h;
@@ -4065,6 +4178,7 @@ sub exec_words {
       return;
     }
     if ($b =~ /\A(?:pwsh(?:-preview)?|powershell)(?:\.exe)?\z/i) { return ps_host(\@w, \@d, $stdin, $ctx, $depth, $uns->()) }
+    if (basename1($a0 =~ tr{\\}{/}r) =~ /\Acmd(?:\.exe)?\z/i) { return cmd_host(\@w, \@d, $stdin, $ctx, $depth) }   # cmd.exe (W7)
     if ($SHELL{$b}) {
       local $ctx->{ps} = 0;   # a shell started from PowerShell reads sh
       shift @w; shift @d; my $chk = 0;   # $chk: -n, the shell only parses the script
@@ -4357,6 +4471,15 @@ sub ps_decode {   # the text of a -EncodedCommand (base64 of UTF-16LE), or undef
   require MIME::Base64; my $raw = MIME::Base64::decode_base64($b64);
   return undef if !length($raw) || length($raw) % 2;
   return join('', map { ($_ >= 0xD800 && $_ <= 0xDFFF) ? '?' : chr($_) } unpack('v*', $raw));
+}
+sub cmd_host {   # cmd.exe (W7): the command its /C, /R or /K runs, read as sh once cmd's own spelling is made plain (cmd_sh), and what it reads from standard input when it has no command or stays (/K)
+  my ($w, $d, $stdin, $ctx, $depth) = @_;
+  my $p = cmd_parse([@$w[1 .. $#$w]], [@$d[1 .. $#$d]]);
+  my $sub = {%$ctx, ps => 0, vars => {}, hash => {}, xenv => {%{$ctx->{xenv} || {}}}, multi => {}};
+  if (!defined $p->[0]) { return defined $stdin ? analyze_script(cmd_sh($stdin), $sub, $depth + 1) : ($ctx->{infile} ? undef : add_possible($ctx, 'shell-stdin', "$w->[0] reads its commands from stdin")) }
+  add_possible($ctx, 'dynamic-script', 'cmd with a command built at run time: ' . head(join(' ', @$w))) if (grep { $_ } @$d[1 .. $#$d]) && !$ctx->{infile};
+  analyze_script(cmd_sh($stdin), $sub, $depth + 1) if $p->[2] && defined $stdin;
+  return analyze_script(cmd_sh($p->[0]), $sub, $depth + 1);
 }
 sub ps_host {   # pwsh or powershell: the PowerShell its -Command, -EncodedCommand or -File runs (Windows PowerShell also takes the command as its first plain word, pwsh a script file)
   my ($w, $d, $stdin, $ctx, $depth, $uns) = @_;
