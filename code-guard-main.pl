@@ -1059,7 +1059,7 @@ sub wf_alive {
   if ($r->{output} && -s $r->{output}) { my $t = slurp($r->{output}, 65536) // ''; return (0, 'task output written') if $t =~ /"(?:result|error|killed)"/ }
   return (0, 'reservation expired') if ($r->{status} // '') eq 'reserved' && now() - ($r->{ts} // 0) > 180;
   if ($r->{pid}) {
-    return (0, 'claude process gone') unless kill(0, $r->{pid});
+    return (0, 'claude process gone') unless !ref $r->{pid} && $r->{pid} =~ /\A\d+\z/ && kill(0, $r->{pid});   # a pid that is no number (a hand edit, a damaged list) is no process: kill would die on it, and every launch with it (F27)
     return (0, 'claude process replaced') if $r->{lstart} && proc_start($r->{pid}) ne $r->{lstart};
   }
   return (1, '');

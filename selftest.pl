@@ -2341,6 +2341,15 @@ EOD
     ($o, $rc) = $wfx->('wf-b3c', 'wf-b3-4', nofile => 1) unless $nofull;
     check('workflow list: a first launch on a full disk can\'t record itself, and is denied as an internal error (fail closed), not let through', denied($o) && $reason->($o) =~ /internal error, so this call is blocked \(fail closed\)/, $o) unless $nofull;
     unlink "$state/workflows/active.json";
+    my @f27;   # an entry whose pid is no number reads as no process, as INSTALL.md says of a damaged list (F27); a live pid is the control
+    for my $bad (['abc', 'a string pid'], [[1], 'a list as pid'], [$$, 'the pid of a live process']) {
+      open(my $ah, '>', "$state/workflows/active.json") or die "active.json: $!"; print $ah $J->encode({runs => [1, {status => 'running', pid => $bad->[0], runId => 'wf_f27', taskId => 'wtaskf2701', session_id => 'wf-f27x', ts => time}]}); close $ah;
+      ($o, $rc) = $wfx->('wf-f27', 'wf-f27-' . scalar(@f27)); my $live = !ref $bad->[0] && $bad->[0] eq $$;
+      push @f27, "$bad->[1]: " . ($live ? ((denied($o) && $reason->($o) =~ /one Workflow at a time/) ? 'ok' : 'not kept out: ' . $reason->($o)) : (($rc == 0 && !denied($o)) ? 'ok' : 'denied: ' . $reason->($o)));
+    }
+    my $f27bad = grep { !/: ok\z/ } @f27;
+    check('workflow list: an entry whose pid is no number (a string, a list: a hand edit or a damaged list) is no process, so it is dropped and the next launch goes through, not every launch denied as an internal error (F27); an entry with a live pid still keeps the launch out', !$f27bad && @f27 == 3, join(' | ', @f27));
+    unlink "$state/workflows/active.json";
   }
 }
 # ---- A Workflow launch that never started (the user declined its permission dialog, and Claude Code sends no event for that): the session's next message or stop ends its reservation, and the refusal meanwhile says what it is ----
