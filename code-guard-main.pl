@@ -2632,6 +2632,8 @@ my %PS_PARAM = ((map { $_ => 0 } qw(usebasicparsing usedefaultcredentials disabl
     timeoutsec connectiontimeoutseconds operationtimeoutseconds maximumredirection maximumretrycount retryintervalsec transferencoding authentication token sslprotocol form httpversion
     responseheadersvariable rhv statuscodevariable unixsocket maximumfollowrellink erroraction warningaction informationaction progressaction errorvariable warningvariable informationvariable
     outvariable outbuffer pipelinevariable ea wa infa proga ev wv iv ov ob pv)));   # their parameters, in lower case: 1 takes a value, 0 is a switch
+my %GQL_OBJ = map { $_ => 1 } qw(oid abbreviatedOid text byteSize isBinary isTruncated entries name path type mode extension size lineCount object message messageHeadline messageBody
+  committedDate authoredDate author committer tagger email date parents nodes edges node totalCount tree additions deletions changedFiles changedFilesIfAvailable target);   # the fields of a git object (blob, tree, commit, tag) that a clone holds: a GraphQL query that asks for any other gets no rule 1
 my %NETCMD = map { $_ => 1 } qw(curl wget http https xh httpie curlie aria2c axel lynx links w3m elinks nc ncat netcat socat telnet ftp tftp lftp
   dig nslookup host whois ping ping6 traceroute traceroute6 mtr arping nmap networkquality networkQuality speedtest speedtest-cli iperf iperf3);
 my %CLOUD = map { $_ => 1 } qw(aws gcloud gsutil bq az kubectl helm terraform pulumi doctl flyctl fly heroku vercel netlify firebase wrangler supabase
@@ -3192,6 +3194,7 @@ sub net_cmd {
   return if @urls && !grep { !url_local($_) } @urls;
   my $wr = net_writes($b, \@a) ? {skip => 1} : undef;
   my @dn = grep { defined } map { github_local_deny($_, $wr) } @urls;
+  if ($b eq 'curl' && grep { gql_url($_) } @urls) { my $g = graphql_json_deny(curl_body(\@a)); push @dn, $g if defined $g }   # a GraphQL query sent with curl
   my ($deny) = ((grep { !ref $_ || $_->{hard} } @dn), @dn);   # a block (a pinned commit) wins over a hint when one command reads both
   add_item($ctx, {kind => $b, key => join(' ', $b, @a), summary => head(join(' ', $b, @a)), local_deny => $deny,
     save => ((@urls && !grep { !github_url($_) } @urls) ? 1 : 0), state => ((grep { url_state($_) } @urls) ? 1 : 0), secret => may_print_secret($b, @a)});
@@ -3205,14 +3208,14 @@ sub ps_param {   # the parameter that -NAME stands for (PowerShell takes any pre
 }
 sub ps_web {   # Invoke-WebRequest or Invoke-RestMethod ($k): the URL is -Uri or the first plain word; a call that sends data (a -Method other than GET or HEAD, -CustomMethod, -Body, -InFile or -Form) is a write
   my ($k, $w, $ctx) = @_; my @a = @$w[1 .. $#$w];
-  my ($uri, $wr, @pos);
+  my ($uri, $wr, $body, @pos);
   for (my $i = 0; $i < @a; $i++) {
     if ($a[$i] =~ /\A-([A-Za-z][\w-]*)(?::(.*))?\z/s) {
       my ($n, $v) = ($1, $2); my $p = ps_param($n);
       next unless defined $p && $PS_PARAM{$p};   # a switch, or a name it does not know
       $v = $a[++$i] // '' unless defined $v;
       if ($v =~ /\A\@\{/) { my $bal = ($v =~ tr/{//) - ($v =~ tr/}//); while ($bal > 0 && $i + 1 < @a) { my $x = $a[++$i]; $bal += ($x =~ tr/{//) - ($x =~ tr/}//) } }   # a hashtable's words (-Headers @{...})
-      if ($p eq 'uri') { $uri = $v } elsif ($p eq 'method') { $wr = 1 if $v !~ /\A(?:get|head)\z/i } elsif ($p =~ /\A(?:custommethod|body|infile|form)\z/) { $wr = 1 }
+      if ($p eq 'uri') { $uri = $v } elsif ($p eq 'method') { $wr = 1 if $v !~ /\A(?:get|head)\z/i } elsif ($p =~ /\A(?:custommethod|body|infile|form)\z/) { $wr = 1; $body = $v if $p eq 'body' }
       next;
     }
     push @pos, $a[$i];
@@ -3220,7 +3223,8 @@ sub ps_web {   # Invoke-WebRequest or Invoke-RestMethod ($k): the URL is -Uri or
   $uri //= (grep { m{\A[A-Za-z][A-Za-z0-9+.-]*://} || github_url($_) } @pos)[0] // $pos[0];   # the first plain word, or the first that is a URL
   return if defined $uri && url_local($uri);
   my $ok = (defined $uri && length $uri) ? 1 : 0;
-  add_item($ctx, {kind => $k, key => join(' ', $k, @a), summary => head(join(' ', $w->[0], @a)), local_deny => ($ok ? github_local_deny($uri, $wr ? {skip => 1} : undef) : undef),
+  my $gql = ($ok && defined $body && gql_url($uri)) ? 1 : 0;   # a GraphQL query in -Body
+  add_item($ctx, {kind => $k, key => join(' ', $k, @a), summary => head(join(' ', $w->[0], @a)), local_deny => ($gql ? graphql_json_deny($body) : $ok ? github_local_deny($uri, $wr ? {skip => 1} : undef) : undef),
     save => ($ok && github_url($uri)) ? 1 : 0, state => ($ok && url_state($uri)) ? 1 : 0, secret => may_print_secret($k, @a)});
 }
 sub ps_decode {   # the text of a -EncodedCommand (base64 of UTF-16LE), or undef
@@ -3341,11 +3345,13 @@ sub clone_bundles {   # the URIs a git clone is given with --bundle-uri (URI as 
 }
 sub git_cmd {
   my ($w, $d, $ctx, $depth) = @_; my @w = @$w; shift @w; my $gdir = $ctx->{cwd}; my %inl;
+  my $gd = exists $ctx->{xenv}{GIT_DIR} ? ($ctx->{xenv}{GIT_DIR} // '') : undef;   # the repository that GIT_DIR or --git-dir names, wherever git runs ('' when it is built at run time)
   while (@w && $w[0] =~ /^-/) {
     my $o = shift @w;
     if ($o eq '-C') { $gdir = abspath(shift(@w) // '.', $gdir) }
     elsif ($o eq '-c') { my $kv = shift(@w) // ''; $inl{lc $1} = $2 if $kv =~ /^alias\.([^=]+)=(.*)$/si }
-    elsif ($o =~ /^--(?:git-dir|work-tree|namespace|exec-path|super-prefix|config-env)$/) { shift @w }
+    elsif ($o =~ /^--git-dir(?:=(.*))?$/s) { $gd = defined $1 ? $1 : shift(@w) // '' }
+    elsif ($o =~ /^--(?:work-tree|namespace|exec-path|super-prefix|config-env)$/) { shift @w }
     elsif ($o =~ /^--(?:version|help)$|^-[vh]$/) { return }
   }
   return unless @w;
@@ -3376,8 +3382,8 @@ sub git_cmd {
   return if !$bnet && @urls && !grep { !m{^file://}i } @urls;
   return if !$bnet && $sub eq 'clone' && @args && ($args[0] =~ m{^(?:/|\.\.?/|file://)}i || ($args[0] !~ m{://|^[\w.-]+\@|^[\w.-]+:} && -e abspath($args[0], $gdir)));
   my $deny = ($sub eq 'clone' && @args) ? clone_deny($args[0]) : undef;
-  my $top = git_top($gdir) // $gdir;
-  $deny //= fetch_sha_deny($top, \@w, \@args) if $sub eq 'fetch';
+  my $top = !defined $gd ? (git_top($gdir) // $gdir) : !length $gd ? '' : do { (my $g = abspath($gd, $gdir)) =~ s{/+$}{}; $g =~ s{/\.git$}{}; $g };   # a .git folder named by --git-dir or GIT_DIR stands for the clone it is in (a relative one is read from where git ends up running); a bare one has no clone to read
+  $deny //= fetch_sha_deny($top, \@w, \@args) if $sub eq 'fetch' && length $top;
   if (!@urls && $sub =~ /^(?:fetch|pull|push|ls-remote|remote)$/ && -d "$top/.git") {
     my $rm = git_remote_urls($top);
     my @names = ((grep { $_ eq '--all' } @w) || $sub eq 'remote') ? keys %$rm : ((defined $args[0] && exists $rm->{$args[0]}) ? $args[0] : 'origin');
@@ -3564,7 +3570,7 @@ sub clone_probe {   # one answer per spec: {sha, type}, undef (not in the clone)
   }
   return @r;
 }
-my %FAM_WHAT = (commit => 'a commit', history => 'the commit history', blob => 'a git blob', tree => 'a git tree', compare => 'a comparison', branch => 'a branch head');
+my %FAM_WHAT = (commit => 'a commit', history => 'the commit history', blob => 'a git blob', tree => 'a git tree', compare => 'a comparison', branch => 'a branch head', archive => 'a source archive');
 sub pct_dec { my ($s, $q) = @_; $s //= ''; $s =~ tr/+/ / if $q; $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/ge; return $s }
 sub pct_enc { my $s = shift // ''; utf8::encode($s) if utf8::is_utf8($s); $s =~ s/([^A-Za-z0-9_.~-])/sprintf('%%%02X', ord $1)/ge; return $s }
 sub ref_ok { my $r = shift; return 0 unless defined $r && length($r) && length($r) <= 255; return 0 if $r =~ m{^[-/.]|[/.]$|//|\.\.|\@\{|\.lock(?:/|$)}; return $r =~ m{^[\w./+@#,=-]+$} ? 1 : 0 }
@@ -3574,7 +3580,8 @@ sub gh_family {   # what a GitHub URL or API path asks for, when it is one of th
   my $u = shift // '';
   my ($org, $repo, $rest, $q, $web);
   if ($u =~ m{^(?:(?:https?://)?api\.github\.com)?/?repos/([\w.-]+)/([\w.-]+)/([^?#]*)(?:\?([^#]*))?(?:#.*)?$}i) { ($org, $repo, $rest, $q) = ($1, $2, $3, $4) }
-  elsif ($u =~ m{^(?:https?://)?(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)/(commit|commits|compare)/([^?#]*)(?:\?[^#]*)?(?:#.*)?$}i) { ($org, $repo, $web, $rest) = ($1, $2, lc $3, $4) }
+  elsif ($u =~ m{^(?:https?://)?(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)/(commit|commits|compare|archive|tarball|zipball)/([^?#]*)(?:\?[^#]*)?(?:#.*)?$}i) { ($org, $repo, $web, $rest) = ($1, $2, lc $3, $4) }
+  elsif ($u =~ m{^(?:https?://)?codeload\.github\.com/([\w.-]+)/([\w.-]+)/(?:legacy\.)?(tar\.gz|zip)/([^?#]*)(?:\?[^#]*)?(?:#.*)?$}i) { ($org, $repo, $web, $rest) = ($1, $2, (lc($3) eq 'zip' ? 'zipball' : 'tarball'), $4) }   # where an archive link leads
   else { return undef }
   my %f = (org => $org, repo => $repo, refs => [], path => '', rec => 0, op => '...', ext => '', multi => 0, default => 0);
   my $Q = query_of($q);
@@ -3586,6 +3593,8 @@ sub gh_family {   # what a GitHub URL or API path asks for, when it is one of th
   if ($web) {
     if ($web eq 'commit') { $rest =~ m{^([^/]+?)(?:\.(diff|patch))?/?$} or return undef; $f{ext} = $2 // ''; @f{qw(fam refs)} = ('commit', [pct_dec($1)]) }
     elsif ($web eq 'commits') { my ($r0, @pp) = split m{/}, $rest, -1; return undef unless defined $r0 && length $r0; pop @pp while @pp && $pp[-1] eq ''; @f{qw(fam refs path multi)} = ('history', [pct_dec($r0)], pct_dec(join '/', @pp), scalar @pp ? 1 : 0) }
+    elsif ($web eq 'archive') { my ($x, $fx) = $rest =~ m{^(.+?)\.(zip|tar\.gz)$}i or return undef; @f{qw(fam refs fmt)} = ('archive', [pct_dec($x)], lc $fx) }   # a source archive: archive/REF.zip or archive/REF.tar.gz
+    elsif ($web eq 'tarball' || $web eq 'zipball') { (my $x = $rest) =~ s{/+$}{}; return undef unless length $x; @f{qw(fam refs fmt)} = ('archive', [pct_dec($x)], $web eq 'zipball' ? 'zip' : 'tar.gz') }
     else { my $x = $rest; $f{ext} = $x =~ s/\.(diff|patch)$// ? $1 : ''; $pair->($x) or return undef }
   }
   elsif ($rest eq 'commits') {
@@ -3602,6 +3611,7 @@ sub gh_family {   # what a GitHub URL or API path asks for, when it is one of th
   elsif ($rest =~ m{^compare/(.+)$}) { $pair->($1) or return undef }
   elsif ($rest =~ m{^branches/(.+)$}) { my $x = $1; return undef if $x =~ m{//|/$} || $x =~ m{(?:^|/)(?:protection(?:/.*)?|rename|merge-upstream)$}; @f{qw(fam refs)} = ('branch', [pct_dec($x)]) }
   elsif ($rest =~ m{^git/refs?/heads/(.+)$}) { my $x = $1; return undef if $x =~ m{//|/$}; @f{qw(fam refs)} = ('branch', [pct_dec($x)]) }
+  elsif ($rest =~ m{^(tar|zip)ball(?:/(.*))?$}) { my ($t, $x) = ($1, $2 // ''); $x =~ s{/+$}{}; return undef if $x =~ m{//}; @f{qw(fam refs fmt default)} = ('archive', [length $x ? pct_dec($x) : 'HEAD'], $t eq 'zip' ? 'zip' : 'tar.gz', length $x ? 0 : 1) }   # no ref: the default branch
   else { return undef }
   return undef unless $f{fam};
   for my $r (@{$f{refs}}) { next if ref_ok($r); $f{bad} = $r; last }
@@ -3627,6 +3637,7 @@ sub fam_cmd {   # the local command that gives the same answer; @d is what to ca
   return "git -C $p cat-file -p $d[0]" if $fam eq 'blob';
   return "git -C $p ls-tree" . ($f->{rec} ? ' -r' : '') . " $d[0]" if $fam eq 'tree';
   return "git -C $p rev-parse $d[0]" if $fam eq 'branch';
+  return "git -C $p archive --format=$f->{fmt} $d[0] (or read its files with git -C $p ls-tree -r $d[0] and git -C $p show $d[0]:<path>)" if $fam eq 'archive';
   my $o = $f->{op};
   return "git -C $p log $d[0]$o$d[1] and git -C $p diff $d[0]$o$d[1]" . ($o eq '...' ? " (the API lists only the head side's commits: git -C $p log $d[0]..$d[1])" : '');
 }
@@ -3696,6 +3707,111 @@ sub fetch_sha_deny {   # git fetch of commits the clone already has: nothing to 
   return {hard => 1, tag => 'fetch/sha', msg => 'this fetches ' . (@s > 1 ? 'commits' : 'a commit') . " from GitHub that the local clone at $top already has $state. Read " . (@s > 1 ? 'them' : 'it') . ' locally instead: '
     . join(' and ', map { "git -C $top show --stat $_" } @s) . '. A commit SHA never changes, so there is nothing newer to fetch.'
     . (@dst ? ' To keep a ref at it, no network is needed: ' . join(' and ', map { "git -C $top update-ref $_->[1] $_->[0]" } @dst) . '.' : '')};
+}
+sub gql_url { return url_norm(shift // '') =~ m{\Ahttps?://api\.github\.com/graphql/?(?:[?#]|\z)}i ? 1 : 0 }   # GitHub's GraphQL endpoint
+sub curl_body {   # the one body a curl command sends, as typed (-d, --data, --data-raw, --data-binary, --data-ascii, --json); undef for none, for several, or for one read from a file
+  my $a = shift; my @b;
+  for (my $i = 0; $i < @$a; $i++) {
+    my $o = $a->[$i];
+    if ($o =~ /\A--(data|data-raw|data-binary|data-ascii|json)(?:=(.*))?\z/s) { push @b, [$1, defined $2 ? $2 : $a->[++$i]] }
+    elsif ($o =~ /\A-d(.*)\z/s) { push @b, ['data', length $1 ? $1 : $a->[++$i]] }
+    elsif ($o =~ /\A--data-urlencode(?:=|\z)/ || $o =~ /\A-[A-Za-z]+d/) { return undef }   # a body it does not read as typed
+  }
+  return undef unless @b == 1 && defined $b[0][1];
+  return undef if $b[0][0] ne 'data-raw' && $b[0][1] =~ /\A@/;
+  return $b[0][1];
+}
+sub gql_lex {   # GraphQL tokens: [n, name], [s, string], [i, number], [p, punctuator]; undef for text it does not read (a block string, a character GraphQL does not have, a very long query)
+  my $s = shift // ''; return undef if length($s) > 65536;
+  my %E = ('"' => '"', '\\' => '\\', '/' => '/', b => "\b", f => "\f", n => "\n", r => "\r", t => "\t"); my @t;
+  pos($s) = 0;
+  while (pos($s) < length $s) {
+    next if $s =~ /\G(?:[\s,]+|#[^\n\r]*)/gc;
+    return undef if $s =~ /\G"""/gc;
+    if ($s =~ /\G"((?:[^"\\\n\r]|\\(?:["\\\/bfnrt]|u[0-9A-Fa-f]{4}))*)"/gc) { (my $v = $1) =~ s/\\(?:u([0-9A-Fa-f]{4})|(.))/defined $1 ? chr(hex $1) : $E{$2}/ge; push @t, ['s', $v]; next }
+    if ($s =~ /\G(\.\.\.|[!\$&():=\@\[\]{|}])/gc) { push @t, ['p', $1]; next }
+    if ($s =~ /\G([_A-Za-z][_0-9A-Za-z]*)/gc) { push @t, ['n', $1]; next }
+    if ($s =~ /\G(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/gc) { push @t, ['i', $1]; next }
+    return undef;
+  }
+  return \@t;
+}
+sub gql_reads {   # the git objects a GitHub GraphQL query reads, when that is all it asks for: [[owner, name, 'expression' or 'oid', value], ...]; undef for any other query (a mutation, a fragment, a directive, a field a clone does not hold, a value it can't know)
+  my ($q, $vars) = @_; $vars ||= {};
+  my $t = gql_lex($q) or return undef; my ($i, %def, @reads) = (0);
+  my $is = sub { my ($k, $v) = @_; my $x = $t->[$i] or return 0; return ($x->[0] eq $k && (!defined $v || $x->[1] eq $v)) ? 1 : 0 };
+  my $take = sub { return undef unless $is->(@_); return $t->[$i++][1] };
+  my $val; $val = sub {   # [text] for a string or a variable set to one, [] for any other value, undef for a value it can't read
+    my $dp = shift; return undef if $dp > 8;
+    return [$t->[$i++][1]] if $is->('s');
+    if (defined $take->('p', '$')) { my $n = $take->('n') // return undef; my $v = exists $vars->{$n} ? $vars->{$n} : $def{$n}; return (defined $v && !ref $v) ? [$v] : undef }
+    return [] if defined($take->('i')) || defined($take->('n'));
+    if (defined $take->('p', '[')) { until (defined $take->('p', ']')) { $val->($dp + 1) or return undef } return [] }
+    if (defined $take->('p', '{')) { until (defined $take->('p', '}')) { (defined $take->('n') && defined $take->('p', ':') && $val->($dp + 1)) or return undef } return [] }
+    return undef;
+  };
+  my $args = sub {   # (name: value ...) as {name => value}
+    my %a; return \%a unless defined $take->('p', '(');
+    until (defined $take->('p', ')')) { my $n = $take->('n') // return undef; defined $take->('p', ':') or return undef; my $v = $val->(0) or return undef; return undef if exists $a{$n}; $a{$n} = $v }
+    return \%a;
+  };
+  my $sel; $sel = sub {   # one selection set: top (repository only), repo (object only), obj (fields a clone holds); the number of selections, 0 for a set it does not read
+    my ($lvl, $o, $dp) = @_; return 0 if $dp > 16 || !defined $take->('p', '{'); my $n = 0;
+    until (defined $take->('p', '}')) {
+      if (defined $take->('p', '...')) {   # an inline fragment (a named one is not read)
+        if (defined $take->('n', 'on')) { my $ty = $take->('n') // return 0; return 0 unless $lvl eq 'obj' && $ty =~ /\A(?:Blob|Commit|Tree|Tag|GitObject)\z/ }
+        $sel->($lvl, $o, $dp + 1) or return 0; $n++; next;
+      }
+      my $f = $take->('n') // return 0; $f = $take->('n') // return 0 if defined $take->('p', ':');   # an alias
+      my $a = $args->() or return 0; return 0 if $is->('p', '@');   # a directive
+      if ($f eq '__typename') { return 0 if %$a }
+      elsif ($lvl eq 'top') {
+        return 0 unless $f eq 'repository' && $a->{owner} && $a->{name} && @{$a->{owner}} && @{$a->{name}} && !grep { !/\A(?:owner|name|followRenames)\z/ } keys %$a;
+        $sel->('repo', [$a->{owner}[0], $a->{name}[0]], $dp + 1) or return 0;
+      }
+      elsif ($lvl eq 'repo') {
+        my ($k) = keys %$a; return 0 unless $f eq 'object' && keys(%$a) == 1 && $k =~ /\A(?:expression|oid)\z/ && @{$a->{$k}};
+        push @reads, [@$o, $k, $a->{$k}[0]]; $sel->('obj', $o, $dp + 1) or return 0;
+      }
+      else { return 0 unless $GQL_OBJ{$f}; if ($is->('p', '{')) { $sel->('obj', $o, $dp + 1) or return 0 } }
+      $n++;
+    }
+    return $n;
+  };
+  if (defined $take->('n', 'query')) {   # query NAME (\$var: Type = default ...) { ... }
+    $take->('n');
+    if (defined $take->('p', '(')) {
+      until (defined $take->('p', ')')) {
+        defined $take->('p', '$') or return undef; my $n = $take->('n') // return undef; defined $take->('p', ':') or return undef;
+        my $ty = 0; while ($is->('n') || $is->('p', '[') || $is->('p', ']') || $is->('p', '!')) { $i++; $ty++ } return undef unless $ty;
+        if (defined $take->('p', '=')) { my $v = $val->(0) or return undef; $def{$n} = $v->[0] if @$v }
+      }
+    }
+  }
+  return undef unless $is->('p', '{') && $sel->('top', undef, 0) && $i == @$t && @reads;   # one query and nothing after it (a second operation or a fragment is not read)
+  return \@reads;
+}
+sub graphql_local_deny {   # rule 1 for a GitHub GraphQL query that reads only git objects: each object is judged as the REST read of it (REV:PATH as the contents API, REV as the commits API, an object id as a commit, tree or blob); a block wins over a hint
+  my ($q, $vars) = @_;
+  my $r = gql_reads($q, $vars) or return undef;
+  my @dn;
+  for my $x (@$r) {
+    my ($o, $n, $k, $v) = @$x;
+    next unless $o =~ /\A[\w.-]+\z/ && $n =~ /\A[\w.-]+\z/;
+    my @u;
+    if ($k eq 'oid') { @u = map { "repos/$o/$n/git/$_/" . lc $v } qw(commits trees blobs) if sha40($v) }
+    elsif ($v =~ m{\A([\w./-]+):((?:[\w.-][\w./-]*)?)\z}) { @u = ("repos/$o/$n/contents/$2?ref=" . pct_enc($1)) }
+    elsif ($v =~ m{\A[\w./-]+\z}) { @u = ("repos/$o/$n/commits/" . pct_enc($v)) }
+    for my $u (@u) { my $d = github_local_deny($u); if (defined $d) { push @dn, $d; last } }
+  }
+  my ($deny) = ((grep { !ref $_ || $_->{hard} } @dn), @dn);
+  return $deny;
+}
+sub graphql_json_deny {   # a GraphQL request body ({"query": ..., "variables": {...}}) sent to GitHub: rule 1 for the git objects it reads
+  my $b = shift; return undef unless defined $b && $b =~ /\A\s*\{/;
+  my $j = eval { JSON::PP->new->decode($b) }; return undef unless ref $j eq 'HASH' && defined $j->{query} && !ref $j->{query};
+  my $v = $j->{variables}; return undef if defined $v && ref $v ne 'HASH';
+  return graphql_local_deny($j->{query}, $v || {});
 }
 sub net_writes {   # curl or wget flags that make a call a write (a method other than GET or HEAD, or a body): the read rules don't apply to it
   my ($b, $a) = @_;
@@ -3781,7 +3897,14 @@ sub gh_cmd {
     }
     my $get = ($method // ((@fl || $unk) ? 'POST' : 'GET')) eq 'GET';   # fields make it a POST unless the method is given
     $deny = github_local_deny($epq, (grep { $_ ne $ep && /$GH_ONLY/ } @w[1 .. $#w]) ? {skip => 1} : undef) if defined $epq && $get && !$ctx->{infile};
-    if ($s2 eq 'graphql') { $state = 1; $mut = (grep { /\bmutation\b/ } @w) ? 1 : 0 }
+    if (grep { $_ eq 'graphql' } @w[1 .. $#w]) {   # GraphQL: a read unless it holds a mutation; a query that reads only git objects gets rule 1, from its -f and -F fields (query, and the variables)
+      $state = 1; $mut = (grep { /\bmutation\b/ } @w) ? 1 : 0;
+      if (!$mut && !$unk) {
+        my ($q, %v);
+        for my $f (@fl) { my ($k, $x) = split /=/, $f->[0], 2; next unless defined $x; if ($f->[1] && $x =~ /^@/) { $v{$k} = undef } elsif ($k eq 'query') { $q = $f->[1] ? $fill->($x) : $x } else { $v{$k} = $f->[1] ? $fill->($x) : $x } }   # -F key=@file is read when it runs
+        $deny = graphql_local_deny($q, \%v) if defined $q && $known;
+      }
+    }
     elsif ($get) { $state = defined $ep ? api_state($epq // $epn) : 1 }
     else { $mut = 1 }
   } elsif ($GH_MUT{$s} && $s2 =~ $GH_MUT{$s}) { $mut = 1 }

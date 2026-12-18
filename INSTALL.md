@@ -88,10 +88,13 @@ to the same event's list under "hooks" in ~/.claude/settings.json.
 
 Nothing per call. The hooks allow, deny or block on their own, and every denial names the
 local alternative: the clone path with a `git show`, `git log`, `git ls-tree`, `git diff`,
-`git rev-parse` or `git cat-file` command, the saved output, or the ledger entry. For rule 1 (a
-GitHub read that the local clone can answer) the denial depends on the ref:
+`git rev-parse`, `git cat-file` or `git archive` command, the saved output, or the ledger entry. For
+rule 1 (a GitHub read that the local clone can answer; a source archive, as a tarball, zipball,
+codeload or archive link, and a GraphQL query that reads only git objects count too) the denial
+depends on the ref:
 - **A commit SHA** (a full one, or a short one that resolves in the clone) is a block: a SHA never
-  changes, so the clone is current for it, and a `git fetch` of a SHA the clone has is a block too.
+  changes, so the clone is current for it, and a `git fetch` of a SHA the clone has is a block too
+  (run in the clone, or naming it with `-C`, `--git-dir` or `GIT_DIR`).
 - **A branch, a tag, HEAD or the default branch** (any ref that is not a SHA) is a hint. The first
   such read per repo per session is denied with the local command, the clone's last fetch time (and,
   for reads other than a file, its HEAD and branch), and the one `git fetch origin BRANCH` that
