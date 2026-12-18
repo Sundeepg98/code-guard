@@ -20,6 +20,7 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 7 adds the shared Windows path helper and the docs fixes. Lane runs: the helper (50332913212) Linux 1115 passed, 0 failed, 0 skipped, Windows 1081 passed, 12 failed, 11 skipped; the docs (50331607463) Linux 1111 passed, 0 failed, 0 skipped, Windows 1077 passed, 12 failed, 11 skipped. The 12 Windows failures are the installer, render and options checks that the installer port fixes.
 - Batch 8 adds F13 to F16 and F22 (GitHub reads and network calls). Lane run 50335532150: Linux 1181 passed, 0 failed, 0 skipped; Windows 1147 passed, 12 failed (the installer, render and options checks the installer port fixes), 11 skipped.
 - Batch 9 adds F27, F39 and P2 with the workflow-rule port (X1, W2, W3, X2). Lane run 50340104188: Linux 1134 passed, 0 failed, 2 skipped; Windows 1102 passed, 12 failed (the installer checks), 11 skipped.
+- Batch 10 adds F12 and F18. Lane run 50341707029: Linux 1196 passed, 0 failed, 0 skipped; Windows 1162 passed, 12 failed (the installer checks), 11 skipped. F18 was also proven by a mutant branch: the mutant failed exactly F18's ten cases.
 
 ## How to check
 
@@ -31,7 +32,7 @@ perl selftest.pl .
 
 Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check that passes there and fails here is a regression. Each commit message says what it fixes and why.
 
-## Fixed on this branch (27 findings, P1 and P2, plus 1 found while fixing, plus 1 from the macOS review)
+## Fixed on this branch (29 findings, P1 and P2, plus 1 found while fixing, plus 1 from the macOS review)
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
@@ -66,6 +67,8 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | F27 | low | A workflow-list entry with a non-numeric pid crashes the check and blocks every Workflow launch; INSTALL.md says a damaged list reads as no runs. | 0806e974ffba |
 | F39 | low | The Workflow remote-isolation refusal matches only one spelling of the script text. | 6c46cabbf3a0 |
 | P2 | likely, unconfirmed | Rule set 2 depends on undocumented Workflow output shapes and on /private/tmp, and a mismatch fails open. | 8aa434283a74 |
+| F12 | medium | git commands that rewrite the working tree (checkout, reset --hard, stash, merge and others) can replace a tracked .claude/settings.json without the settings rule seeing it. | see log |
+| F18 | medium | Self-test gap: it cannot tell which rule refuses a hook-disabling `claude --settings` call. | fbce45e402ad |
 
 ## Other work on this branch
 
@@ -79,14 +82,12 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - A shared Windows path helper: cg_path_walk turns any Windows spelling of a path (a drive with either slash, /d/x, /cygdrive/d/x, \\?\ and \\.\ forms, UNC) into one Perl can open, with .. stopping at the root; cg_path_root gives the root it starts from. macOS and Linux are unchanged.
 - The workflow rules now work on Linux and Windows as well as macOS: they read the claude process's start time with /bin/ps or a ps on the PATH (X1), tell whether that process still runs and when it started (W2), and find a session's task output where Claude Code writes it on each system, never letting a TaskStop through unseen (W3). The settings rule protects each system's own managed settings folder (X2).
 
-## Pending in this round (4, plus 4 from the macOS review)
+## Pending in this round (2, plus 4 from the macOS review)
 
 Code fixes, one commit each, each with self-test cases that fail before the fix and pass after it:
 
 | Item | Severity | What is wrong |
 |---|---|---|
-| F12 | medium | git commands that rewrite the working tree (checkout, reset --hard, stash, merge and others) can replace a tracked .claude/settings.json without the settings rule seeing it. |
-| F18 | medium | Self-test gap: it cannot tell which rule refuses a hook-disabling `claude --settings` call. |
 | F21 | medium | Self-test gap: the snippet's matcher, timeouts, onFailure and event wiring are never asserted. |
 
 Doc corrections, in one commit:
