@@ -3703,7 +3703,7 @@ EOD
   my ($icls, $iwhy) = (!-f $ib || !-f $mg || !-f $sn) ? ('package', "no install.sh, merge-settings.py or settings.snippet.json in $dir")
     : (!-x '/bin/bash' || !@py) ? ('tools', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)')
     : ($tform !~ m{^/[A-Za-z0-9 ._+,()\@~/-]+$}) ? ('path', 'the path of the throwaway folder has characters the hook commands cannot carry') : ('', '');
-  if (my $inst_sec = section('installer copies', 86, $icls, $iwhy)) {   # 86 checks: every check below, those of the sections inside it too
+  if (my $inst_sec = section('installer copies', 87, $icls, $iwhy)) {   # 87 checks: every check below, those of the sections inside it too
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
     my $wform = sub {   # Windows only: the path /x/y of Git Bash as a Windows program is given it, C:/x/y
       my ($p) = @_; my $w = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $x = qx(cygpath -m \Q$p\E); chomp $x; $x }; $w =~ s{\\}{/}g; return $w };
@@ -3884,6 +3884,21 @@ EOD
       check('installer, Windows: ... and with only Git Bash\'s own folders on the PATH (the bin folder of its MSYSTEM prefix that holds git.exe, /usr/bin, /bin), as for a portable Git that is not on the PATH, install.sh refuses and copies nothing', $qok && -f "$qown/git.exe" && $q2rc != 0 && $q2o =~ /needs Git for Windows/ && !-e "$ih/guard-gitpath2", "git.exe in $qown: " . (-f "$qown/git.exe" ? 'yes' : 'no') . ' (looked in ' . join(', ', map { "$_/bin" } @qpre) . '); guard folder made: ' . (-e "$ih/guard-gitpath2" ? 'yes' : 'no') . "; rc=$q2rc $q2o");
       $sec->done;
     }
+    # A native Windows perl (Strawberry Perl, ActiveState: $^O MSWin32) reads PATH and paths as Windows writes them, so the guard's lookups of its tools
+    # and paths go wrong under it (item 8): on Windows install.sh takes Git Bash's perl, /usr/bin/perl, and refuses a native one it finds on PATH
+    # instead. A copy of install.sh that sees a Windows system name and finds no /usr/bin/perl stands for that system, a perl first on PATH that
+    # answers $^O as MSWin32 (and else runs this perl) for the native one, and the same answering msys for the control
+    my ($pk8, $ok8) = $pkcopy->('inst-pkg-nativeperl', '"$(uname -s)"', '"MINGW64_NT-cg-selftest"', 'perl=/usr/bin/perl', 'perl=/nonexistent/cg-selftest/perl');
+    my @n8;
+    for my $os8 ('MSWin32', 'msys') {
+      my $b8 = "$ih/perl8-$os8"; mkdir $b8;
+      open(my $f8, '>', "$b8/perl") or die "$b8/perl: $!"; print $f8 "#!/bin/sh\nif [ \"\$1\" = -e ] && [ \"\$2\" = 'print \$^O' ]; then printf '%s' '$os8'; exit 0; fi\nexec '$PERL' \"\$\@\"\n"; close $f8; chmod 0755, "$b8/perl";
+      my $s8 = "$ih/settings-perl8-$os8.json"; open(my $sh8, '>', $s8) or die "$s8: $!"; print $sh8 '{"theme":"dark"}'; close $sh8;
+      my ($o, $rc) = $runi->("$pk8/install.sh", {PATH => "$b8:$xpath", CLAUDE_CODE_GIT_BASH_PATH => $xwin->("$ih/gbp/BASH.EXE")}, '--settings', $s8, '--dest', "$ih/guard-perl8-$os8", '--root', $ir1);
+      push @n8, [$o, $rc, -e "$ih/guard-perl8-$os8" ? 1 : 0, ($slurp->($s8) // '') eq '{"theme":"dark"}' ? 1 : 0, "$b8/perl"];
+    }
+    my ($n8n, $n8c) = @n8;
+    check("installer, Windows: when there is no /usr/bin/perl, a native Windows perl found on PATH (\$^O MSWin32, such as Strawberry Perl) is refused by name, with Git Bash's perl as the way out, and nothing is copied or changed; a perl that reports msys is not refused for it (the control) (item 8)", $ok8 && $n8n->[1] != 0 && $n8n->[0] =~ /needs the perl of Git Bash/ && index($n8n->[0], $n8n->[4]) >= 0 && !$n8n->[2] && $n8n->[3] && $n8c->[0] !~ /needs the perl of Git Bash/, ($ok8 ? '' : 'install.sh has no "$(uname -s)" or no perl=/usr/bin/perl; ') . "MSWin32: rc=$n8n->[1] guard folder made: $n8n->[2] $n8n->[0] | msys: rc=$n8c->[1] $n8c->[0]");
     # Windows (W8): under Git Bash, install.sh gives Python (a Windows program there) the guard folder and the root as C:/x. The hook commands then hold
     # the guard folder as Git Bash writes it (/c/x: the hooks run in Git Bash, and its perl opens the launcher) and the root as Claude Code sends it, with
     # / for each backslash (D:/x); the check that runs when the launcher is missing also takes the root's Windows spellings, in any letter case.

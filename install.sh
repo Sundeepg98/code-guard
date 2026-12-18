@@ -78,6 +78,16 @@ case "$perl" in
   /*) ;;
   *) echo "no perl to run the guard: /usr/bin/perl is not there and there is no perl on PATH; nothing was copied to $dest and $settings was not changed" >&2; exit 1 ;;
 esac
+# On Windows the guard needs Git Bash's perl, an msys perl: /usr/bin/perl of Git for Windows, taken first above. A native Windows perl
+# (Strawberry Perl, ActiveState: $^O is MSWin32) found on PATH instead reads PATH and paths as Windows writes them, so the guard's lookups of
+# its tools (ps and the like) and of paths go wrong under it: it is refused here, by name
+if [ -n "$win" ]; then
+  pos="$("$perl" -e 'print $^O' 2>/dev/null || true)"; pos="${pos%$'\r'}"
+  case "$pos" in
+    msys|cygwin) ;;
+    *) echo "code-guard on Windows needs the perl of Git Bash, /usr/bin/perl of Git for Windows (an msys perl): $perl is not one (it reports \$^O as '${pos:-nothing}'; a native Windows perl such as Strawberry Perl reads PATH and paths as Windows writes them, and the guard's lookups go wrong under it). Repair or reinstall Git for Windows, which ships /usr/bin/perl, and run install.sh from its Git Bash; nothing was copied to $dest and $settings was not changed" >&2; exit 1 ;;
+  esac
+fi
 # Python for merge-settings.py: python3; on Windows the first of python3, python and the py launcher that runs Python 3
 py=(python3)
 if [ -n "$win" ]; then

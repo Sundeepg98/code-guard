@@ -36,6 +36,8 @@ so install.sh installs only when there is a Git Bash where Claude Code looks for
 absolute path to bash.exe), bin\bash.exe one folder above a git.exe in a folder on the PATH (the Git for Windows installer puts its cmd
 folder there; install.sh reads the PATH it runs with), C:\Program Files\Git or C:\Program Files (x86)\Git. The Git Bash install.sh runs in
 counts only when it is in one of those places. It looks only when it runs: see "If the guard breaks" for a Git moved or removed later.
+On Windows the perl is Git Bash's, /usr/bin/perl of Git for Windows; when that is not there, install.sh takes a perl on PATH only when it is an
+msys or cygwin perl, and refuses a native Windows perl (Strawberry Perl, ActiveState: `$^O` is MSWin32), whose PATH and paths the guard does not read.
 The hooks run perl without PERL5LIB, PERLLIB, PERL5OPT, PERL_UNICODE and PERLIO: when the environment Claude Code starts
 a hook with sets any of them, the launcher runs itself again without them.
 A lone surrogate escape (one that is not half of a pair) in the hook input is read as U+FFFD instead of stopping the hook.
