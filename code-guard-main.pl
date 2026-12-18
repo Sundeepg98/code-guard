@@ -688,7 +688,7 @@ sub handback_pre {   # a subagent's hand-back message is a subagent report: exem
 # approving message. It is never given to workflow agents or to agents launched by agents, and --held-grants 0 turns the whole thing off.
 sub held_on { return (defined $O{held_grants} ? $O{held_grants} : 1) ? 1 : 0 }
 sub agent_meta_path {   # Claude Code's sidecar file for an agent; the transcript_path of a hook call is the main session's, but a path inside the subagents folder is read as that folder too
-  my ($in, $aid) = @_; my $sdr = sess_dir($in); (my $proj = $in->{transcript_path} // '') =~ s{/[^/]*$}{}; my $sid = $in->{session_id} // '';
+  my ($in, $aid) = @_; my $sdr = sess_dir($in); my $tp = $in->{transcript_path} // ''; (my $proj = cg_path_walk($tp) // $tp) =~ s{/[^/]*$}{}; my $sid = $in->{session_id} // '';
   return $proj =~ m{/\Q$sid\E/subagents$} ? "$proj/agent-$aid.meta.json" : "$sdr/subagents/agent-$aid.meta.json";
 }
 sub meta_seen {   # the sidecar of an agent as it was first seen (the first hooked call after it appeared, by anyone), so rewriting it later changes nothing
@@ -725,7 +725,7 @@ sub grant_valid {   # why not, or undef when the grant still holds
 sub prompt_origin {   # 'human', 'other' (only non-human prompts at the record's time) or 'unknown' (nothing to judge by: no transcript, no prompt row within 5 s); only 'human' keeps the record
   my ($in, $rec) = @_;
   my $ep = $rec->{epoch}; return 'unknown' unless defined $ep && !ref $ep && $ep =~ /^\d+$/;
-  my $tp = $in->{transcript_path}; return 'unknown' unless defined $tp && !ref $tp && length $tp;
+  my $tp = $in->{transcript_path}; return 'unknown' unless defined $tp && !ref $tp && length $tp; $tp = cg_path_walk($tp);   # on windows its folders end at \ too (W1)
   my $sid = $in->{session_id}; $tp =~ s{/\Q$sid\E/subagents/(?:workflows/[\w.-]+/)?[^/]*$}{/$sid.jsonl} if defined $sid && !ref $sid && $sid =~ /^[\w.-]+\z/;   # an agent's call: the main transcript
   return 'unknown' unless -f $tp;
   my $size = -s $tp; my $want = $size < 4_194_304 ? $size : 4_194_304;
@@ -1010,7 +1010,7 @@ sub prompt_hook {   # stores only the stop and settings flags, the time and the 
   return undef;
 }
 sub transcript_last_human {
-  my ($tp, $sid) = (shift // '', shift); $tp =~ s{/\Q$sid\E/subagents/(?:workflows/[\w.-]+/)?[^/]*$}{/$sid.jsonl} if defined $sid && !ref $sid && $sid =~ /^[\w.-]+\z/; return undef unless -f $tp;   # an agent's call can carry its own transcript path (subagents/agent-ID.jsonl, or subagents/workflows/RUN/agent-ID.jsonl for a workflow agent): read this session's main transcript
+  my ($tp, $sid) = (shift // '', shift); $tp = cg_path_walk($tp) // $tp; $tp =~ s{/\Q$sid\E/subagents/(?:workflows/[\w.-]+/)?[^/]*$}{/$sid.jsonl} if defined $sid && !ref $sid && $sid =~ /^[\w.-]+\z/; return undef unless -f $tp;   # an agent's call can carry its own transcript path (subagents/agent-ID.jsonl, or subagents/workflows/RUN/agent-ID.jsonl for a workflow agent): read this session's main transcript
   my $size = -s $tp; my $want = $size < 4_194_304 ? $size : 4_194_304;
   open my $fh, '<', $tp or return undef; seek($fh, $size - $want, 0); my $buf = ''; read($fh, $buf, $want); close $fh;
   for my $l (reverse split /\n/, $buf) {
@@ -1094,7 +1094,7 @@ sub start_same {   # 0 when the start time read now shows that another process h
   return 0 if $kt eq $kn || ($kn eq '' && ($kt eq 'l' || $kt eq 'p')) || ($kt eq 'wd' && $kn eq 'wt');
   return 1;
 }
-sub sess_dir { my $in = shift; (my $proj = $in->{transcript_path} // '') =~ s{/[^/]*$}{}; return "$proj/" . ($in->{session_id} // '') }
+sub sess_dir { my $in = shift; my $tp = $in->{transcript_path} // ''; (my $proj = cg_path_walk($tp) // $tp) =~ s{/[^/]*$}{}; return "$proj/" . ($in->{session_id} // '') }
 sub wfd { my $d = "$O{state}/workflows"; mkp($d); $d }
 sub journal_info {
   my $j = shift; return undef unless $j && -f $j;
@@ -1344,31 +1344,34 @@ sub cfg_innocent {   # 1 when the text has nothing in it that could name a setti
   my $t = shift // ''; $t = cfg_strip_projects($t) if $t =~ /\.claude/i;
   return ($t =~ /[^\x00-\x7f]/ || $t =~ /[~\$\x60*?\[{\\]/ || $t =~ /claude|setting|guard|hook/i) ? 0 : 1;
 }
-sub real_path {   # absolute path as the kernel resolves it: each symlink is followed before the next ".." is applied; what does not exist is kept as written. Names are looked up as UTF-8 bytes and kept as characters. Nothing is looked up under /home or /net (autofs: the lookup can stall) unless HOME is there.
+sub real_path {   # absolute path as the kernel resolves it: each symlink is followed before the next ".." is applied; what does not exist is kept as written. Names are looked up as UTF-8 bytes and kept as characters. Nothing is looked up under /home or /net (autofs: the lookup can stall) unless HOME is there. On windows the path is first spelled as cg_path_walk gives it (D:/x/y), and .. stops at its root (D:/, //server/share/ or /), which cg_path_root gives (W1).
   my ($p, $cwd, $nofinal) = @_; return undef unless defined $p && length $p;
-  my $hm = $ENV{HOME} // ''; utf8::decode($hm);
-  $p =~ s{^~(?=/|$)}{$hm}e; $p = abspath($p, $cwd // '/'); $p =~ s{^/System/Volumes/Data(?=/|$)}{}i;
-  my @todo = grep { $_ ne '' && $_ ne '.' } split m{/+}, $p; my (@cur, $links, $gone); $links = 0;
-  if (@todo && $todo[0] =~ /^(?:home|net)$/ && $hm !~ m{^/(?:home|net)(?:/|$)}) { $gone = 1 }
+  my $os = cg_os(); my $hm = $ENV{HOME} // ''; utf8::decode($hm);
+  $p = cg_path_walk($p, $os) // $p;   # on windows \ separates, so ~\x is ~/x as well
+  $p =~ s{^~(?=/|$)}{$hm}e; $p = abspath($p, $cwd // '/'); $p = cg_path_walk($p, $os) // $p; $p =~ s{^/System/Volumes/Data(?=/|$)}{}i;   # abspath keeps a Git Bash spelling as given: walked here, so the root cut below is the walked path's
+  my $rt = cg_path_root($p, $os) // ''; $p = substr($p, length $rt); $rt = '/' unless length $rt;   # the root, which .. never climbs above (a path still relative is taken from /, as before)
+  my (@cur, $links, $gone); $links = 0;
+  my $hop = sub { my $t = cg_path_walk($_[0], $os) // $_[0]; my $tr = cg_path_root($t, $os) // ''; if (length $tr) { @cur = (); $rt = $tr; $t = substr($t, length $tr) } return grep { $_ ne '' && $_ ne '.' } split m{/+}, $t };   # a link's target as names to walk: an absolute one starts again at its own root
+  my @todo = grep { $_ ne '' && $_ ne '.' } split m{/+}, $p;
+  if ($rt eq '/' && @todo && $todo[0] =~ /^(?:home|net)$/ && $hm !~ m{^/(?:home|net)(?:/|$)}) { $gone = 1 }
   while (@todo) {
     my $c = shift @todo;
     if ($c eq '..') { pop @cur; next }
     if ($gone) { push @cur, $c; next }
-    my $b = '/' . join('/', @cur, $c);
-    if (%CFG_LINKS && exists $CFG_LINKS{fc $b}) { return '/' . join('/', @cur, $c, @todo) if ++$links > 40; my $t = $CFG_LINKS{fc $b}; @cur = () if $t =~ m{^/}; unshift @todo, grep { $_ ne '' && $_ ne '.' } split m{/+}, $t; next }   # a link made on this line
+    my $b = $rt . join('/', @cur, $c);
+    if (%CFG_LINKS && exists $CFG_LINKS{cg_path_key($b)}) { return $rt . join('/', @cur, $c, @todo) if ++$links > 40; unshift @todo, $hop->($CFG_LINKS{cg_path_key($b)}); next }   # a link made on this line
     utf8::encode($b);
     my @l = lstat($b);
     if (!@l) { $gone = 1; push @cur, $c; next }
     if (-l _) {
       if ($nofinal && !@todo) { push @cur, $c; next }
-      return '/' . join('/', @cur, $c, @todo) if ++$links > 40;
+      return $rt . join('/', @cur, $c, @todo) if ++$links > 40;
       my $t = readlink($b); if (!defined $t || !length $t) { $gone = 1; push @cur, $c; next }
-      utf8::decode($t); @cur = () if $t =~ m{^/};
-      unshift @todo, grep { $_ ne '' && $_ ne '.' } split m{/+}, $t; next;
+      utf8::decode($t); unshift @todo, $hop->($t); next;
     }
     push @cur, $c;
   }
-  return '/' . join('/', @cur);
+  return $rt . join('/', @cur);
 }
 sub guard_dirs { my @g; for my $p ($O{guard_dir}, $O{state}, (length($ENV{HOME} // '') ? "$ENV{HOME}/.claude/code-guard" : ())) { next unless defined $p && length $p; push @g, $p; my $r = real_path($p, '/'); push @g, $r if defined $r } return uniq(@g) }
 my %PT_STATC;   # stat results by path for the command being judged
@@ -1380,16 +1383,18 @@ sub managed_dirs {   # the folders where Claude Code reads managed settings on t
   my @k = grep { defined && m{\A[a-z]:/} } map { cg_path_key("$_/ClaudeCode") } 'C:/Program Files', 'C:/PROGRA~1', grep { defined && !ref && length } $ENV{ProgramFiles}, $ENV{PROGRAMFILES};
   return uniq(map { ($_, '/' . substr($_, 0, 1) . substr($_, 2)) } @k);
 }
+sub pt_key { my $k = cg_path_key($_[0]); $k =~ s{^/system/volumes/data(?=/|$)}{}i if defined $k; return $k }   # the form protected paths are compared in: cg_path_key (case folded on darwin and windows, kept on linux), with macOS's /System/Volumes/Data firmlink taken off; undef for no path (W1)
 sub pt_init {
   my $key = join("\0", map { $_ // '' } $ENV{HOME}, $O{root}, $O{guard_dir}, $O{state}, $ENV{CLAUDE_CONFIG_DIR}, $ENV{CLAUDE_PROJECT_DIR}, cg_os(), $ENV{ProgramFiles}, $ENV{PROGRAMFILES});
   return if defined $PT{key} && $PT{key} eq $key;
   %PT = (key => $key);
   my $rp = sub { my $p = shift; return () unless defined $p && length $p; my $r = real_path($p, '/'); return ($p, defined $r ? $r : ()) };
-  $PT{homes} = [uniq(map { fc } grep { length } $rp->($ENV{HOME}))];
-  $PT{roots} = [uniq(map { fc } grep { length } $rp->($O{root}))];
-  $PT{guards} = [uniq(map { fc } guard_dirs())];
-  $PT{cfgdirs} = [uniq(map { fc } grep { length && m{^/} } $rp->($ENV{CLAUDE_CONFIG_DIR}))];
-  $PT{projdirs} = [uniq(map { fc } grep { length && m{^/} } $rp->($ENV{CLAUDE_PROJECT_DIR}))];
+  my $dk = sub { map { my $k = pt_key($_); defined $k ? $k =~ s{/\z}{}r : () } @_ };   # the keys of folders, without the / that a root keeps (/ gives '', d:/ gives d:), so that "$d/" starts what is inside one
+  $PT{homes} = [uniq($dk->(grep { length } $rp->($ENV{HOME})))];
+  $PT{roots} = [uniq($dk->(grep { length } $rp->($O{root})))];
+  $PT{guards} = [uniq($dk->(guard_dirs()))];
+  $PT{cfgdirs} = [uniq($dk->(grep { length && length(cg_path_root($_) // '') } $rp->($ENV{CLAUDE_CONFIG_DIR})))];
+  $PT{projdirs} = [uniq($dk->(grep { length && length(cg_path_root($_) // '') } $rp->($ENV{CLAUDE_PROJECT_DIR})))];
   $PT{managed_dirs} = [managed_dirs()];   # managed-settings.json, managed-settings.d/ and managed-mcp.json live there: the strings the wildcard check matches
   $PT{managed_keys} = [uniq(grep { defined } map { cg_path_key($_) } @{$PT{managed_dirs}})];   # and their path keys, which protected_target compares
   $PT{managed_pfx} = cg_os() eq 'darwin' ? ['/library/managed preferences/com.anthropic.claudecode'] : [];   # the MDM plist (macOS)
@@ -1422,17 +1427,17 @@ sub pt_inodes2 {   # inode keys of the guard files and of the project settings f
   $PT{fino} = \%f;
 }
 sub pt_alias {   # the guard folder or a settings file reached under another name (a hard link, an alias folder): compared by device and inode
-  my $p = shift; return undef unless defined $p && $p =~ m{^/}; pt_inodes();
+  my $p = shift; my $pr = cg_path_root($p) // ''; return undef unless length $pr; pt_inodes();   # an absolute path; $pr: its root (/, D:/, //server/share/)
   my $hm = $ENV{HOME} // ''; return undef if $p =~ m{^/(?:home|net)(?:/|$)} && $hm !~ m{^/(?:home|net)(?:/|$)};   # autofs: a lookup can stall
   my $q = $p;
   for (1 .. 4) {
     my @s = exists $PT_STATC{$q} ? @{$PT_STATC{$q}} : @{$PT_STATC{$q} = [$CFG_NOFINAL ? lstat($q) : stat($q)]};   # rm and unlink act on a link itself
     if (@s) { my $k = "$s[0]:$s[1]"; return $PT{ino}{$k} if $PT{ino}{$k}; return 'the code-guard folder' if $PT{dirino}{$k}; if ($s[3] > 1 && -f $q) { pt_inodes2(); return $PT{fino}{$k} if $PT{fino}{$k} } return undef }
-    last unless $q =~ s{/[^/]+/*$}{} && length $q;
+    last unless $q =~ s{/[^/]+/*$}{} && length($q) >= length $pr;   # the root itself is never looked at: / leaves '', D:/ leaves D:
   }
   return undef;
-}sub protected_target {   # why, when the (absolute) path is a Claude Code settings file, the code-guard folder or a managed settings location; compared case-insensitively (APFS)
-  my $p = shift; return undef unless defined $p && length $p; pt_init(); my $lp = fc $p; $lp =~ s{^/system/volumes/data(?=/|$)}{};
+}sub protected_target {   # why, when the (absolute) path is a Claude Code settings file, the code-guard folder or a managed settings location; compared by pt_key: letter case folds on macOS and Windows and counts on Linux, and on Windows each spelling of a path is that path (W1)
+  my $p = shift; return undef unless defined $p && length $p; pt_init(); my $lp = pt_key($p) // return undef;
   for my $h (@{$PT{homes}}) { return 'your user settings file' if $lp =~ m{^\Q$h\E/\.claude/settings[^/]*\.json$} }
   for my $r (@{$PT{roots}}) { return "a project settings file under $O{root}" if $lp =~ m{^\Q$r\E/(?:[^/]+/)*\.claude/settings[^/]*\.json$} }
   for my $g (@{$PT{guards}}) { return 'the code-guard folder' if $lp eq $g || index($lp, "$g/") == 0 }
@@ -1445,7 +1450,7 @@ sub pt_alias {   # the guard folder or a settings file reached under another nam
   return pt_alias($p);
 }
 sub cfg_parent {   # why, when the path is the .claude folder that directly holds a settings file (your own, or a project's under the root)
-  my $r = shift; return undef unless defined $r && length $r; pt_init(); my $lp = fc $r; $lp =~ s{^/system/volumes/data(?=/|$)}{};
+  my $r = shift; return undef unless defined $r && length $r; pt_init(); my $lp = pt_key($r) // return undef;
   for my $h (@{$PT{homes}}) { return 'the folder that holds your user settings' if $lp eq "$h/.claude" }
   for my $rt (@{$PT{roots}}) { return "a .claude folder under $O{root}" if $lp =~ m{^\Q$rt\E/(?:[^/]+/)*\.claude$} }
   return undef;
@@ -1553,11 +1558,11 @@ sub cfg_subst {   # the word with $NAME, its braced form and the braced forms wi
 sub cfg_inside {   # why, when the path is protected or is a folder that holds a settings file or the code-guard folder
   my $r = shift; my $why = protected_target($r); return $why if $why;
   return undef unless defined $r && length $r && $r ne '/';
-  my $lr = fc $r;
-  for my $h (uniq(grep { length } ($ENV{HOME} // '', real_path($ENV{HOME} // '', '/') // ''))) { return 'a folder that holds your user settings' if index(fc("$h/.claude/settings.json"), "$lr/") == 0 }
-  for my $g (guard_dirs()) { return 'a folder that holds the code-guard folder' if index(fc $g, "$lr/") == 0 }
+  my $lr = pt_key($r) // return undef; $lr =~ s{/\z}{};   # a drive root keeps its / (d:/): without it, "$lr/" starts what is inside
+  for my $h (uniq(grep { length } ($ENV{HOME} // '', real_path($ENV{HOME} // '', '/') // ''))) { return 'a folder that holds your user settings' if index(pt_key("$h/.claude/settings.json") // '', "$lr/") == 0 }
+  for my $g (guard_dirs()) { return 'a folder that holds the code-guard folder' if index(pt_key($g) // '', "$lr/") == 0 }
   for my $rt (uniq($O{root}, real_path($O{root}, '/') // $O{root})) {
-    my $lrt = fc $rt;
+    my $lrt = pt_key($rt) // next; $lrt =~ s{/\z}{};
     return "a folder that holds settings files under $O{root}" if index("$lrt/.claude", "$lr/") == 0 || $lr =~ m{^\Q$lrt\E/(?:[^/]+/)*\.claude$};
   }
   return undef;
@@ -1576,13 +1581,13 @@ sub gi_dirs {   # the projects folders, folded: ~/.claude/projects, $CLAUDE_CONF
   return @{$PT{gi}} if $PT{gi} && ($PT{gikey} // '') eq $key;
   my @p;
   push @p, "$ENV{HOME}/.claude/projects" if length($ENV{HOME} // '');
-  push @p, "$ENV{CLAUDE_CONFIG_DIR}/projects" if ($ENV{CLAUDE_CONFIG_DIR} // '') =~ m{^/};
-  push @p, "$1/projects" if $tp =~ m{^(/.*)/projects/[^/]+/(?:[^/]+\.jsonl|[^/]+/subagents/(?:workflows/[^/]+/)?[^/]+)\z};
-  my @all = uniq(grep { length && $_ ne '/' } map { my $x = fc $_; $x =~ s{^/system/volumes/data(?=/|$)}{}; $x =~ s{/+\z}{}; $x } map { ($_, real_path($_, '/') // ()) } @p);
+  push @p, "$ENV{CLAUDE_CONFIG_DIR}/projects" if length(cg_path_root($ENV{CLAUDE_CONFIG_DIR} // '') // '');
+  my $tw = cg_path_walk($tp) // ''; push @p, "$1/projects" if length(cg_path_root($tw) // '') && $tw =~ m{^(.+)/projects/[^/]+/(?:[^/]+\.jsonl|[^/]+/subagents/(?:workflows/[^/]+/)?[^/]+)\z};
+  my @all = uniq(grep { length && $_ ne '/' } map { my $x = pt_key($_) // ''; $x =~ s{/+\z}{}; $x } map { ($_, real_path($_, '/') // ()) } @p);
   $PT{gikey} = $key; $PT{gi} = \@all; return @all;
 }
 sub guard_input {   # why, when the absolute (resolved) path is a file code-guard reads in a projects folder, told by its place and name whether or not it exists yet
-  my $p = shift; return undef unless defined $p && length $p; my $lp = fc $p; $lp =~ s{^/system/volumes/data(?=/|$)}{};
+  my $p = shift; return undef unless defined $p && length $p; my $lp = pt_key($p) // return undef;
   for my $d (gi_dirs()) {
     next unless index($lp, "$d/") == 0; my $rel = substr($lp, length($d) + 1);
     return 'a session transcript that code-guard reads' if $rel =~ m{\A[^/]+/[^/]+\.jsonl\z};
@@ -1593,7 +1598,7 @@ sub guard_input {   # why, when the absolute (resolved) path is a file code-guar
   return undef;
 }
 sub gi_could {   # 1 when a file guard_input names could lie under the (resolved) folder: a projects folder or one above it, a project folder, a session folder, its subagents and workflows folders, and subagents/workflows with its run folders. Any other folder in a projects folder (a result folder in workflows, tool-results) can't hold one, whatever its size
-  my $p = shift; return 0 unless defined $p && length $p; my $lp = fc $p; $lp =~ s{^/system/volumes/data(?=/|$)}{}; $lp =~ s{/+\z}{};
+  my $p = shift; return 0 unless defined $p && length $p; my $lp = pt_key($p) // return 0; $lp =~ s{/+\z}{};
   for my $d (gi_dirs()) {
     return 1 if !length $lp || $lp eq $d || index("$d/", "$lp/") == 0;
     next unless index($lp, "$d/") == 0;
@@ -1616,7 +1621,7 @@ sub gi_walk {   # calls $f on each file path below the folder (bytes), breadth f
   return undef;
 }
 sub gi_folder {   # why, when the absolute (resolved) path is a projects folder, a folder above one, or a folder in one that holds a file code-guard reads
-  my $p = shift; return undef unless defined $p && length $p; my $lp = fc $p; $lp =~ s{^/system/volumes/data(?=/|$)}{}; $lp =~ s{/+\z}{};
+  my $p = shift; return undef unless defined $p && length $p; my $lp = pt_key($p) // return undef; $lp =~ s{/+\z}{};
   for my $d (gi_dirs()) {
     return 'a folder that holds the session transcripts code-guard reads' if !length $lp || $lp eq $d || index("$d/", "$lp/") == 0;
     next unless index($lp, "$d/") == 0;
@@ -1637,7 +1642,7 @@ sub gi_hit {   # why, when a write to the (resolved) path would change a file co
 }
 sub gi_copy_in {   # why, when a folder copied or moved whole to $dest would put a file code-guard reads in a projects folder: each file under it is looked at where it would land (into DEST/NAME, or into DEST itself)
   my ($src, $dest) = @_; return undef unless defined $src && defined $dest && length $src && length $dest;
-  my $ld = fc $dest; $ld =~ s{^/system/volumes/data(?=/|$)}{}; $ld =~ s{/+\z}{};
+  my $ld = pt_key($dest) // return undef; $ld =~ s{/+\z}{};
   return undef unless grep { index("$ld/", "$_/") == 0 || index("$_/", "$ld/") == 0 } gi_dirs();   # only a destination in a projects folder, or above one
   (my $s = $src) =~ s{/+\z}{}; my $bs = $s; utf8::encode($bs); return undef unless length $s && -d $bs;
   my $bn = basename1($s); (my $dd = $dest) =~ s{/+\z}{};
@@ -1724,7 +1729,7 @@ sub cfg_lex {   # a small sh lexer for the settings check: simple commands with 
         my $j = $i + 1;
         while ($j < $n && substr($s, $j, 1) ne '"') {
           my $d = substr($s, $j, 1);
-          if ($d eq '\\' && $j + 1 < $n) { my $e = substr($s, $j + 1, 1); $t .= $e unless $e eq "\n"; $j += 2; next }   # a backslash before a newline is a line continuation
+          if ($d eq '\\' && $j + 1 < $n) { my $e = substr($s, $j + 1, 1); $t .= ($e =~ /[\$\x60"\\]/ ? $e : "\\$e") unless $e eq "\n"; $j += 2; next }   # a backslash before a newline is a line continuation; in double quotes a backslash quotes only $, a backtick, " and \, and before any other character it stays, as sh keeps it, so "C:\Users\x" is C:\Users\x (W1)
           if ($d eq '$' && substr($s, $j + 1, 1) eq '(') { my ($raw, $nj) = $sub->($j); $t .= $raw; $j = $nj; next }
           $wgl = 1 if $d eq '$';   # a live $( ) inside double quotes: kept in the word as written, its body lexed as commands of its own
           if ($d eq "\x60") { my ($raw, $nj) = $bt->($j); $t .= $raw; $j = $nj; next }
@@ -2435,7 +2440,7 @@ sub cfg_reader_ok {   # 1 when the command is a plain use of a known reader: not
     if ($b eq 'cp' || $b eq 'ditto' || $b eq 'rsync') { for my $sp (@src) { my $bn = basename1($sp); return 0 if length $bn && protected_target("$r/$bn") } }
   }
   return 1;
-}sub cfg_norm { my ($p, $cw) = @_; $p = abspath($p, $cw // '/'); my @n; for (split m{/+}, $p) { next if $_ eq '' || $_ eq '.'; if ($_ eq '..') { pop @n } else { push @n, $_ } } return '/' . join('/', @n) }
+}sub cfg_norm { my ($p, $cw) = @_; $p = abspath($p, $cw // '/'); $p = cg_path_walk($p) // $p; my $rt = cg_path_root($p) // ''; $p = substr($p, length $rt); $rt = '/' unless length $rt; my @n; for (split m{/+}, $p) { next if $_ eq '' || $_ eq '.'; if ($_ eq '..') { pop @n } else { push @n, $_ } } return $rt . join('/', @n) }   # .. stops at the root (/, D:/ or //server/share/)
 sub cfg_seq {   # {a..c} and {1..9..2}: the words of a brace sequence (at most 64)
   my ($a, $b, $st) = @_; my @r;
   if ($a =~ /^-?\d+$/ && $b =~ /^-?\d+$/) { my $s = ($st && $st != 0) ? abs($st) : 1; if ($a <= $b) { for (my $k = $a; $k <= $b && @r < 513; $k += $s) { push @r, $k } } else { for (my $k = $a; $k >= $b && @r < 513; $k -= $s) { push @r, $k } } }
@@ -2511,7 +2516,7 @@ sub cfg_glob_names {   # [why, what] when a word with wildcards or unresolved sp
   my @anch = cfg_anchors(); pt_init(); my @dirs = (@{$PT{guards}}, @{$PT{managed_dirs}});
   if ($nw > 8) {   # too many wildcards for a regex: the literal pieces must occur in order in a protected path (a necessary condition, so never too lax)
     my @fr = grep { length } split /[*?\x01]|\[[^\]]*\]/, fc($abs);
-    for my $a (@anch, map { "$_/x" } @dirs) { my ($p, $ok) = (0, 1); for my $f (@fr) { my $q = index($a, $f, $p); if ($q < 0) { $ok = 0; last } $p = $q + length $f } return [(protected_target($a) // cfg_parent($a) // 'a protected path'), $abs] if $ok }
+    for my $a (@anch, map { "$_/x" } @dirs) { my ($p, $ok, $la) = (0, 1, fc $a); for my $f (@fr) { my $q = index($la, $f, $p); if ($q < 0) { $ok = 0; last } $p = $q + length $f } return [(protected_target($a) // cfg_parent($a) // 'a protected path'), $abs] if $ok }
     return undef;
   }
   my $qr = eval { qr/$re/i } or return ['a pattern that code-guard cannot read, in a word that names a Claude Code or guard folder', $abs];
@@ -2618,8 +2623,9 @@ sub cfg_names_word {   # [why, what] when one word of a command names a protecte
   return undef if $x =~ m{^[A-Za-z][A-Za-z0-9+.-]*://} && $x !~ m{^file://}i;   # a URL is not a path
   cfg_tick();
   my $xt = $x =~ /[\$\x60]/ ? cfg_unres($x) : $x;   # blanks inside a command substitution do not make the word a sentence
-  if (!$force && $xt =~ /\s/ && $xt !~ m{^(?:/|~|\x01|\.\.?/)}) {   # a sentence or a program text, not a path: cfg_text_names looks inside it; a relative path with a few blanks in a folder name is still a path
-    return ($x =~ m{^([^/]*)/} && ($1 =~ tr/ //) <= 2 && length($x) < 400 && $x !~ /['"\x60;|&<>(),=]/) ? cfg_one($x, $cw, $lit) : undef;
+  my $xw = cg_path_walk($xt) // $xt;   # on windows D:\x y, \\server\share\x y and ..\x y are paths as well (W1)
+  if (!$force && $xt =~ /\s/ && $xw !~ m{^(?:~|\x01|\.\.?/)} && !length(cg_path_root($xw) // '')) {   # a sentence or a program text, not a path: cfg_text_names looks inside it; a relative path with a few blanks in a folder name is still a path
+    return ((cg_path_walk($x) // $x) =~ m{^([^/]*)/} && ($1 =~ tr/ //) <= 2 && length($x) < 400 && $x !~ /['"\x60;|&<>(),=]/) ? cfg_one($x, $cw, $lit) : undef;
   }
   my @cand = ($x);
   if ($x =~ /^-/) { if ($x =~ /^-[^=]*=(.+)$/s) { @cand = ($1) } elsif ($x =~ /^-[A-Za-z]{1,3}([\/~\$.].*)$/s) { @cand = ($1) } else { return undef } }   # --opt=value and -oPATH
@@ -2639,7 +2645,7 @@ sub cfg_one {   # one expanded word: [why, what] when it names a protected path 
   my ($w, $cw, $lit) = @_; return undef unless defined $w && length $w;
   my $e = cfg_expand($w);
   if ($e =~ /[\$\x60]/) {   # a variable or substitution we could not resolve: judge by the literal tail, and with each unresolved span as a wildcard
-    my $l = fc($e);
+    my $l = fc(cg_path_walk($e) // $e);   # on windows a \ separates, so the tail rules below see /
     return ['your user settings file', $e] if $l =~ m{\.claude/settings[^/]*\.json$};
     return ['the code-guard folder', $e] if $l =~ m{(?:^|/)code-guard(?:/|$)};
     return undef if $e =~ m{^[\$\x60]};   # starts with an unresolved span: only the tail rules above
@@ -2656,7 +2662,7 @@ sub cfg_hot {   # the folder we are in is protected: any bare name in it reaches
   my $r = real_path($cw, '/'); return $CFG_HOTC{$cw} = (defined $r && protected_target("$r/x")) ? 1 : 0;
 }
 sub cfg_projects_ok {   # a path under .claude/projects once ../ and ./ are applied: those tokens are not a settings or guard path; $bare: the projects folder itself counts too
-  my ($p, $bare) = @_; my @n; for (split m{/+}, $p) { next if $_ eq '' || $_ eq '.'; if ($_ eq '..') { pop @n } else { push @n, fc $_ } }
+  my ($p, $bare) = @_; my @n; for (split m{/+}, cg_path_walk($p) // $p) { next if $_ eq '' || $_ eq '.'; if ($_ eq '..') { pop @n } else { push @n, fc $_ } }
   for my $i (0 .. $#n - ($bare ? 1 : 2)) { return 1 if $n[$i] eq '.claude' && $n[$i + 1] eq 'projects' }
   return 0;
 }sub cfg_strip_projects {   # blank out path tokens that sit under .claude/projects once ../ is applied
@@ -2950,7 +2956,7 @@ sub cfg_opaque {   # [why, what, 'opaque', who] for each command that names a pr
         my ($tg, $lk) = ($p[0], @p > 1 ? $p[1] : basename1($p[0])); my $te = cfg_expand($tg); my $tabs;
         if ($te =~ /[\$\x60*?\[{]/) { my $u = cfg_unres($te); my ($re) = cfg_glob_re(cfg_norm($u, $cw), 1); my $qr = defined $re ? eval { qr/$re/i } : undef; ($tabs) = $qr ? grep { $_ =~ $qr } cfg_anchors() : () }
         else { $tabs = real_path($te, $cw) }
-        my $le = cfg_expand($lk); if (defined $tabs && $le !~ /[\$\x60*?\[{]/) { my $lr = real_path($le, $cw); $CFG_LINKS{fc $lr} = $tabs if defined $lr; %CFG_RPC = () }
+        my $le = cfg_expand($lk); if (defined $tabs && $le !~ /[\$\x60*?\[{]/) { my $lr = real_path($le, $cw); $CFG_LINKS{cg_path_key($lr)} = $tabs if defined $lr; %CFG_RPC = () }
       }
     }
     next if $i->{cd} || $i->{empty};
@@ -3371,7 +3377,13 @@ sub loop_unbind {   # at the loop's end: a for loop's variable keeps its last va
     if ($r->{kw} eq 'for' && $v) { $ctx->{vars}{$n} = $v->[-1] } else { delete $ctx->{vars}{$n} }
   }
 }
-sub abspath { my ($p, $cwd) = @_; return $p if $p =~ m{^/}; return ($cwd // '.') . "/$p" }
+sub abspath {   # the path from the folder $cwd when it is relative. On darwin and linux both are taken as given. On windows a path or a $cwd in Git Bash or Cygwin spelling (one leading /, no \: /d/x, /cygdrive/d/x, /usr/x) is kept as given, as before W1, so that a message quotes it as the command or the session gave it; any other spelling comes as cg_path_walk gives it (D:\x, D:/x and \\server\share\x are absolute), and D:x (relative to the drive's own folder) is taken from $cwd when $cwd is on that drive, else from the drive's root. To walk or cut the answer at its root, spell it with cg_path_walk first; to compare it, key it with cg_path_key (W1)
+  my ($p, $cwd) = @_; my $os = cg_os(); my $sp = sub { my $x = shift; return (defined $x && $x =~ m{\A/(?!/)} && $x !~ /\\/) ? $x : cg_path_walk($x, $os) // $x };
+  $p = $sp->($p); my $r = cg_path_root($p, $os); return $p if defined $r && length $r;
+  $cwd = defined $cwd ? $sp->($cwd) : '.';
+  if ($os eq 'windows' && $p =~ s{\A([A-Za-z]):}{}) { my $d = uc($1) . ':'; my $wc = cg_path_walk($cwd, $os) // $cwd; return ($wc =~ m{\A\Q$d\E/}i ? $wc =~ s{/+\z}{}r : $d) . "/$p" }
+  return "$cwd/$p";
+}
 sub basename1 { my $p = shift // ''; $p =~ s{/+$}{}; $p =~ s{^.*/}{}; return $p }
 sub take_opts {
   my ($w, $d, $with_arg) = @_;

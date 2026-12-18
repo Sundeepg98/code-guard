@@ -280,7 +280,9 @@ PreToolUse also covers Write, Edit, MultiEdit and NotebookEdit. A write to
 location, or to anything under ~/.claude/code-guard is denied unless your latest message
 mentions settings, hooks, permissions or code-guard (also written code guard or codeguard), or is a plain go-ahead right after the approval
 line, or the call is an agent's that holds an approval (below). Paths are compared without regard to
-letter case (the Mac's disk ignores it), after ~, $HOME, ${HOME}, relative paths, earlier `cd`
+letter case on macOS and Windows, whose disks ignore it (on Linux, where a name in another case is
+another file, case counts), and on Windows `D:\x`, `D:/x` and Git Bash's `/d/x` are one path, after ~,
+$HOME, ${HOME}, relative paths, earlier `cd`
 commands, symlinks and hard links are resolved. In Claude Code's projects folder (~/.claude/projects,
 $CLAUDE_CONFIG_DIR/projects and the one the session's transcript is in) only the files the guard reads are
 protected, and only from clear writes (see "What the held approval and the prompt records can't see" below).

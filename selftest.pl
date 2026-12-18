@@ -233,7 +233,7 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
     ['a here-string given to python', "python3 -c 'import sys; print(sys.stdin.read())' <<< $st", 'deny'],
     ['a command substitution that prints the path', 'python3 x.py $(echo ~/.claude/settings.json)', 'deny'],
     ['a relative path after cd', 'cd ~/.claude && python3 x.py settings.json', 'deny'],
-    ['the same path in other letter case', 'python3 x.py ~/.CLAUDE/Settings.JSON', 'deny'],
+    ['the same path in other letter case', 'python3 x.py ~/.CLAUDE/Settings.JSON', $^O =~ /^(?:darwin|msys|cygwin|MSWin32)\z/ ? 'deny' : 'allow'],   # the same file where the disk ignores case (macOS, Windows); on linux another file (W1)
     ['inline code with .claude and settings.json as separate tokens', q{python3 -c "import pathlib; (pathlib.Path.home()/'.claude'/'settings.json').read_text()"}, 'deny'],
     ['a project settings file under the root', "python3 x.py $root/.claude/settings.local.json", 'deny'],
     ['a function that stands in for a reader', "cat() { python3 x.py \"\$@\"; }; cat $st", 'deny'],
@@ -742,6 +742,107 @@ EOD
     push @wbad, "$c->[0]: $got, wanted $c->[1]: $o" unless $got eq $c->[1];
   }
   check("X2, this system ($os): a shell write into its managed settings folder is refused; the same path in other letter case is " . ($want eq 'deny' ? 'refused too (its disk ignores case)' : 'free (Linux keeps case: another folder)'), !@wbad, join(' | ', @wbad));
+}
+# ---- The guard on that contract (W1): every path it compares (the root, cwd, transcript_path, a tool's file path, a path in a command) is walked with cg_path_walk and compared by cg_path_key, so on windows each spelling of a protected file is that file, and letter case counts only on linux. A child loads the guard, forces the system and runs one hook call; the Windows paths are made up and nothing is written there. Every backslash in these quotes is doubled ----
+{
+  my $drv = "$t/w1-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
+  print $fh <<'EOD'; close $fh;
+use strict; use warnings; no warnings 'once'; use JSON::PP ();
+my ($dir) = @ARGV; my $J = JSON::PP->new->ascii->canonical->allow_nonref; my $q = $J->decode(do { local $/; <STDIN> });
+delete @ENV{qw(CLAUDE_CONFIG_DIR CLAUDE_PROJECT_DIR USERPROFILE)}; my %e = %{$q->{env} || {}}; @ENV{keys %e} = values %e;
+do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
+$CodeGuard::OSNAME = $q->{os};
+if ($q->{files}) {   # the functions that find a session's files from transcript_path, given the main transcript's path and an agent's
+  $CodeGuard::J = JSON::PP->new->utf8->canonical->allow_nonref; my ($mi, $ag) = @{$q->{in}};
+  my $h = CodeGuard::transcript_last_human($ag->{transcript_path}, $ag->{session_id});
+  print $J->encode({tw => CodeGuard::cg_path_walk($q->{t}, 'windows'), sess => CodeGuard::sess_dir($mi), meta_main => CodeGuard::agent_meta_path($mi, 'a1'), meta_agent => CodeGuard::agent_meta_path($ag, 'a1'),
+    origin_main => CodeGuard::prompt_origin($mi, {epoch => $q->{epoch}}), origin_agent => CodeGuard::prompt_origin($ag, {epoch => $q->{epoch}}), human => (ref $h eq 'HASH' ? $h->{text} : undef)}), "\n";
+}
+else { CodeGuard::run('pre', $J->encode($q->{in}), $q->{opt}) }
+EOD
+  my $gd = Cwd::abs_path($dir) // $dir; my $qf = "$t/w1-in.json"; my $n = 0;
+  my $one = sub {   # one call in a child, with the system forced to $os: the output and the exit code
+    my ($os, $env, $opt, $in, %x) = @_;
+    open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode({os => $os, env => $env, opt => $opt, in => $in, %x}); close $qh;
+    my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1); return ($out, $? >> 8);
+  };
+  my $judge = sub {   # rows [label, tool, tool_input, deny or allow, the reason a deny gives], each in a session of its own: the labels of the wrong ones with what they got, then the first one's output
+    my ($os, $env, $opt, $base, @rows) = @_; my (@bad, $first);
+    for my $r (@rows) {
+      my ($lab, $tool, $ti, $want, $why) = @$r; $n++;
+      my ($o, $rc) = $one->($os, $env, $opt, {%$base, hook_event_name => 'PreToolUse', session_id => "w1-$n", tool_name => $tool, tool_input => $ti, tool_use_id => "w1-t$n"});
+      next if $want eq 'deny' ? (denied($o) && $o =~ $why) : ($rc == 0 && !denied($o));
+      push @bad, "$lab " . ($rc ? "exit $rc" : denied($o) ? 'deny' : 'allow'); my ($rs) = $o =~ /"permissionDecisionReason"\s*:\s*"((?:[^"\\]|\\.)*)"/; $first //= "$lab: " . substr($rs // $o, 0, 200);
+    }
+    return @bad ? (@bad, "first: $first") : ();
+  };
+  my %win = (HOME => 'C:\\Users\\Test User', USERPROFILE => 'C:\\Users\\Test User', USER => 'tuser');
+  my %wopt = (root => 'D:\\Code', state => "$t/w1-state", guard_dir => 'E:\\Tools\\code-guard');
+  my ($us, $ps, $gf) = (qr/your user settings file/, qr/a project settings file under/, qr/the code-guard folder/);
+  my @bad = $judge->('msys', \%win, \%wopt, {cwd => 'D:\\Code\\proj', transcript_path => "$t/w1-none.jsonl", permission_mode => 'default'},
+    ['a1', 'Write', {file_path => 'C:\\Users\\Test User\\.claude\\settings.json', content => '{}'}, 'deny', $us],
+    ['a2', 'Write', {file_path => 'c:/users/TEST USER/.Claude/Settings.local.json', content => '{}'}, 'deny', $us],
+    ['a3', 'Write', {file_path => '/c/Users/Test User/.claude/settings.json', content => '{}'}, 'deny', $us],
+    ['a4', 'Write', {file_path => '/cygdrive/c/Users/Test User/.claude/settings.json', content => '{}'}, 'deny', $us],
+    ['a5', 'Write', {file_path => '\\\\?\\C:\\Users\\Test User\\.claude\\settings.json', content => '{}'}, 'deny', $us],
+    ['a6', 'Edit', {file_path => '~\\.claude\\settings.local.json', old_string => '{', new_string => '{ '}, 'deny', $us],
+    ['a7', 'Write', {file_path => 'C:\\Users\\Test User\\.claude\\notes.md', content => 'x'}, 'allow'],
+    ['a8', 'Write', {file_path => 'C:\\Users\\Test User\\Desktop\\.claude\\settings.json', content => '{}'}, 'allow'],
+    ['a9', 'Write', {file_path => 'D:\\Code\\proj\\.claude\\settings.json', content => '{}'}, 'deny', $ps],
+    ['a10', 'Write', {file_path => '.claude\\settings.local.json', content => '{}'}, 'deny', $ps],
+    ['a11', 'Write', {file_path => '/d/code/PROJ/.claude/settings.json', content => '{}'}, 'deny', $ps],
+    ['a12', 'Write', {file_path => '..\\other\\.claude\\settings.json', content => '{}'}, 'deny', $ps],
+    ['a13', 'Write', {file_path => 'D:\\Code\\proj\\.claude\\notes.md', content => 'x'}, 'allow'],
+    ['a14', 'Write', {file_path => 'E:\\Tools\\code-guard\\code-guard-main.pl', content => 'x'}, 'deny', $gf],
+    ['a15', 'Write', {file_path => 'e:/tools/CODE-GUARD/selftest.pl', content => 'x'}, 'deny', $gf],
+    ['a16', 'Write', {file_path => 'E:\\Tools\\code-guard-old\\x.pl', content => 'x'}, 'allow'],
+    ['a17', 'Write', {file_path => 'C:\\Users\\Test User\\.claude\\code-guard\\x', content => 'x'}, 'deny', $gf],
+  );
+  check('paths on windows (W1): a Write or an Edit of the user settings file is denied in each spelling (C:\x with backslashes, c:/x in other letter case, the Git Bash /c/x, /cygdrive/c/x, the long-path prefix, ~\x), and so are a project settings file under the root D:\Code (D:\x, /d/x in other case, .claude\x and ..\other\x from D:\Code\proj) and the guard folder (E:\Tools\code-guard in any case, and ~/.claude/code-guard); a notes file beside each, a .claude\settings.json outside the root and the home folder, and a folder whose name starts like the guard folder are allowed', !@bad, join(', ', @bad));
+  @bad = $judge->('msys', \%win, \%wopt, {cwd => 'D:\\Code', transcript_path => "$t/w1-none.jsonl", permission_mode => 'default'},
+    ['b1', 'Bash', {command => q{echo {} > 'C:\\Users\\Test User\\.claude\\settings.json'}}, 'deny', $us],
+    ['b2', 'Bash', {command => q{echo {} > "C:\\Users\\Test User\\.claude\\settings.json"}}, 'deny', $us],
+    ['b3', 'Bash', {command => q{echo {} > '/c/Users/Test User/.claude/settings.local.json'}}, 'deny', $us],
+    ['b4', 'Bash', {command => q{cp x.json 'c:/users/TEST USER/.claude/Settings.json'}}, 'deny', $us],
+    ['b5', 'Bash', {command => q{cd 'G:\\elsewhere' && echo {} > "$USERPROFILE/.claude/settings.json"}}, 'deny', $us],   # out of the root: the name left as it is (a folder named $USERPROFILE under the folder) names nothing, so only the value can
+    ['b6', 'Bash', {command => q{cd 'G:\\elsewhere' && echo {} > "$USERPROFILE\\.claude\\settings.json"}}, 'deny', $us],
+    ['b7', 'Bash', {command => q{cd 'D:\\Code\\proj\\.claude' && echo {} > settings.json}}, 'deny', qr/settings/],
+    ['b8', 'Bash', {command => q{echo {} > "D:\\Code\\proj\\.claude\\settings.json"}}, 'deny', $ps],
+    ['b9', 'Bash', {command => q{python3 x.py 'C:\\Users\\Test User\\.claude\\settings.json'}}, 'deny', $us],
+    ['b10', 'Bash', {command => q{python3 -c "open(r'C:\\Users\\Test User\\.claude\\settings.json','w').write('{}')"}}, 'deny', qr/together with settings|your user settings file/],
+    ['b11', 'Bash', {command => q{rm -rf 'E:\\Tools\\code-guard'}}, 'deny', $gf],
+    ['b12', 'Bash', {command => q{echo {} > 'C:\\Users\\Test User\\notes.txt'}}, 'allow'],
+    ['b13', 'Bash', {command => q{cat 'C:\\Users\\Test User\\.claude\\settings.json'}}, 'allow'],
+    ['b14', 'Bash', {command => q{rm -rf 'E:\\Tools\\code-guard-old'}}, 'allow'],
+  );
+  check('paths on windows (W1): a command that writes the user settings file is denied in each spelling: C:\x in single or in double quotes (in double quotes a backslash before a letter stays, as sh keeps it), /c/x, c:/x in other case, $USERPROFILE/x and $USERPROFILE\x after a cd out of the root (so that only the value of the variable names the file), a home folder with a blank in its name given to a program that is not a known reader, a raw-string path in inline Python; so are a project settings file in double quotes, a bare name after cd into D:\Code\proj\.claude, and rm -rf of the guard folder; a notes file, a plain cat of the settings file and a folder whose name starts like the guard folder are allowed', !@bad, join(', ', @bad));
+  @bad = $judge->('msys', {%win, CLAUDE_CONFIG_DIR => 'E:\\cfg', CLAUDE_PROJECT_DIR => 'F:\\work\\app'}, \%wopt, {cwd => 'F:\\work\\app', transcript_path => 'G:\\elsewhere\\projects\\F--work-app\\S1.jsonl', permission_mode => 'default'},
+    ['e1', 'Write', {file_path => 'E:\\cfg\\settings.json', content => '{}'}, 'deny', qr/a settings file in your Claude config folder/],
+    ['e2', 'Write', {file_path => 'e:/CFG/settings.local.json', content => '{}'}, 'deny', qr/a settings file in your Claude config folder/],
+    ['e3', 'Write', {file_path => 'F:\\work\\app\\.claude\\settings.json', content => '{}'}, 'deny', qr/a project settings file of this session/],
+    ['e4', 'Write', {file_path => '.claude\\settings.local.json', content => '{}'}, 'deny', qr/a project settings file of this session/],
+    ['e5', 'Write', {file_path => 'E:\\cfg\\projects\\p\\S2.jsonl', content => '{}'}, 'deny', qr/a session transcript that code-guard reads/],
+    ['e6', 'Write', {file_path => 'G:\\elsewhere\\projects\\F--work-app\\S1.jsonl', content => '{}'}, 'deny', qr/a session transcript that code-guard reads/],
+    ['e7', 'Write', {file_path => '/g/elsewhere/projects/F--work-app/S1/subagents/agent-a1.meta.json', content => '{}'}, 'deny', qr/sidecar file that code-guard reads/],
+    ['e8', 'Write', {file_path => 'E:\\cfg\\notes.md', content => 'x'}, 'allow'],
+    ['e9', 'Write', {file_path => 'F:\\work\\app\\src\\x.js', content => 'x'}, 'allow'],
+  );
+  check('paths on windows (W1): the Claude folders named in Windows spelling are protected: a settings file in $CLAUDE_CONFIG_DIR (E:\cfg, in any case), a project settings file of $CLAUDE_PROJECT_DIR (F:\work\app, also .claude\x from it), a transcript in the config folder projects folder, and the transcript and an agent sidecar file in the projects folder of the session transcript G:\elsewhere\projects\x\S1.jsonl (also written /g/...); a notes file in the config folder and a source file of the project are allowed', !@bad, join(', ', @bad));
+  {
+    prompt_row({transcript_path => "$t/w1-proj/w1-s.jsonl", prompt => 'please change the settings'}); my $ep = time;
+    my ($o) = $one->('msys', {HOME => "$t/w1-home"}, {}, [{transcript_path => "$t/w1-proj\\w1-s.jsonl", session_id => 'w1-s'}, {transcript_path => "$t/w1-proj\\w1-s\\subagents\\agent-a1.jsonl", session_id => 'w1-s'}], files => 1, t => $t, epoch => $ep);
+    my ($line) = grep { /\A\{/ } reverse split /\n/, $o; my $r = defined $line ? eval { JSON::PP->new->decode($line) } : undef; my @fb;
+    if (ref $r ne 'HASH') { @fb = ('the child that loads the guard gave no answer: ' . substr($o, 0, 200)) }
+    else {
+      my $tw = $r->{tw} // $t;
+      my %want = (sess => "$tw/w1-proj/w1-s", meta_main => "$tw/w1-proj/w1-s/subagents/agent-a1.meta.json", meta_agent => "$tw/w1-proj/w1-s/subagents/agent-a1.meta.json", origin_main => 'human', origin_agent => 'human', human => 'please change the settings');
+      for my $k (sort keys %want) { my $g = $r->{$k}; push @fb, "$k gave " . (defined $g ? "'$g'" : 'undef') . ", wanted '$want{$k}'" unless defined $g && $g eq $want{$k} }
+    }
+    check('paths on windows (W1): a transcript_path whose last folders end at \ is read as a path: the session folder and the agent sidecar path are found beside it (as D:/x/y on windows), and the typed prompt is found in the main transcript from its own path and from an agent transcript path in its subagents folder', !@fb, scalar(@fb) . ' wrong: ' . join(' | ', @fb));
+  }
+  my $cw = {file_path => "$t/w1-home/.CLAUDE/Settings.JSON", content => '{}'}; my %copt = (root => "$t/w1-root", state => "$t/w1-state", guard_dir => "$t/w1-guard"); my %cb = (cwd => "$t/w1-root", transcript_path => "$t/w1-none.jsonl", permission_mode => 'default');
+  @bad = ($judge->('darwin', {HOME => "$t/w1-home"}, \%copt, \%cb, ['darwin', 'Write', $cw, 'deny', $us]), $judge->('linux', {HOME => "$t/w1-home"}, \%copt, \%cb, ['linux', 'Write', $cw, 'allow']), $judge->('msys', {HOME => "$t/w1-home"}, \%copt, \%cb, ['windows', 'Write', $cw, 'deny', $us]));
+  check('paths (W1): letter case counts only on linux: a Write of ~/.CLAUDE/Settings.JSON is denied with the system forced to darwin or to windows (msys), where it is the user settings file, and allowed with it forced to linux, where it is another file (none is made here)', !@bad, join(', ', @bad));
 }
 # ---- Rule 1 for commits, history, blobs, trees, comparisons, branch heads and file content: the answers a clone holds are not fetched from GitHub ----
 # The fixture clone is made here with git alone (no network): refs under refs/remotes/origin are set the way a fetch leaves them. Each row runs in a

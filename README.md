@@ -114,7 +114,7 @@ macOS only. The self-test passes on macOS 26.7 (arm64) with Claude Code 2.1.351 
 - The hook commands call perl by absolute path: `/usr/bin/perl`, the system Perl of macOS (5.34.1 on the Mac it was tested on), or, when there is none, the first perl on PATH when install.sh ran. Run install.sh again if that perl moves.
 - To tell whether a workflow run it recorded is still going, it checks that the `claude` process that started it still exists with the same start time, as `/bin/ps -o lstart=` prints it (`code-guard-main.pl`, `wf_alive` and `proc_start`). The format was checked against the macOS `ps` only.
 
-Paths are also compared without regard to letter case and with the `/System/Volumes/Data` prefix removed (the Mac's disk ignores case), and managed settings are looked for under `/Library/Application Support/ClaudeCode` and `/Library/Managed Preferences`. A Linux port was not attempted.
+Paths are also compared with the `/System/Volumes/Data` prefix removed, and without regard to letter case on macOS and Windows, whose disks ignore it (on Linux, where a name in another case is another file, case counts); on Windows `D:\x`, `D:/x` and Git Bash's `/d/x` are one path. Managed settings are looked for under `/Library/Application Support/ClaudeCode` and `/Library/Managed Preferences`. A Linux port was not attempted.
 
 ## Files
 
