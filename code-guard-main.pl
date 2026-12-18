@@ -1362,7 +1362,7 @@ sub cfg_var_vals { my ($n, $vars, $cw) = @_; my @v = @{$vars->{$n} || []}; retur
 my %CFG_EXPANDS = map { $_ => 1 } qw(HOME USER LOGNAME CLAUDE_CONFIG_DIR CLAUDE_PROJECT_DIR);   # the names cfg_expand replaces by their value in the hook's environment
 sub cfg_env_val { my $n = shift; return undef unless defined $n && $n =~ /^[A-Za-z_]\w*$/ && defined $ENV{$n}; my $v = $ENV{$n}; utf8::decode($v); return $v }   # NAME's value in the hook's own environment: Claude Code starts its shell commands with the same environment, so the shell most likely has that value
 sub cfg_subst {   # the word with $NAME, its braced form and the braced forms with an operator (default, alternative, slice, strip) replaced by the values the same command assigns (order ignored). A name the command does not assign is looked up in the hook's own environment: its value is a candidate as well as the default or alternative word, or as well as the name left as it is, since the shell's value can differ (HOME, USER, LOGNAME and the two CLAUDE_ folders, written plain, take only the value: cfg_expand puts the same one in). A name that stays unresolved is passed over, so the names after it in the word are still resolved. The default and alternative forms also give their word; at most 2048 results (a cut sets the cap flag)
-  my ($p, $vars, $cw) = @_; my @out = ($p); my $frz = $p !~ /\x02/;   # \x02 stands for the $ of a name passed over while the word is resolved (a word that holds one already is resolved as before, without passing over)
+  my ($p, $vars, $cw) = @_; my @out = ($p); my ($S) = grep { index($p, $_) < 0 } map { chr($_) } 2 .. 8; my $frz = defined $S ? 1 : 0;   # $S, the first of \x02 to \x08 the word does not hold, stands for the $ of a name passed over while the word is resolved (a word that holds all seven is resolved as before, without passing over)
   for (1 .. 4) {
     my ($changed, @next) = (0);
     CAND: for my $x0 (@out) {
@@ -1385,7 +1385,7 @@ sub cfg_subst {   # the word with $NAME, its braced form and the braced forms wi
             if (@env && $plain && $CFG_EXPANDS{$name}) { @rep = @env }
             else {   # the name left as it is stays a candidate (the shell's value can differ from the environment's, and a slice or strip of the value is not the value), passed over so that the names after it are resolved
               my $kept = $x;
-              if ($frz) { my $tok = substr($x, length $pre, length($x) - length($pre) - length($post)); substr($kept, length $pre, length $tok) = $tok =~ /^\$([A-Za-z_]\w*)\z/ ? "\x02{$1}" : "\x02" . substr($tok, 1); $changed = 1 }   # a plain $NAME comes back braced, so the text after it is not read as part of the name
+              if ($frz) { my $tok = substr($x, length $pre, length($x) - length($pre) - length($post)); substr($kept, length $pre, length $tok) = $tok =~ /^\$([A-Za-z_]\w*)\z/ ? $S . "{$1}" : $S . substr($tok, 1); $changed = 1 }   # a plain $NAME comes back braced, so the text after it is not read as part of the name
               if (@env) { $changed = 1; push @next, $kept, map { "$pre$_$post" } @env; next CAND }
               if ($frz) { $x = $kept; next }
               push @next, $x; next CAND;
@@ -1400,7 +1400,7 @@ sub cfg_subst {   # the word with $NAME, its braced form and the braced forms wi
     my $same = join("\0", @next) eq join("\0", @out);
     @out = @next; last if !$changed || $same;
   }
-  return $frz ? (map { tr/\x02/\$/r } @out) : @out;
+  return $frz ? (map { s/\Q$S\E/\$/gr } @out) : @out;
 }
 sub cfg_inside {   # why, when the path is protected or is a folder that holds a settings file or the code-guard folder
   my $r = shift; my $why = protected_target($r); return $why if $why;

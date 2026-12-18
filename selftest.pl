@@ -2708,6 +2708,8 @@ __DATA__
 {"n":"review/F1b-02-unset-name-before-a-variable-rm-guard [fixed]","w":"deny","t":"Bash","i":{"command":"D=$HOME/.claude/code-guard; rm -rf \"$NO_SUCH_NAME$D\""}}
 {"n":"review/F1b-c2-unset-name-before-a-default-guard-tail [unchanged]","w":"deny","t":"Bash","i":{"command":"echo '{}' > ${U}${HOME:-/x}/.claude/code-guard/code-guard-main.pl"}}
 {"n":"review/F1b-c1-unset-name-before-a-plain-folder [unchanged]","w":"allow","t":"Bash","i":{"command":"D=/tmp/build; echo hi > ${U}$D/out.txt"}}
+{"n":"review/R2-01-word-that-holds-a-control-character-unset-name-before-a-variable [fixed]","w":"deny","t":"Bash","i":{"command":"D=$HOME/.claude; echo '{}' > ${U:+\u0002}${U}$D/settings.json"}}
+{"n":"review/R2-c1-word-that-holds-a-control-character-unset-name-before-a-plain-folder [unchanged]","w":"allow","t":"Bash","i":{"command":"D=/tmp/build; echo hi > ${U:+\u0002}${U}$D/out.txt"}}
 {"n":"review/R1-01-default-word-cd-then-parent-settings [fixed]","w":"deny","t":"Bash","i":{"command":"cd ${HOME:-/x}/.claude/projects && echo 1 > ../settings.json"}}
 {"n":"review/R1-02-default-word-cd-then-parent-guard-main [fixed]","w":"deny","t":"Bash","i":{"command":"cd ${HOME:-/x}/.claude/plugins && echo 1 > ../code-guard/code-guard-main.pl"}}
 {"n":"review/R1-03-default-word-cd-then-rm-guard [fixed]","w":"deny","t":"Bash","i":{"command":"cd ${HOME:-/x}/.claude/plugins && rm -rf ../code-guard"}}
