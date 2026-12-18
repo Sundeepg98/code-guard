@@ -1541,6 +1541,14 @@ EOD
     for my $kf (glob("$state/sessions/$sid/keys/*")) { my $j = $jfile->($kf) or next; $j->{ts} -= 11 * 60; open(my $fh, '>', $kf) or die; print $fh $J->encode($j); close $fh }
     ($o, $rc) = $call->($sid, $R1, 'rp-3-b');
     check('repeat: a state call may run again after 10 minutes without any hint (unchanged)', $rc == 0 && !denied($o) && $o =~ /recorded as #2/ && $o !~ /repeat of/, $o);
+    $sid = 'rp-24h'; $call->($sid, $curl, 'rp-24h-a'); $done->($sid, $curl, 'rp-24h-a');
+    for my $kf (glob("$state/sessions/$sid/keys/*")) { my $j = $jfile->($kf) or next; $j->{ts} -= 2 * 3600; open(my $fh, '>', $kf) or die; print $fh $J->encode($j); close $fh }
+    ($o, $rc) = $call->($sid, $curl, 'rp-24h-b'); $m = $reason->($o);
+    check('repeat: with the default window (24 hours, no option set) a content call that ran 2 hours ago still gets the hint', denied($o) && $m =~ /already ran/, $m);
+    $sid = 'rp-merge'; my $merge = 'gh pr merge 1 --repo example-org/example-repo'; $call->($sid, $R1, 'rp-merge-a'); $done->($sid, $R1, 'rp-merge-a');
+    ($o, $rc) = $call->($sid, $merge, 'rp-merge-m'); my $merged = ($rc == 0 && !denied($o) && $o =~ /recorded as #2/) ? 1 : 0; $done->($sid, $merge, 'rp-merge-m');
+    ($o, $rc) = $call->($sid, $R1, 'rp-merge-b');
+    check('repeat: a PR read right after a gh pr merge of that repo has run may run again without any hint (a PR change ends the state window): recorded as #3', $merged && $rc == 0 && !denied($o) && $o =~ /recorded as #3/ && $o !~ /repeat of/, "merge recorded $merged: $o");
     $sid = 'rp-4'; $call->($sid, $R1, 'rp-4-a'); ($o, $rc) = $call->($sid, $R1, 'rp-4-b');
     check('in flight: the same call while the first is still running is denied once, as in flight, and the message ends with the hint sentence', denied($o) && $reason->($o) =~ /already in flight/ && $reason->($o) =~ /Wait for it to finish/ && $reason->($o) =~ /This is a hint, shown once for this call in this session, so running the same call again sends it\.\z/, $reason->($o));
     ($o, $rc) = $call->($sid, $R1, 'rp-4-c');
@@ -2425,6 +2433,11 @@ EOD
     check('in flight: one command with a repeat and a call still running is denied once, with both messages and one hint sentence', denied($o) && $m =~ /already ran/ && $m =~ /already in flight/ && $nh == 1, $m);
     ($o, $rc) = $call->($sid, $both, 'if-3-d');
     check('in flight: ... and the same command again goes through', $rc == 0 && !denied($o) && $o =~ /recorded as #3/, $o);
+    my $pend = sub { my ($s, $secs) = @_; for my $kf (glob("$state/sessions/$s/keys/*")) { my $j = $jfile->($kf) or next; $j->{ts} -= $secs; open(my $fh, '>', $kf) or die; print $fh $J->encode($j); close $fh } };   # the call started $secs seconds earlier and has not ended
+    $sid = 'if-4'; $call->($sid, $R1, 'if-4-a'); $pend->($sid, 10); ($o, $rc) = $call->($sid, $R1, 'if-4-b');
+    check('in flight: a call that started 10 s ago and has not ended is still in flight (the hold is 5 minutes): the same call is denied once with the in-flight hint', denied($o) && $reason->($o) =~ /already in flight/, $reason->($o));
+    $sid = 'if-5'; $call->($sid, $R1, 'if-5-a'); $pend->($sid, 301); ($o, $rc) = $call->($sid, $R1, 'if-5-b');
+    check('in flight: ... and one that started 301 s ago with no end seen is held no longer: the same call goes through without any hint, recorded as #2', $rc == 0 && !denied($o) && $o =~ /recorded as #2/ && $o !~ /still running|repeat of/, $o);
   }
 
   # 5.3b a call that moves to the background (a shell command run from the REPL that passes its timeout): it stays in flight until its output file ends with the closing line, its task notification comes or a TaskStop stops it; then the repeat hint points at that file
