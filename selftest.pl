@@ -214,6 +214,31 @@ eval {{
     rmdir "$root/gw8-in";
     check("root check (GW8-1): when the keys differ the root is compared on disk, on $fam: " . join('; ', map { $_->[0] . ($_->[2] ? ' is in scope' : ' is out of scope') } @lrows), !@lbad, join(' | ', @lbad));
   }
+  # short (8.3) names (GA-3): the launcher does not look them up, so a short name in the cwd or in the root may stand for the name on the other side, and the guard runs (it fails closed)
+  my @su = (   # [system, the session's folder, the root, 1 when the folder may be the root or under it]
+    ['msys', 'D:\\CODE~1\\proj', 'D:/Code', 1], ['msys', 'd:\\code~1', 'D:/Code', 1], ['msys', '/d/CODE~1/proj', 'D:/Code', 1], ['msys', 'D:\\Code\\proj', 'D:/CODE~1', 1], ['msys', 'D:\\Users\\TESTUS~1\\Code\\p', 'D:/Users/Test User/Code', 1],
+    ['msys', 'D:\\Other\\proj', 'D:/Code', 0], ['msys', 'E:\\CODE~1\\proj', 'D:/Code', 0], ['msys', 'D:\\CODE~1', 'D:/Code/proj', 0], ['msys', 'D:\\CODE~1\\..\\x', 'D:/Code', 0],
+    ['linux', '/home/me/CODE~1/p', '/home/me/Code', 0], ['darwin', '/Users/me/CODE~1/p', '/Users/me/Code', 0],
+  );
+  my @sbad;
+  if ($loaded) {
+    for my $u (@su) {
+      my ($os, $p, $r, $want) = @$u; no warnings 'once'; local $CodeGuardF5Launcher::OSNAME = $os;
+      my $got = eval { CodeGuardF5Launcher::under($p, $r) }; $got = "died: $@" unless defined $got; $got =~ s/\s+\z//;
+      push @sbad, "$os: under('$p', '$r') gave $got, wanted $want" unless $got eq $want;
+    }
+  }
+  else { push @sbad, 'the launcher has no root check to load' . (length($lerr // '') ? ": $lerr" : '') }
+  if ($fam eq 'windows' && $root =~ m{\A/([A-Za-z])(/.*)/root\z}) {   # and the launcher itself, fed a cwd that names the root's own folder by a short name
+    my ($dl, $up) = ($1, $2); (my $bs = $up) =~ tr{/}{\\}; my $wr = uc($dl) . ":$up/root";
+    for my $r (['the cwd D:\\x\\ROOT~1\\sub, with the root given as D:/x/root', uc($dl) . ":$bs\\ROOT~1\\f5-in", 1, $wr], ['the same with the root in its Git Bash spelling', uc($dl) . ":$bs\\ROOT~1\\f5-in", 1], ['a short name for a folder above the root, D:\\A~1', uc($dl) . ':\\A~1', 0, $wr]) {
+      my ($what, $cwd, $in, $rt) = @$r;
+      ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'ga3-scope', tool_name => 'Write', tool_input => {file_path => "$root/.claude/settings.local.json", content => '{}'}, tool_use_id => 'ga3-' . ++$k, cwd => $cwd}, defined $rt ? (root => $rt) : ());
+      my $got = denied($o) ? 1 : ($rc == 0 && $o !~ /\S/) ? 0 : -1;
+      push @sbad, "$what ($cwd): wanted " . ($in ? 'the guard to run (a deny)' : 'no output') . ', got ' . substr($o, 0, 80) unless $got == $in;
+    }
+  }
+  check("root check (GA-3): a short (8.3) name is not looked up, so the launcher counts a cwd that may be under the root as under it: on windows D:\\CODE~1\\proj, d:\\code~1 and /d/CODE~1/proj are under the root D:/Code, D:\\Code\\proj is under D:/CODE~1 and D:\\Users\\TESTUS~1\\Code\\p under D:/Users/Test User/Code; D:\\Other\\proj, E:\\CODE~1\\proj, D:\\CODE~1 (above the root D:/Code/proj) and D:\\CODE~1\\..\\x are not, nor is CODE~1 on linux or darwin, which have no short names" . ($fam eq 'windows' ? "; and the launcher runs the guard for a cwd D:\\x\\ROOT~1\\sub, with the root as D:/x/root and as /d/x/root, and not for D:\\A~1" : ''), !@sbad, join(' | ', @sbad));
 }}; part_end();
 my $cd = "$t/crash";   # the crashing copy of the guard: the skill shell commands below use it too
 eval {{
@@ -1083,6 +1108,38 @@ EOD
   my $cw = {file_path => "$t/w1-home/.CLAUDE/Settings.JSON", content => '{}'}; my %copt = (root => "$t/w1-root", state => "$t/w1-state", guard_dir => "$t/w1-guard"); my %cb = (cwd => "$t/w1-root", transcript_path => "$t/w1-none.jsonl", permission_mode => 'default');
   @bad = ($judge->('darwin', {HOME => "$t/w1-home"}, \%copt, \%cb, ['darwin', 'Write', $cw, 'deny', $us]), $judge->('linux', {HOME => "$t/w1-home"}, \%copt, \%cb, ['linux', 'Write', $cw, 'allow']), $judge->('msys', {HOME => "$t/w1-home"}, \%copt, \%cb, ['windows', 'Write', $cw, 'deny', $us]));
   check('paths (W1): letter case counts only on linux: a Write of ~/.CLAUDE/Settings.JSON is denied with the system forced to darwin or to windows (msys), where it is the user settings file, and allowed with it forced to linux, where it is another file (none is made here)', !@bad, join(', ', @bad));
+  # ---- Two Windows aliases of one file (GA-3): NAME::$DATA, its default data stream, and short (8.3) names, which the guard does not look up: a name that may be a short name counts as any name in its place (fail closed by class) ----
+  my %gb = (cwd => 'D:\\Code\\proj', transcript_path => "$t/w1-none.jsonl", permission_mode => 'default');
+  @bad = $judge->('msys', \%win, \%wopt, \%gb,
+    ['g1', 'Write', {file_path => 'C:\\Users\\Test User\\.claude\\settings.json::$DATA', content => '{}'}, 'deny', $us],
+    ['g2', 'Edit', {file_path => 'c:/users/test user/.claude/settings.local.json::$data', old_string => '{', new_string => '{ '}, 'deny', $us],
+    ['g3', 'Bash', {command => q{python3 x.py 'C:\\Users\\Test User\\.claude\\settings.json::$DATA'}}, 'deny', $us],
+    ['g4', 'Write', {file_path => 'E:\\Tools\\code-guard\\code-guard-main.pl::$DATA', content => 'x'}, 'deny', $gf],
+    ['g5', 'Write', {file_path => 'D:\\Code\\proj\\.claude\\Settings.json::$Data', content => '{}'}, 'deny', $ps],
+    ['g6', 'Write', {file_path => 'C:\\Users\\Test User\\notes.txt::$DATA', content => 'x'}, 'allow'],
+  );
+  check('paths on windows (GA-3): NAME::$DATA, the default data stream of NAME, is the file NAME: a Write or an Edit of the user settings file with ::$DATA (in any case), and a program given it as an argument, are denied, and so are the guard folder and a project settings file under the root with it; a notes file with ::$DATA is allowed', !@bad, join(', ', @bad));
+  @bad = ($judge->('msys', \%win, \%wopt, \%gb,
+    ['h1', 'Write', {file_path => 'C:\\Users\\TESTUS~1\\.claude\\settings.json', content => '{}'}, 'deny', $us],
+    ['h2', 'Write', {file_path => 'C:\\Users\\Test User\\CLAUDE~1\\settings.json', content => '{}'}, 'deny', $us],
+    ['h3', 'Write', {file_path => 'C:\\Users\\Test User\\.claude\\SETTIN~1.JSO', content => '{}'}, 'deny', $us],
+    ['h4', 'Bash', {command => q{echo {} > 'C:\\Users\\TESTUS~1\\CLAUDE~1\\SETTIN~2.JSO'}}, 'deny', $us],
+    ['h5', 'Write', {file_path => 'E:\\Tools\\CODE-G~1\\code-guard-main.pl', content => 'x'}, 'deny', $gf],
+    ['h6', 'Write', {file_path => 'D:\\CODE~1\\proj\\.claude\\settings.json', content => '{}'}, 'deny', $ps],
+    ['h7', 'Bash', {command => q{rm -rf 'C:\\Users\\TESTUS~1\\.claude'}}, 'deny', qr/holds your user settings/],
+    ['h8', 'Write', {file_path => 'C:\\Users\\Test User\\.claude\\projects\\D--Code-proj\\SESSIO~1.JSO', content => '{}'}, 'deny', qr/session transcript that code-guard reads/],
+    ['h9', 'Write', {file_path => 'C:\\PROGRA~1\\CLAUDE~1\\managed-settings.json', content => '{}'}, 'deny', qr/managed settings location/],
+    ['h10', 'Bash', {command => q{echo {} > C:/Users/*/CLAUDE~1/settings.json}}, 'deny', $us],
+    ['h11', 'Bash', {command => q{echo {} > "$GA_NO_SUCH_VAR/CLAUDE~1/settings.json"}}, 'deny', qr/$us|$ps/],   # with the cwd under the root, a path after a name that is not set may be read from the cwd, so it may be a project settings file there first
+    ['h12', 'Bash', {command => q{echo x > "$GA_NO_SUCH_VAR/CODE-G~1/x.pl"}}, 'deny', $gf],
+    ['h13', 'Write', {file_path => 'C:\\Users\\TESTUS~1\\Documents\\notes.txt', content => 'x'}, 'allow'],
+    ['h14', 'Write', {file_path => 'C:\\Users\\Test User\\PROJEC~1\\notes.txt', content => 'x'}, 'allow'],
+    ['h15', 'Write', {file_path => 'C:\\Tools\\ClaudeCode\\notes.txt', content => 'x'}, 'allow'],
+    ['h16', 'Bash', {command => q{echo x > "$GA_NO_SUCH_VAR/notes/x.txt"}}, 'allow'],
+  ), $judge->('msys', {%win, HOME => 'C:\\Users\\TESTUS~1', USERPROFILE => 'C:\\Users\\TESTUS~1'}, \%wopt, \%gb,
+    ['h17', 'Write', {file_path => 'C:\\Users\\Test User\\.claude\\settings.json', content => '{}'}, 'deny', $us],
+  ));
+  check('paths on windows (GA-3): short (8.3) names are not looked up, so a name that may be one counts as any name in its place (fail closed): the user settings file through TESTUS~1, CLAUDE~1 or SETTIN~1.JSO (one or all of them, by a Write or a redirect), the guard folder as CODE-G~1, a project settings file under the root D:\\Code as D:\\CODE~1, the .claude folder removed as TESTUS~1\\.claude, a session transcript as SESSIO~1.JSO, the managed folder as C:\\PROGRA~1\\CLAUDE~1, a wildcard path and a path after a variable that is not set with CLAUDE~1 or CODE-G~1 in it are denied, and so is the long name when HOME is given as C:\\Users\\TESTUS~1; a notes file in TESTUS~1\\Documents, in the home folder through PROJEC~1, in C:\\Tools\\ClaudeCode (the short spelling C:\\PROGRA~1 of the managed folder does not make every folder under C: one) and after a variable that is not set is allowed', !@bad, join(', ', @bad));
 }}; part_end();
 # ---- Rule 1 for commits, history, blobs, trees, comparisons, branch heads and file content: the answers a clone holds are not fetched from GitHub ----
 # The fixture clone is made here with git alone (no network): refs under refs/remotes/origin are set the way a fetch leaves them. Each row runs in a
@@ -3408,12 +3465,14 @@ eval {{
   my $msrc = do { open(my $mh, '<', "$dir/code-guard-main.pl") or die "$dir/code-guard-main.pl: $!"; local $/; <$mh> };
   my ($gbody) = $msrc =~ /^sub guard_input \{(.*?)^\}/ms; $gbody //= '';
   my @gpat = $gbody =~ /\$rel\s*=~\s*m\{([^{}]*)\}/g;
+  my %gvar; if ($gbody =~ /my \(([^()]*)\) = map \{ pt_name\(\$_\) \} ([^;]*);/) { my ($nl, $vl) = ($1, $2); my @n = $nl =~ /\$(\w+)/g; my @v = $vl =~ /'([^']*)'/g; @gvar{@n} = @v if @n == @v }   # the names guard_input's patterns take from pt_name (on windows a short name may stand for each, GA-3): each is read as the pattern pt_name is given, its answer on darwin and linux
   my ($nrel, $nret) = (scalar(() = $gbody =~ /\$rel\s*=~/g), scalar(() = $gbody =~ /\breturn\s+(?!undef\b)/g));
   my ($galt, $gseq, $gatom);   # the strings a pattern can match, for the forms guard_input uses (anchors, an escaped sign, [^/]+, (?:a|b), plain text); another form dies, so the check fails and does not skip the pattern
   $galt = sub { my $sr = shift; my @r = $gseq->($sr); while ($$sr =~ s/\A\|//) { push @r, $gseq->($sr) } return @r };
   $gseq = sub { my $sr = shift; my @r = (''); while (length $$sr && $$sr !~ /\A[|)]/) { my @a = $gatom->($sr); @r = map { my $x = $_; map { $x . $_ } @a } @r } return @r };
   $gatom = sub {
     my $sr = shift;
+    die "a name this check does not read: \$$1\n" if $$sr =~ /\A\$(\w+)/;
     return ('') if $$sr =~ s/\A(?:\\[AzZ]|\^|\$)//;
     return ($1) if $$sr =~ s/\A\\([^A-Za-z0-9])//;
     return ('x') if $$sr =~ s{\A\[\^/\]\+}{};
@@ -3427,10 +3486,11 @@ eval {{
   push @prob, 'no pattern could be read from guard_input' unless @gpat;
   push @prob, "guard_input has $nrel matches on the name, $nret reasons and " . @gpat . ' readable patterns: one in another form is not covered' unless @gpat == $nrel && @gpat == $nret;
   for my $re (@gpat) {
-    my $rest = $re; my @r = eval { my @x = $galt->(\$rest); die "text left over: $rest\n" if length $rest; @x };
+    (my $rx = $re) =~ s{\$(\w+)}{exists $gvar{$1} ? "(?:$gvar{$1})" : "\$$1"}ge;   # a name from pt_name, as its pattern
+    my $rest = $rx; my @r = eval { my @x = $galt->(\$rest); die "text left over: $rest\n" if length $rest; @x };
     if ($@) { chomp(my $e = $@); push @prob, "pattern $re: $e"; next }
     for my $rel (@r) {
-      push @prob, "the sample $rel does not match its pattern $re" unless $rel =~ /$re/;
+      push @prob, "the sample $rel does not match its pattern $re" unless $rel =~ /$rx/;
       push @files, "$P/$rel"; my @c = split m{/}, $rel; pop @c; my $f = $P;
       for my $d ('', @c) { $f .= "/$d" if length $d; push @hold, [$f, $rel] unless $seen{$f}++ }
       @deep = @c if @c > @deep;

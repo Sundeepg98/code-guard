@@ -25,12 +25,13 @@ sub cg_os {   # 'darwin', 'linux' or 'windows', worked out on every call: msys (
   return 'windows' if $o eq 'msys' || $o eq 'cygwin' || $o eq 'MSWin32';
   return $o eq 'darwin' ? 'darwin' : 'linux';
 }
-sub cg_path_key {   # the form in which two paths are compared: only for comparing, never a path to open or run; undef for no path (undef, '' or a reference), so check it before comparing. Lexical: nothing is looked up and no link is followed, so it comes after real_path, not instead of it. Repeated and trailing separators go (/ and d:/ keep theirs), . and .. resolve (.. stops at the root), and a relative path stays relative ('.' when nothing is left). Case folds on darwin and windows (APFS and NTFS ignore it), never on linux. On windows only, \ separates too, and D:\x, D:/x, d:/x, /d/x (Git Bash), /cygdrive/d/x (Cygwin), \\?\D:\x and \\.\D:\x all give d:/x, D:x (relative to drive D's own folder) gives d:x, and \\server\share\x gives //server/share/x, with .. kept below the share. On darwin and linux \ is part of a name and D: is a name like any other. Self-contained (no options, no other helper), so the launcher can carry a copy
+sub cg_path_key {   # the form in which two paths are compared: only for comparing, never a path to open or run; undef for no path (undef, '' or a reference), so check it before comparing. Lexical: nothing is looked up and no link is followed, so it comes after real_path, not instead of it. Repeated and trailing separators go (/ and d:/ keep theirs), . and .. resolve (.. stops at the root), and a relative path stays relative ('.' when nothing is left). Case folds on darwin and windows (APFS and NTFS ignore it), never on linux. On windows only, \ separates too, and D:\x, D:/x, d:/x, /d/x (Git Bash), /cygdrive/d/x (Cygwin), \\?\D:\x and \\.\D:\x all give d:/x, D:x (relative to drive D's own folder) gives d:x, and \\server\share\x gives //server/share/x, with .. kept below the share; a name's ::$DATA (its default data stream, which is the file itself) goes (GA-3). On darwin and linux \ is part of a name and D: is a name like any other. Self-contained (no options, no other helper), so the launcher can carry a copy
   my $p = shift; return undef unless defined $p && !ref $p && length $p;
   my $os = cg_os(); my ($pre, $unc, $root) = ('', 0, 0);   # $pre: the drive (d:); $unc: the path starts at \\server\share
   if ($os eq 'windows') {
     $p =~ tr{\\}{/};
     $p =~ s{\A//[?.]/unc/}{//}i or $p =~ s{\A//[?.]/(?=[A-Za-z]:)}{};   # \\?\ and \\.\ before a drive or UNC\ name the same file
+    $p =~ s{::\$data(?=/|\z)}{}gi;   # NAME::$DATA, the default data stream, is the file NAME (GA-3)
     if ($p =~ s{\A([A-Za-z]):}{}) { $pre = "$1:" }
     elsif ($p =~ s{\A/(?:cygdrive/)?([A-Za-z])(?=/|\z)}{}) { $pre = "$1:"; $root = 1 }
     elsif ($p =~ m{\A//[^/]}) { $unc = 1 }
@@ -46,10 +47,15 @@ sub cg_path_key {   # the form in which two paths are compared: only for compari
   $k = $unc ? "//$k" : $root ? "$pre/$k" : length($pre . $k) ? $pre . $k : '.';
   return $os eq 'linux' ? $k : fc($k);
 }
-sub under {   # 1 when the path is the root or under it, compared by cg_path_key as the main file compares paths (case folds on macOS and Windows, and on Windows D:\x, D:/x and /d/x are one path), with macOS's /System/Volumes/Data firmlink taken off; a path that only starts with the root's name, or leaves it by .., is not under it (F5)
+sub under {   # 1 when the path is the root or under it, compared by cg_path_key as the main file compares paths (case folds on macOS and Windows, and on Windows D:\x, D:/x and /d/x are one path), with macOS's /System/Volumes/Data firmlink taken off; a path that only starts with the root's name, or leaves it by .., is not under it (F5). On windows a short (8.3) name on either side, which is not looked up, may stand for the name on the other, so a path that may be under the root counts as under it and the guard runs (GA-3)
   my ($p, $r) = @_; my ($kp, $kr) = (cg_path_key($p), cg_path_key($r)); return 0 unless defined $kp && defined $kr;
   s{^/system/volumes/data(?=/|$)}{}i for $kp, $kr; $kr =~ s{/\z}{};   # a root keeps its / (/ and d:/): without it, "$kr/" starts what is under it
-  return ($kp eq $kr || index($kp, "$kr/") == 0) ? 1 : 0;
+  return 1 if $kp eq $kr || index($kp, "$kr/") == 0;
+  return 0 unless cg_os() eq 'windows' && length $kr;
+  my $s = '[^/.~]{1,6}~[0-9]{1,6}(?:\.[^/.~]{1,3})?';   # a short name in a folded key, as the main file's $CG_SHORT
+  my @a = split m{/}, $kp, -1; my @b = split m{/}, $kr, -1; return 0 if @a < @b;
+  for my $i (0 .. $#b) { next if $a[$i] eq $b[$i] || ($i && length $a[$i] && length $b[$i] && ($a[$i] =~ /\A$s\z/ || $b[$i] =~ /\A$s\z/)); return 0 }   # the drive is never a short name
+  return 1;
 }
 sub on_disk {   # 1 when the folder, or a folder above it, is the root's own folder on disk (the same device and inode): install.sh writes the root resolved, and Claude Code sends the cwd as the session opened it, so a cwd reached through a link, a junction or a subst drive is still under the root. A link met on the way is followed to its target, since the folders above a link to a folder in the root are not the root's. A link in the way that does not resolve counts as under it (fail closed). Each folder is named by its key, so .. is applied first. Asked only when no key matches: one stat per folder, and one readlink per link (GW8-1)
   my ($p, $r) = @_; my $k = cg_path_key($p); return 0 unless defined $k && $k =~ m{\A(?:[a-z]:)?/}i && defined $r && length $r;
