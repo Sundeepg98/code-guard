@@ -54,10 +54,14 @@ From a terminal, in the package folder:
 
 The script:
 1. reads the settings file and merges the hooks into it in memory, writing nothing, so that a settings file it can't read as
-   JSON (a UTF-8 byte-order mark at its start is fine) or a snippet it can't install stops it here with nothing changed; then
-   it checks that the Perl files compile. A settings file in a folder that does not exist stops it before that, naming the
-   folder: CLAUDE_CONFIG_DIR set to a folder that is not there (a typo, or one not made yet), or --settings in one. The one
-   folder it makes when it is missing is ~/.claude;
+   JSON (a UTF-8 byte-order mark at its start is fine) or a snippet it can't install stops it here with nothing changed. So
+   does, named, anything a later step needs that is not there: a settings file it could not write (one set read-only, or one
+   in a folder that takes no new file: its backup and the new file are made beside it), a guard folder or state folder that is
+   a file, a folder where a guard file goes, and a guard folder, or the folder it is to be made in, that takes no new file (on
+   Windows the read-only mark of a file is seen, but not the permissions of a folder). Then it checks that the Perl files
+   compile. A settings file in a folder that does not exist stops it before that, naming the folder: CLAUDE_CONFIG_DIR set to
+   a folder that is not there (a typo, or one not made yet), or --settings in one. The one folder it makes when it is missing
+   is ~/.claude;
 2. runs selftest.pl on the folder it is in (about 5 minutes on macOS and Linux, up to 9 on a busy Mac, and 13 to 15 on a GitHub Windows runner, so run it from a terminal), and stops, with nothing copied and settings.json untouched, if any check fails: the self-test must exit 0, and its last line must show 0 failed and at least the passed checks given under "Check it" less the checks of the parts it skipped (a skipped check never counts as passed). A part may be skipped only for a reason that is by design on this system (see "Check it"); any other skip stops the install too;
 3. copies everything to ~/.claude/code-guard (mode 0700) and creates ~/.claude/code-guard/state (the guard folder stays
    there when CLAUDE_CONFIG_DIR is set: only the settings file follows that variable, and --dest moves the folder); each file is
@@ -75,6 +79,16 @@ The script:
    code-guard hooks, and appends the hook groups. Everything else in the file is kept. If
    settings.json is a symlink, the file it points to is changed and the link stays. It notes the settings file in
    ~/.claude/code-guard/settings-files, which uninstall.sh --purge reads.
+
+What it can't undo. The checks in step 1 show how things are when install.sh starts; a disk that fills, a file set
+read-only or held open by another program meanwhile, or a run that is stopped (Ctrl-C, a closed terminal, a power cut) can
+still stop it later. Stopped while the files are renamed into place (step 3), the guard folder holds some new files and some
+old ones: the old ones are in the backup-before-install folder the output named (a first install has none). Stopped at the
+settings write (step 4) by a write that fails or by Ctrl-C, the settings file is as it was and the backup and temporary file
+of that write are taken away, but the guard files are already the new ones; a closed terminal or a power cut there can leave
+that backup and a settings.json.code-guard-tmp-N file, with the settings file whole, old or new. Either way, run install.sh
+again. A ~/.claude or guard folder made for the install stays, and no backup is ever removed: the
+backup-before-install folders in the guard folder and the settings.json.code-guard-backup files beside the settings file.
 
 macOS and Linux take the steps above as they are, from any terminal; ~ is your home folder there.
 

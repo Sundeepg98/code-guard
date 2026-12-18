@@ -95,6 +95,18 @@ pyrun() { if [ -n "$win" ]; then MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "${p
 # option in them a name code-guard knows) and the settings file is read (with or without a UTF-8 byte-order mark), so that a problem with
 # either stops the install before anything is compiled, tested or copied
 pyrun "$(topy "$here/merge-settings.py")" install "$(topy "$settings")" "$(topy "$here/settings.snippet.json")" "$(topy "$dest")" --root "$(topy "$root")" --perl "$perl" --dry-run >/dev/null || { echo "nothing was copied to $dest and $settings was not changed (see above)" >&2; exit 1; }
+# Then what the copy needs, checked before anything is changed: the guard folder and its state folder are folders, or are not there yet; each file
+# the copy replaces is a file (mv would put the new file inside a folder of that name); and the guard folder, or when it is not there yet the
+# nearest folder above it, takes new files (they are staged in it and renamed into place). The settings file was checked by the dry run above
+above() { local p="$1"; while [ ! -e "$p" ] && [ ! -L "$p" ]; do case "$p" in */*) p="${p%/*}"; p="${p:-/}" ;; *) p=. ;; esac; done; printf '%s\n' "$p"; }
+bad=""
+for d in "$dest" "$dest/state"; do if { [ -e "$d" ] || [ -L "$d" ]; } && [ ! -d "$d" ]; then bad="$d is there and is not a folder"; break; fi; done
+if [ -z "$bad" ] && [ -d "$dest" ]; then
+  for f in $files; do if [ -e "$dest/$f" ] && [ ! -f "$dest/$f" ]; then bad="$dest/$f is there and is not a file"; break; fi; done
+fi
+gw="$(above "$dest")"
+if [ -z "$bad" ] && { [ ! -d "$gw" ] || [ ! -w "$gw" ] || [ ! -x "$gw" ]; }; then bad="no new file can be made in $gw"; fi
+[ -z "$bad" ] || { echo "$bad, so the guard can't be copied to $dest; nothing was copied and $settings was not changed" >&2; exit 1; }
 for f in code-guard.pl code-guard-main.pl selftest.pl; do
   "$perl" -c "$here/$f" >/dev/null 2>&1 || { echo "$f does not compile with $perl" >&2; exit 1; }
 done

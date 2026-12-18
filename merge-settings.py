@@ -31,8 +31,11 @@ for one call), then appends the snippet's hook groups with the guard folder set 
 folder set to DIR and the perl set to PERL. Before writing, it copies SETTINGS to
 SETTINGS.code-guard-backup-YYYYmmdd-HHMMSS (a -N suffix is added rather than overwrite an older
 backup). A symlinked SETTINGS is followed: the file it points to is changed and the link is kept.
---dry-run prints the result and writes nothing. Unless it is a dry run, install also adds SETTINGS to
-DEST/settings-files, the list of settings files it put hooks into.
+Before anything, dry run included, install checks that SETTINGS can be written that way: a file (or none yet) that
+is not read-only, in a folder (or, when that is not there yet, the nearest folder above it) that takes new files;
+when it can't, it stops and says why. A write that fails all the same (a full disk) takes away the backup and the
+temporary file it made, and leaves SETTINGS as it was. --dry-run prints the result and writes nothing. Unless it
+is a dry run, install also adds SETTINGS to DEST/settings-files, the list of settings files it put hooks into.
 
 uninstall takes out the code-guard hooks: those that run a code-guard.pl launcher (PERL .../code-guard.pl
 MODE), never one that only mentions it. When there is none to take out, or no SETTINGS, it writes nothing.
@@ -305,23 +308,52 @@ def backup_name(path):
     sys.exit('could not pick a free backup name next to %s' % path)
 
 
+def write_problem(path):
+    """Why the settings file PATH could not be written as save() writes it (a backup and a new file beside it, then a rename onto it),
+    or None. An install asks before anything is changed: a file that is there must be a file and not read-only (on Windows a rename onto
+    a read-only file fails; elsewhere it would go through, but the file was set read-only on purpose), and its folder, or when that is not
+    there yet the nearest folder above it that is (install.sh makes ~/.claude), must take new files. On Windows os.access sees the
+    read-only attribute of a file, not the permissions of a folder."""
+    if os.path.lexists(path) and not os.path.isfile(path):
+        return 'it is there and is not a file'
+    if os.path.isfile(path) and not os.access(path, os.W_OK):
+        return 'it is read-only'
+    folder = os.path.dirname(path)
+    while not os.path.lexists(folder) and os.path.dirname(folder) != folder:
+        folder = os.path.dirname(folder)
+    if not os.path.isdir(folder) or not os.access(folder, os.W_OK | os.X_OK):
+        return 'no new file can be made in %s' % folder
+    return None
+
+
 def save(path, data, dry):
     out = json.dumps(data, indent=2, ensure_ascii=False) + '\n'
     if dry:
         sys.stdout.write(out)
         return None
     backup = None
-    if os.path.exists(path):
-        backup = backup_name(path)
-        shutil.copy2(path, backup)
     tmp = '%s.code-guard-tmp-%d' % (path, os.getpid())
-    with open(tmp, 'w', encoding='utf-8', newline='\n') as f:   # LF on every OS: Python on Windows would write CRLF
-        f.write(out)
-    if os.path.exists(path):
-        shutil.copymode(path, tmp)
-    else:
-        os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    try:
+        if os.path.exists(path):
+            backup = backup_name(path)
+            shutil.copy2(path, backup)
+        with open(tmp, 'w', encoding='utf-8', newline='\n') as f:   # LF on every OS: Python on Windows would write CRLF
+            f.write(out)
+        if os.path.exists(path):
+            shutil.copymode(path, tmp)
+        else:
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException as e:   # a full disk, a file set read-only or held open meanwhile, Ctrl-C: the backup and the new file it made go,
+        for p in (tmp, backup):  # and the settings file stays as it was (the rename is the last step, and it is whole or not at all)
+            try:
+                if p and os.path.lexists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+        if isinstance(e, OSError):
+            sys.exit('could not write %s (%s); it was left as it was' % (path, e))
+        raise
     return backup
 
 
@@ -407,6 +439,10 @@ def main():
         print('no settings file code-guard knows of runs the guard in %s' % form)
         return
     settings = os.path.realpath(os.path.expanduser(argv[1]))
+    if mode == 'install':   # before anything is changed, the dry run that install.sh makes first included
+        problem = write_problem(settings)
+        if problem:
+            sys.exit('the hooks cannot be written into %s: %s' % (settings, problem))
     st = load(settings)
     removed = strip(st)
     if mode == 'uninstall' and not removed:   # nothing to take out: the file stays as it was, and none is made where there was none

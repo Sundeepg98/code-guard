@@ -3656,7 +3656,7 @@ EOD
   my ($icls, $iwhy) = (!-f $ib || !-f $mg || !-f $sn) ? ('package', "no install.sh, merge-settings.py or settings.snippet.json in $dir")
     : (!-x '/bin/bash' || !@py) ? ('tools', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)')
     : ($tform !~ m{^/[A-Za-z0-9 ._+,()\@~/-]+$}) ? ('path', 'the path of the throwaway folder has characters the hook commands cannot carry') : ('', '');
-  if (my $inst_sec = section('installer copies', 73, $icls, $iwhy)) {   # 73 checks: every check below, those of the sections inside it too
+  if (my $inst_sec = section('installer copies', 78, $icls, $iwhy)) {   # 78 checks: every check below, those of the sections inside it too
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
     my $wform = sub {   # Windows only: the path /x/y of Git Bash as a Windows program is given it, C:/x/y
       my ($p) = @_; my $w = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $x = qx(cygpath -m \Q$p\E); chomp $x; $x }; $w =~ s{\\}{/}g; return $w };
@@ -4035,6 +4035,39 @@ EOD
     my $chn = "$ih/cfg-home-n"; mkdir $chn;   # a home with no ~/.claude yet
     my ($cno, $cnrc) = $runi->("$pk/install.sh", {HOME => $chn, ($onwin ? (USERPROFILE => $wform->($chn)) : ())}, '--dest', "$ih/guard-cfg-n", '--root', $ir1);
     check('installer: ... and with CLAUDE_CONFIG_DIR unset and no ~/.claude yet, it makes ~/.claude and puts the hooks into ~/.claude/settings.json, the guard folder being elsewhere (the control)', $cnrc == 0 && $cmdsof->("$chn/.claude/settings.json") == $ncmd, "rc=$cnrc $cno");
+    # F31's rest: before anything is changed, install.sh checks what each later step needs, and stops with nothing copied and no settings file
+    # changed when a step could not be done: a guard folder that is a file; a folder where the copy puts a file (mv would put the new file inside
+    # it); a settings file set read-only, or in a folder that takes no new file (its backup and the new file are made beside it); a guard folder
+    # that takes no new file. And a settings write that fails all the same (a full disk) takes away what it made and leaves the file as it was
+    my $f7s = "$ih/settings-f7.json"; open(my $f7h, '>', $f7s) or die; print $f7h '{"theme":"dark"}'; close $f7h;
+    my $f7ls = sub { opendir(my $dh, $_[0]) or return ('(no folder)'); my @n = sort grep { !/^\.\.?$/ } readdir $dh; closedir $dh; return @n };   # what a folder holds
+    my $f7f = "$ih/guard-f7-file"; open(my $f7g, '>', $f7f) or die; print $f7g "not a folder\n"; close $f7g;
+    my ($f7ao, $f7arc) = $runi->("$pk/install.sh", {}, '--settings', $f7s, '--dest', $f7f, '--root', $ir1);
+    my $f7d = "$ih/guard-f7"; mkdir $f7d; mkdir "$f7d/README.md";   # a folder where the copy puts a file
+    my ($f7bo, $f7brc) = $runi->("$pk/install.sh", {}, '--settings', $f7s, '--dest', $f7d, '--root', $ir1); my @f7left = $f7ls->($f7d);
+    check('installer: a guard folder that is a file, and a folder where the copy puts a file, stop install.sh before anything is copied or made, naming it, and the settings file is not changed', $f7arc != 0 && $f7ao =~ /guard-f7-file is there and is not a folder/ && ($slurp->($f7f) // '') eq "not a folder\n" && $f7brc != 0 && $f7bo =~ m{guard-f7/README\.md is there and is not a file} && "@f7left" eq 'README.md' && -d "$f7d/README.md" && ($slurp->($f7s) // '') eq '{"theme":"dark"}', "rc=$f7arc $f7ao | rc=$f7brc $f7bo | the guard folder holds: @f7left");
+    if (my $sec = section('installer: a settings file set read-only', 1, 'root', cannot('readonly file'))) {
+      my $f7r = "$ih/settings-f7-ro.json"; open(my $f7rh, '>', $f7r) or die; print $f7rh '{"theme":"dark"}'; close $f7rh; chmod 0444, $f7r;
+      my ($f7ro, $f7rrc) = $runi->("$pk/install.sh", {}, '--settings', $f7r, '--dest', "$ih/guard-f7-ro", '--root', $ir1); chmod 0644, $f7r;
+      check('installer: ... and so does a settings file set read-only, naming it, with nothing copied and the file as it was', $f7rrc != 0 && $f7ro =~ /settings-f7-ro\.json: it is read-only/ && $f7ro =~ /nothing was copied/ && !-e "$ih/guard-f7-ro" && ($slurp->($f7r) // '') eq '{"theme":"dark"}', "rc=$f7rrc $f7ro");
+      $sec->done;
+    }
+    if (my $sec = section('installer: a settings folder and a guard folder that take no new file', 2, 'root', cannot('readonly folder'))) {
+      my $f7sd = "$ih/f7-ro-settings"; mkdir $f7sd; open(my $f7sh, '>', "$f7sd/settings.json") or die; print $f7sh '{"theme":"dark"}'; close $f7sh; chmod 0555, $f7sd;
+      my ($f7so, $f7src) = $runi->("$pk/install.sh", {}, '--settings', "$f7sd/settings.json", '--dest', "$ih/guard-f7-sd", '--root', $ir1); my @f7sl = $f7ls->($f7sd); chmod 0755, $f7sd;
+      check('installer: ... and so does a settings file in a folder that takes no new file (its backup and the new file are made beside it), with nothing copied and nothing made there', $f7src != 0 && $f7so =~ /no new file can be made in \S*f7-ro-settings/ && !-e "$ih/guard-f7-sd" && "@f7sl" eq 'settings.json' && ($slurp->("$f7sd/settings.json") // '') eq '{"theme":"dark"}', "rc=$f7src $f7so | the folder holds: @f7sl");
+      my $f7gd = "$ih/guard-f7-rodir"; mkdir $f7gd; chmod 0555, $f7gd;
+      my ($f7go, $f7grc) = $runi->("$pk/install.sh", {}, '--settings', $f7s, '--dest', $f7gd, '--root', $ir1); my @f7gl = $f7ls->($f7gd); chmod 0755, $f7gd;
+      check('installer: ... and so does a guard folder that takes no new file, with nothing made in it and the settings file not changed', $f7grc != 0 && $f7go =~ /no new file can be made in \S*guard-f7-rodir,/ && !@f7gl && ($slurp->($f7s) // '') eq '{"theme":"dark"}', "rc=$f7grc $f7go | the guard folder holds: @f7gl");
+      $sec->done;
+    }
+    if (my $sec = section('installer: a full disk when the settings file is written', 1, 'full-disk', cannot('full disk') || (@py ? '' : 'no python3 here'))) {
+      my $f7z = "$ih/f7-full"; mkdir $f7z; open(my $f7zh, '>', "$f7z/settings.json") or die; print $f7zh '{"theme":"dark"}'; close $f7zh;
+      my $f7zc = '/bin/sh -c ' . quotemeta('trap "" XFSZ; ulimit -f 0; exec "$@"') . ' sh ' . join(' ', map { quotemeta } @py, '-I', $mg, 'install', "$f7z/settings.json", $sn, "$ih/guard-f7-full", '--root', $ir1) . ' 2>&1';
+      my $f7zo = qx($f7zc); my $f7zrc = $? >> 8; my @f7zl = $f7ls->($f7z);
+      check('installer: a settings write that fails on a full disk stops with a message, takes away the backup and the temporary file it made, and leaves the settings file as it was', $f7zrc != 0 && $f7zo =~ /could not write \S*settings\.json .*it was left as it was/s && "@f7zl" eq 'settings.json' && ($slurp->("$f7z/settings.json") // '') eq '{"theme":"dark"}', "rc=$f7zrc $f7zo | the folder holds: @f7zl");
+      $sec->done;
+    }
     my ($ocfg, $ohome) = ("$ih/oneline-cfg", "$ih/oneline-home2"); mkdir $_ for $ocfg, $ohome, "$ohome/.claude";
     my $hooked = '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]},{"hooks":[{"type":"command","command":"G=/x; exec /usr/bin/perl \"$G/code-guard.pl\" stop"}]}]}}';
     for my $f ("$ocfg/settings.json", "$ohome/.claude/settings.json") { open(my $fh, '>', $f) or die "$f: $!"; print $fh $hooked; close $fh }
