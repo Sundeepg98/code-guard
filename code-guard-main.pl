@@ -35,7 +35,7 @@ sub iso { strftime('%Y-%m-%dT%H:%M:%SZ', gmtime(int($_[0] // now()))) }
 sub uniq { my %s; grep { !$s{$_}++ } @_ }
 
 # ---------- the OS switch and the path key, the contract of the cross-platform port: code asks cg_os(), not $^O, and compares two paths by their keys ----------
-our $OSNAME;   # undef: the system is $^O. A test sets it to force another system; nothing else does
+our $OSNAME;   # undef: the system is $^O. A test sets it to force another system, and managed_key for the one path key it makes; nothing else does
 sub cg_os {   # 'darwin', 'linux' or 'windows', worked out on every call: msys (the perl of Git Bash), cygwin and MSWin32 are windows; any other system but darwin counts as linux (POSIX tools, and names that differ only in case are different files)
   my $o = $OSNAME // $^O;
   return 'windows' if $o eq 'msys' || $o eq 'cygwin' || $o eq 'MSWin32';
@@ -1376,11 +1376,14 @@ sub real_path {   # absolute path as the kernel resolves it: each symlink is fol
 sub guard_dirs { my @g; for my $p ($O{guard_dir}, $O{state}, (length($ENV{HOME} // '') ? "$ENV{HOME}/.claude/code-guard" : ())) { next unless defined $p && length $p; push @g, $p; my $r = real_path($p, '/'); push @g, $r if defined $r } return uniq(@g) }
 my %PT_STATC;   # stat results by path for the command being judged
 my %PT;   # what protected_target compares with: lower-cased homes, roots and guard folders, and inode keys; rebuilt when HOME, the root, the guard or state folder, or the Claude folders named in the environment change
-sub managed_dirs {   # the folders where Claude Code reads managed settings on this system (managed-settings.json, managed-settings.d/, managed-mcp.json), in lower case (X2). macOS: /Library/Application Support/ClaudeCode, and /etc/claude-code with its /private/etc form (strings of claude 2.1.340); Linux and WSL: /etc/claude-code, whose letter case counts there; Windows: C:\Program Files\ClaudeCode, also under its short name PROGRA~1 and under the ProgramFiles folder this system names, each as Windows and as Git Bash spell it (c:/x and /c/x)
-  my $os = cg_os();
+sub managed_key {   # pt_key($p) as the system $os (darwin, linux or windows) compares paths: cg_os() answers $os while the key is made, so another system's managed settings folder keeps its own letter-case rule on every system (X2)
+  my ($p, $os) = @_; local $OSNAME = $os eq 'windows' ? 'msys' : $os; return pt_key($p);
+}
+sub managed_dirs {   # the folders where Claude Code reads managed settings on a system (the argument, one of cg_os()'s answers, else cg_os()): managed-settings.json, managed-settings.d/ and managed-mcp.json, in lower case (X2). macOS: /Library/Application Support/ClaudeCode, and /etc/claude-code with its /private/etc form (strings of claude 2.1.340); Linux and WSL: /etc/claude-code, whose letter case counts there; Windows: C:\Program Files\ClaudeCode, also under its short name PROGRA~1 and under the ProgramFiles folder this system names, each as Windows and as Git Bash spell it (c:/x and /c/x). pt_init protects every system's folders on every system
+  my $os = shift // cg_os();
   return ('/library/application support/claudecode', '/etc/claude-code', '/private/etc/claude-code') if $os eq 'darwin';
   return ('/etc/claude-code') if $os eq 'linux';
-  my @k = grep { defined && m{\A[a-z]:/} } map { cg_path_key("$_/ClaudeCode") } 'C:/Program Files', 'C:/PROGRA~1', grep { defined && !ref && length } $ENV{ProgramFiles}, $ENV{PROGRAMFILES};
+  my @k = grep { defined && m{\A[a-z]:/} } map { managed_key("$_/ClaudeCode", 'windows') } 'C:/Program Files', 'C:/PROGRA~1', grep { defined && !ref && length } $ENV{ProgramFiles}, $ENV{PROGRAMFILES};
   return uniq(map { ($_, '/' . substr($_, 0, 1) . substr($_, 2)) } @k);
 }
 sub pt_key { my $k = cg_path_key($_[0]); $k =~ s{^/system/volumes/data(?=/|$)}{}i if defined $k; return $k }   # the form protected paths are compared in: cg_path_key (case folded on darwin and windows, kept on linux), with macOS's /System/Volumes/Data firmlink taken off; undef for no path (W1)
@@ -1395,9 +1398,10 @@ sub pt_init {
   $PT{guards} = [uniq($dk->(guard_dirs()))];
   $PT{cfgdirs} = [uniq($dk->(grep { length && length(cg_path_root($_) // '') } $rp->($ENV{CLAUDE_CONFIG_DIR})))];
   $PT{projdirs} = [uniq($dk->(grep { length && length(cg_path_root($_) // '') } $rp->($ENV{CLAUDE_PROJECT_DIR})))];
-  $PT{managed_dirs} = [managed_dirs()];   # managed-settings.json, managed-settings.d/ and managed-mcp.json live there: the strings the wildcard check matches
-  $PT{managed_keys} = [uniq(grep { defined } map { cg_path_key($_) } @{$PT{managed_dirs}})];   # and their path keys, which protected_target compares
-  $PT{managed_pfx} = cg_os() eq 'darwin' ? ['/library/managed preferences/com.anthropic.claudecode'] : [];   # the MDM plist (macOS)
+  my $os = cg_os(); my %own = map { $_ => 1 } managed_dirs($os);
+  $PT{managed} = [map { my $s = $_; [$s, [uniq(grep { defined } map { managed_key($_, $s) } grep { $s eq $os || !$own{$_} } managed_dirs($s))]] } qw(darwin linux windows)];   # every system's managed settings folders, protected on every system (fail closed by class, X2), each by the rule of the system that reads it; a folder this system reads itself keeps this system's rule (Linux's /etc/claude-code in its own letter case)
+  $PT{managed_dirs} = [uniq(map { managed_dirs($_) } qw(darwin linux windows))];   # their strings, which the wildcard check matches (managed-settings.json, managed-settings.d/ and managed-mcp.json live there)
+  $PT{managed_pfx} = ['/library/managed preferences/com.anthropic.claudecode'];   # the MDM plist (macOS), on every system too
 }
 sub pt_inodes {   # inode keys of the user's settings files and of the guard folders, taken once: the same file under another spelling (case, /System/Volumes/Data, a hard link) is still that file
   return if $PT{ino};
@@ -1441,10 +1445,14 @@ sub pt_alias {   # the guard folder or a settings file reached under another nam
   for my $h (@{$PT{homes}}) { return 'your user settings file' if $lp =~ m{^\Q$h\E/\.claude/settings[^/]*\.json$} }
   for my $r (@{$PT{roots}}) { return "a project settings file under $O{root}" if $lp =~ m{^\Q$r\E/(?:[^/]+/)*\.claude/settings[^/]*\.json$} }
   for my $g (@{$PT{guards}}) { return 'the code-guard folder' if $lp eq $g || index($lp, "$g/") == 0 }
-  my $mk = cg_os() eq 'darwin' ? $lp : cg_path_key($p) // '';   # macOS compares as before; the other systems by path key: exact letter case on Linux, any spelling of a drive path on Windows (X2)
-  for my $m (@{$PT{managed_keys}}) { return 'a managed settings location of Claude Code' if $mk eq $m || index($mk, "$m/") == 0 }
-  for my $m (@{$PT{managed_pfx}}) { return 'a managed settings location of Claude Code' if index($lp, $m) == 0 }
-  return 'a managed settings location of Claude Code' if cg_os() eq 'darwin' && $lp =~ m{^/library/managed preferences/[^/]+/com\.anthropic\.claudecode};
+  my $os = cg_os();
+  for my $set (@{$PT{managed}}) {   # every system's managed settings folders (X2), each by the rule of the system that reads it (managed_key): macOS's in any letter case and without /System/Volumes/Data, Linux's in exact letter case, Windows' in any letter case and any spelling of a drive path
+    my ($s, $keys) = @$set; next unless @$keys; my $mk = $s eq $os ? $lp : managed_key($p, $s) // next;
+    for my $m (@$keys) { return 'a managed settings location of Claude Code' if $mk eq $m || index($mk, "$m/") == 0 }
+  }
+  my $mdm = $os eq 'darwin' ? $lp : managed_key($p, 'darwin') // '';   # the MDM plist, by macOS's rule on every system
+  for my $m (@{$PT{managed_pfx}}) { return 'a managed settings location of Claude Code' if index($mdm, $m) == 0 }
+  return 'a managed settings location of Claude Code' if $mdm =~ m{^/library/managed preferences/[^/]+/com\.anthropic\.claudecode};
   for my $d (@{$PT{cfgdirs}}) { return 'a settings file in your Claude config folder' if $lp =~ m{^\Q$d\E/settings[^/]*\.json$} }
   for my $d (@{$PT{projdirs}}) { return "a project settings file of this session" if $lp =~ m{^\Q$d\E/\.claude/settings[^/]*\.json$} }
   return pt_alias($p);

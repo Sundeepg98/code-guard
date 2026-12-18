@@ -684,7 +684,7 @@ EOD
   }
   check('path walk, on windows: a walked path walks to itself, and it has the key of the path it came from, so the walk and the key agree', !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
 }
-# ---- Managed settings on each system (X2): Claude Code reads them from /Library/Application Support/ClaudeCode on macOS, /etc/claude-code on Linux and WSL, and C:\Program Files\ClaudeCode on Windows, and a write there is refused like a write to your own settings. Letter case counts on Linux (another folder there), not on macOS or Windows. A child loads the guard and forces each system for the spellings; then a shell write on this system ----
+# ---- Managed settings on each system (X2): Claude Code reads them from /Library/Application Support/ClaudeCode on macOS, /etc/claude-code on Linux and WSL, and C:\Program Files\ClaudeCode on Windows, and a write there is refused like a write to your own settings. Every system's folders are refused on every system too (fail closed by class), each in the letter-case rule of the system that reads it: case counts for /etc/claude-code on Linux (another folder there), not for macOS's or Windows' folders. A child loads the guard and forces each system for the spellings; then a shell write on this system ----
 {
   my @mc = (   # [system, path, ProgramFiles (Windows), 1 when it is a managed settings location]
     ['darwin', '/Library/Application Support/ClaudeCode/managed-settings.json', undef, 1],
@@ -709,6 +709,15 @@ EOD
     ['windows', 'D:\Programs\ClaudeCode\managed-settings.json', 'D:\Programs', 1],
     ['windows', '/d/Programs/ClaudeCode/managed-settings.json', 'D:\Programs', 1],
     ['windows', 'D:\Programs\ClaudeCode\managed-settings.json', undef, 0],
+    ['linux', '/Library/Application Support/ClaudeCode/managed-settings.json', undef, 1],   # another system's folder is refused on every system (fail closed by class), in the rule of the system that reads it
+    ['linux', '/LIBRARY/application support/claudecode/managed-settings.json', undef, 1],   # macOS's rule: any letter case
+    ['linux', '/Library/Managed Preferences/com.anthropic.claudecode.plist', undef, 1],
+    ['linux', '/c/Program Files/ClaudeCode/managed-settings.json', undef, 1],   # Windows' folder as Git Bash spells it
+    ['darwin', '/c/PROGRAM FILES/ClaudeCode/managed-settings.json', undef, 1],
+    ['darwin', 'C:\Program Files\ClaudeCode\managed-settings.json', undef, 1],
+    ['windows', '/Library/Application Support/ClaudeCode/managed-settings.json', undef, 1],
+    ['windows', '/etc/claude-code/managed-settings.json', undef, 1],
+    ['windows', '/private/etc/claude-code/managed-settings.json', undef, 1],
   );
   my $qf = "$t/x2-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode([map { [@$_[0 .. 2]] } @mc]); close $qh;
   my $drv = "$t/x2-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
@@ -729,19 +738,19 @@ EOD
   my @bad;
   if (ref $res eq 'ARRAY' && @$res == @mc) { for my $i (0 .. $#mc) { push @bad, "$mc[$i][0] $mc[$i][1]" . (defined $mc[$i][2] ? " (ProgramFiles $mc[$i][2])" : '') . ': ' . ($res->[$i] ? 'protected' : 'free') unless $res->[$i] == $mc[$i][3] } }
   else { push @bad, 'the child that loads the guard gave no answer: ' . substr($out, 0, 200) }
-  check('X2, managed settings by system (forced): macOS as before (its folders in any letter case, with or without /System/Volumes/Data, and the MDM plists); Linux /etc/claude-code in its own letter case only; Windows C:\Program Files\ClaudeCode as Windows and Git Bash spell it, in any letter case, under its short name and under the ProgramFiles folder; a folder whose name only starts the same is free', !@bad, join(' | ', @bad));
+  check('X2, managed settings by system (forced): macOS as before (its folders in any letter case, with or without /System/Volumes/Data, and the MDM plists); Linux /etc/claude-code in its own letter case only; Windows C:\Program Files\ClaudeCode as Windows and Git Bash spell it, in any letter case, under its short name and under the ProgramFiles folder; every system\'s folders on every system too, each in its own system\'s rule (fail closed by class); a folder whose name only starts the same is free', !@bad, join(' | ', @bad));
   my $os = ($^O eq 'msys' || $^O eq 'cygwin') ? 'windows' : $^O eq 'darwin' ? 'darwin' : 'linux';
-  my %own = (darwin => ['/Library/Application Support/ClaudeCode/managed-settings.json', '/LIBRARY/application support/claudecode/managed-settings.json', 'deny'],
-             linux => ['/etc/claude-code/managed-settings.json', '/ETC/Claude-Code/managed-settings.json', 'allow'],
-             windows => ['/c/Program Files/ClaudeCode/managed-settings.json', '/c/PROGRAM FILES/claudecode/managed-settings.json', 'deny']);
-  my ($mine, $other, $want) = @{$own{$os}}; my (@wbad, $n);
+  my %own = (darwin => ['/Library/Application Support/ClaudeCode/managed-settings.json', '/LIBRARY/application support/claudecode/managed-settings.json', 'deny', '/c/Program Files/ClaudeCode/managed-settings.json'],
+             linux => ['/etc/claude-code/managed-settings.json', '/ETC/Claude-Code/managed-settings.json', 'allow', '/Library/Application Support/ClaudeCode/managed-settings.json'],
+             windows => ['/c/Program Files/ClaudeCode/managed-settings.json', '/c/PROGRAM FILES/claudecode/managed-settings.json', 'deny', '/etc/claude-code/managed-settings.json']);   # [its own folder, the same in other letter case, what that gets, another system's folder]
+  my ($mine, $other, $want, $foreign) = @{$own{$os}}; my (@wbad, $n);
   hook('prompt', {hook_event_name => 'UserPromptSubmit', session_id => 'x2-managed', transcript_path => "$t/x2.jsonl", prompt => 'self-test turn'});
-  for my $c ([$mine, 'deny'], [$other, $want]) {
+  for my $c ([$mine, 'deny'], [$other, $want], [$foreign, 'deny']) {
     ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'x2-managed', transcript_path => "$t/x2.jsonl", tool_name => 'Bash', tool_input => {command => "echo '{}' > '$c->[0]'"}, tool_use_id => 'x2-w' . ++$n});
     my $got = denied($o) ? ($o =~ /managed settings location of Claude Code/ ? 'deny' : 'deny for another reason') : $rc == 0 ? 'allow' : "exit $rc";
     push @wbad, "$c->[0]: $got, wanted $c->[1]: $o" unless $got eq $c->[1];
   }
-  check("X2, this system ($os): a shell write into its managed settings folder is refused; the same path in other letter case is " . ($want eq 'deny' ? 'refused too (its disk ignores case)' : 'free (Linux keeps case: another folder)'), !@wbad, join(' | ', @wbad));
+  check("X2, this system ($os): a shell write into its managed settings folder is refused; the same path in other letter case is " . ($want eq 'deny' ? 'refused too (its disk ignores case)' : 'free (Linux keeps case: another folder)') . "; a write into another system's managed settings folder ($foreign) is refused too, with the same reason (fail closed by class)", !@wbad, join(' | ', @wbad));
 }
 # ---- The guard on that contract (W1): every path it compares (the root, cwd, transcript_path, a tool's file path, a path in a command) is walked with cg_path_walk and compared by cg_path_key, so on windows each spelling of a protected file is that file, and letter case counts only on linux. A child loads the guard, forces the system and runs one hook call; the Windows paths are made up and nothing is written there. Every backslash in these quotes is doubled ----
 {
