@@ -190,13 +190,6 @@ These run in parallel lanes, each item with its own test, on GitHub. P1 would ch
    - README and INSTALL.md: install steps for each OS and the known differences.
 3. **Before anything merges to main:** an independent check of every fix, then the owner's decision.
 
-## Open questions for the owner
-
-Both are fail-closed choices already on this branch; each changes what INSTALL.md said before, so the owner may keep or narrow them:
-
-- A git command whose changes can't be told beforehand (a pull, gh pr checkout, an unknown alias or gh extension) is now refused in any repository under the root that could hold a protected file, not only in one that tracks one. The refusal says to fetch first, then merge or rebase, which are checked.
-- A TaskStop of a workflow-shaped task id the guard never saw start, in a session where no tasks folder is found and no live journal names it, is now refused as possibly a running workflow (W3).
-
 ## Decisions by the owner (2026-12-19)
 
 Taken on the lead's recommendations, after the owner's Mac session reviewed them and counts were made over the owner's own messages on one machine (counts only; no message is quoted anywhere):
@@ -205,3 +198,5 @@ Taken on the lead's recommendations, after the owner's Mac session reviewed them
 - F11, stop words: a stop word no longer lets Claude stop a running workflow; only a plain go-ahead typed after code-guard's own stop line counts. Being changed.
 - F3: an MCP tool's read of a settings file keeps needing approval, because a tool's name does not prove it only reads.
 - F6: a declined or cancelled external call will be cleared by the owner's next message (being changed); the in-flight hint for a skill's repeated shell command stays, since Claude Code sends no event when such a command ends.
+- Git: a command whose changes can't be told beforehand (a pull, gh pr checkout, an unknown alias or gh extension) stays refused in any repository under the root that could hold a protected file, whether or not it tracks one; the refusal says to fetch first, then merge or rebase, which are checked.
+- W3: a TaskStop of a workflow-shaped task id the guard never saw start, in a session with no tasks folder and no live journal naming it, stays refused as possibly a running workflow; the user can still allow it.
