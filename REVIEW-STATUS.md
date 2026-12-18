@@ -13,6 +13,7 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - From 2026-12-18 every push runs the whole self-test on GitHub, on macos-latest, ubuntu-latest and windows-latest (`.github/workflows/selftest.yml`), and no test runs on a local machine. At bd188a1daf0a plus the workflow, macOS and Linux pass 1062 of 1062; Windows stops at the symbolic-link setup step (F48, in the port), with 8 failures before it.
 - On a lane branch a red-check step also runs that branch's selftest.pl against the code at its merge-base with this branch, so a fix's new cases are seen failing in the same run as the fix. Its first run showed F7's and F8's new cases failing against 7ebf80362a2f, on macOS and on Linux.
 - A review of F1 to F6 on macOS, by the owner's Mac session, is on the comms branch: 1029 of 1029 passed at a7a330aab51f; F1b, F2, F4 and F6 hold; F1 and F3 need follow-ups and the check counts in the docs are stale (R1 to R5 below).
+- Batch 2 adds the OS switch and path key for the cross-platform port. Its GitHub run (50309641796): macOS and Linux 1069 passed, 0 failed; Windows stops at the same symlink step. INSTALL.md still says 977 checks; R5 corrects the counts at the end of this round.
 
 ## How to check
 
@@ -42,6 +43,7 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - `.gitattributes`: GitHub shows the repository as Perl, not Prolog.
 - `.github/workflows/selftest.yml`: the self-test on macOS, Linux and Windows for every push and pull request, with the red-check step on lane branches.
 - 7ebf80362a2f, external calls: a script listed in an optional `external-tools` file in the guard folder counts as an external call when it runs (a ledger entry, a line the External calls check asks for, the repeat hint), told apart by its kind, its words, the content of the input files and the values of the variables the list names for it. Without the file nothing changes. With or without it, `dig` and `nslookup` run from a script leave a possible-call note, and `perl -e 'alarm shift; exec @ARGV' SECONDS` is read like `timeout`, so the command it starts is the one judged. It adds 27 self-test checks.
+- The OS switch and path key that the cross-platform port builds on (`cg_os`, `cg_path_key`), with 7 checks.
 
 ## Pending in this round (17, plus 5 from the macOS review)
 
@@ -91,29 +93,31 @@ From the macOS review of F1 to F6, one commit each:
 | F48 | low | One unsupported setup call ends the whole self-test. |
 | P2 | likely, unconfirmed | Rule set 2 depends on undocumented Workflow output shapes and on /private/tmp, and a mismatch fails open. |
 
-## Not scheduled yet (19)
+## Added to this round on 2026-12-18 (18), and one question (P1)
 
-| Item | Severity | What is wrong |
-|---|---|---|
-| F9 | medium | uninstall.sh --purge deletes the guard folder even when hooks remain in another settings file, which then blocks every gated tool. Needs an uninstaller run to test. |
-| F22 | low | Some download and object-read forms at a pinned SHA are only noted, not blocked. |
-| F23 | low | Some wrapper commands are not looked through, which gives a silent allow with no log entry. |
-| F25 | low | Three small mismatches with INSTALL.md: the External calls line check, the known-reader list, and the guard's own dry-run and render commands. |
-| F26 | low | A void approval's refusal says the message does not mention settings when it does. |
-| F27 | low | A workflow-list entry with a non-numeric pid crashes the check and blocks every Workflow launch; INSTALL.md says a damaged list reads as no runs. |
-| F28 | low | The command-substitution limit trips at 151, not the stated 300, and its refusal gives the wrong reason. |
-| F29 | low | The known-readers pass has a 2.5 s time budget, so the same command can pass or fail depending on machine load. |
-| F31 | low | Install, uninstall and reinstall are not exact inverses or transactional. |
-| F32 | low | DesignSync and McpTaskCheck are gated, but no Claude Code doc describes them. |
-| F39 | low | The Workflow remote-isolation refusal matches only one spelling of the script text. |
-| F40 | low | Self-test gap: the installer section uses a stub self-test that always passes, and nothing runs uninstall. |
-| F41 | low | Self-test gap: the approval word "permissions" and promptSource "suggestion_accepted" have no case. |
-| F42 | low | Self-test gap: README item 2's time windows are tested on one side only. |
-| F43 | low | Self-test gap: Monitor and MultiEdit have no case on a real input, and most refused claude plugin and config forms are never tried. |
-| F44 | low | A 1-2 s timing margin can fail a correct guard's install gate on a slow or busy machine. |
-| F45 | low | The install gate checks the exit code only, not the expected number of checks. |
-| F46 | low | Self-test gap: denied() accepts any deny, the fail-closed internal-error deny included, so a case can pass for the wrong reason. |
-| P1 | likely, unconfirmed | A project's own .claude/settings.json can switch off every code-guard hook. |
+These run in parallel lanes, each item with its own test, on GitHub. P1 would change what the README promises, so it is a question for the owner, to be confirmed on a Mac with Claude Code running.
+
+| Item | Severity | What is wrong | Lane |
+|---|---|---|---|
+| F9 | medium | uninstall.sh --purge deletes the guard folder even when hooks remain in another settings file, which then blocks every gated tool. Needs an uninstaller run to test. | I |
+| F22 | low | Some download and object-read forms at a pinned SHA are only noted, not blocked. | B |
+| F23 | low | Some wrapper commands are not looked through, which gives a silent allow with no log entry. | G |
+| F25 | low | Three small mismatches with INSTALL.md: the External calls line check, the known-reader list, and the guard's own dry-run and render commands. | E |
+| F26 | low | A void approval's refusal says the message does not mention settings when it does. | A |
+| F27 | low | A workflow-list entry with a non-numeric pid crashes the check and blocks every Workflow launch; INSTALL.md says a damaged list reads as no runs. | P |
+| F28 | low | The command-substitution limit trips at 151, not the stated 300, and its refusal gives the wrong reason. | G |
+| F29 | low | The known-readers pass has a 2.5 s time budget, so the same command can pass or fail depending on machine load. | G |
+| F31 | low | Install, uninstall and reinstall are not exact inverses or transactional. | I |
+| F32 | low | DesignSync and McpTaskCheck are gated, but no Claude Code doc describes them. | E |
+| F39 | low | The Workflow remote-isolation refusal matches only one spelling of the script text. | P |
+| F40 | low | Self-test gap: the installer section uses a stub self-test that always passes, and nothing runs uninstall. | I |
+| F41 | low | Self-test gap: the approval word "permissions" and promptSource "suggestion_accepted" have no case. | G |
+| F42 | low | Self-test gap: README item 2's time windows are tested on one side only. | G |
+| F43 | low | Self-test gap: Monitor and MultiEdit have no case on a real input, and most refused claude plugin and config forms are never tried. | G |
+| F44 | low | A 1-2 s timing margin can fail a correct guard's install gate on a slow or busy machine. | I |
+| F45 | low | The install gate checks the exit code only, not the expected number of checks. | I |
+| F46 | low | Self-test gap: denied() accepts any deny, the fail-closed internal-error deny included, so a case can pass for the wrong reason. | G, last |
+| P1 | likely, unconfirmed | A project's own .claude/settings.json can switch off every code-guard hook. | question for the owner |
 
 ## Plans
 
