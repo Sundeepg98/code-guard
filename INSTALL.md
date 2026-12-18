@@ -57,7 +57,7 @@ The script:
    renamed into place, so no file is ever half written;
 4. makes the hook commands from settings.snippet.json, with the guard folder and the root filled in (letters, digits, . _ - and /
    only, symbolic links resolved; anything else is refused), backs up ~/.claude/settings.json as
-   settings.json.code-guard-backup-YYYYmmdd-HHMMSS (with -2, -3 and so on when that name is taken), removes any older
+   settings.json.code-guard-backup-YYYYmmdd-HHMMSS (with -1, -2 and so on when that name is taken), removes any older
    code-guard hooks, and appends the hook groups. Everything else in the file is kept. If
    settings.json is a symlink, the file it points to is changed and the link stays.
 
