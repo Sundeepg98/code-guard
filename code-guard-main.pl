@@ -3216,8 +3216,9 @@ sub github_local_deny {
   my ($org, $repo, $ref, $path);
   if ($u =~ m{^https?://raw\.githubusercontent\.com/([\w.-]+)/([\w.-]+)/([^/]+)/(.+?)(?:\?.*)?$}i) { ($org, $repo, $ref, $path) = ($1, $2, $3, $4) }
   elsif ($u =~ m{^https?://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)/(?:blob|raw|tree)/([^/]+)/?(.*?)(?:[?#].*)?$}i) { ($org, $repo, $ref, $path) = ($1, $2, $3, $4) }
-  elsif ($u =~ m{^https?://api\.github\.com/repos/([\w.-]+)/([\w.-]+)/(?:contents|readme)(?:/([^?]*))?(?:\?ref=([^&]+))?}i) { ($org, $repo, $path, $ref) = ($1, $2, $3 // '', $4 // 'HEAD') }
-  elsif ($u =~ m{^/?repos/([\w.-]+)/([\w.-]+)/(?:contents|readme)(?:/([^?]*))?(?:\?ref=([^&]+))?}i) { ($org, $repo, $path, $ref) = ($1, $2, $3 // '', $4 // 'HEAD') }
+  elsif (my @m = $u =~ m{^(?:https?://api\.github\.com/|/?)repos/([\w.-]+)/([\w.-]+)/(?:contents|readme)(?:/([^?#]*))?(?:\?([^#]*))?}i) {   # the ref anywhere in the query, percent-decoded (a GET's fields come after the endpoint's own query)
+    my $q = query_of($m[3]); ($org, $repo, $path, $ref) = ($m[0], $m[1], $m[2] // '', (defined $q->{ref} && length $q->{ref}) ? $q->{ref} : 'HEAD');
+  }
   else { return family_local_deny($u, $opt) }
   my $p = clone_path($org, $repo) or return undef;
   $path //= ''; $path =~ s{/+$}{};
@@ -3282,6 +3283,7 @@ sub clone_probe {   # one answer per spec: {sha, type}, undef (not in the clone)
 }
 my %FAM_WHAT = (commit => 'a commit', history => 'the commit history', blob => 'a git blob', tree => 'a git tree', compare => 'a comparison', branch => 'a branch head');
 sub pct_dec { my ($s, $q) = @_; $s //= ''; $s =~ tr/+/ / if $q; $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/ge; return $s }
+sub pct_enc { my $s = shift // ''; utf8::encode($s) if utf8::is_utf8($s); $s =~ s/([^A-Za-z0-9_.~-])/sprintf('%%%02X', ord $1)/ge; return $s }
 sub ref_ok { my $r = shift; return 0 unless defined $r && length($r) && length($r) <= 255; return 0 if $r =~ m{^[-/.]|[/.]$|//|\.\.|\@\{|\.lock(?:/|$)}; return $r =~ m{^[\w./+@#,=-]+$} ? 1 : 0 }
 sub shq { my $s = shift; return $s =~ m{^[\w./@%+=,:-]+$} ? $s : "'" . ($s =~ s/'/'\\''/gr) . "'" }
 sub query_of { my $q = shift // ''; my %h; for my $kv (split /&/, $q) { my ($k, $v) = split /=/, $kv, 2; $k = pct_dec($k, 1); $h{$k} = pct_dec($v // '', 1) unless exists $h{$k} } return \%h }
@@ -3435,6 +3437,20 @@ my $GH_ONLY = qr/\b(?:protected|protection|verification|verified|html_url|node_i
 my %GH_MUT = (pr => qr/^(?:create|merge|comment|review|edit|close|reopen|ready|lock|unlock|update-branch)$/, issue => qr/^(?:create|comment|edit|close|reopen|delete|transfer|lock|unlock|pin|unpin)$/,
   run => qr/^(?:rerun|cancel|delete)$/, workflow => qr/^(?:run|enable|disable)$/, release => qr/^(?:create|edit|upload|delete)$/,
   repo => qr/^(?:create|edit|delete|fork|rename|archive|unarchive|sync)$/, label => qr/^(?:create|edit|delete|clone)$/);
+sub gh_placeholders {   # what gh api puts for {owner}, {repo} and {branch}: GH_REPO when it is set (then {branch} is gh's error), else the clone at the working folder, its first GitHub remote in gh's order (upstream, github, origin, then any other) and its checked-out branch; a value the guard can't know is undef
+  my $ctx = shift; my %f;
+  my $env = exists $ctx->{xenv}{GH_REPO} ? $ctx->{xenv}{GH_REPO} : $ENV{GH_REPO};
+  return \%f if exists $ctx->{xenv}{GH_REPO} && !defined $env;   # set on the line from something built at run time
+  if (defined $env && length $env) { @f{qw(owner repo)} = ($1, $2) if $env =~ m{\A(?:(?:https?://)?(?:www\.)?github\.com/)?([\w.-]+)/([\w.-]+?)(?:\.git)?/?\z}i; return \%f }
+  my $top = git_top($ctx->{cwd}) // return \%f;
+  my $rm = git_remote_urls($top); my %by;
+  for my $n (keys %$rm) { my ($u) = grep { m{github\.com}i } @{$rm->{$n}}; next unless defined $u; my @or = gh_repo_from_url($u); $by{$n} = \@or if @or }
+  my ($first) = grep { $by{$_} } qw(upstream github origin);
+  my %d = map { lc("$_->[0]/$_->[1]") => $_ } (defined $first ? ($by{$first}) : (map { $by{$_} } sort keys %by));
+  @f{qw(owner repo)} = @{(values %d)[0]} if keys %d == 1;   # other remotes that name different repos: which one gh takes is not fixed
+  ($f{branch}) = (slurp("$top/.git/HEAD", 200) // '') =~ m{\Aref:\s*refs/heads/(\S+)\s*\z};
+  return \%f;
+}
 sub gh_cmd {
   my ($w, $ctx) = @_; my @w = @$w; shift @w;
   my $repo_flag = grep { /^(?:-R|--repo)(?:=|$)/ } @w;
@@ -3448,14 +3464,42 @@ sub gh_cmd {
   if ($s eq 'repo' && $s2 eq 'clone' && defined $w[2]) { $deny = clone_deny($w[2]) }
   my ($state, $mut) = (0, 0);   # state: may repeat after state_minutes; mut: a change that lets state calls run again (T1)
   if ($s eq 'api') {
-    my $method;
-    for my $i (1 .. $#w) { if ($w[$i] =~ /^(?:-X|--method)$/) { $method = uc($w[$i + 1] // '') } elsif ($w[$i] =~ /^--method=(.+)$/ || $w[$i] =~ /^-X(.+)$/) { $method = uc $1 } }
-    my $fields = grep { /^(?:-f|-F|--field|--raw-field|--input)$/ || /^--(?:raw-)?field=/ } @w;
-    my ($ep) = grep { m{^/?repos/} } @w[1 .. $#w];
-    my $eff = $method // ($fields ? 'POST' : 'GET');
-    $deny = github_local_deny($ep, (grep { $_ ne $ep && /$GH_ONLY/ } @w[1 .. $#w]) ? {skip => 1} : undef) if defined $ep && ($method // 'GET') eq 'GET' && !$fields && !$ctx->{infile};
+    my ($method, @fl, $unk);   # @fl: the -f and -F fields, as [key=value, 1 for -F]; $unk: a body or a field the guard can't read (--input, -F key=@file)
+    for (my $i = 1; $i <= $#w; $i++) {
+      my $x = $w[$i];
+      if ($x =~ /^(?:-X|--method)$/) { $method = uc($w[++$i] // '') }
+      elsif ($x =~ /^--method=(.+)$/s || $x =~ /^-X(.+)$/s) { $method = uc $1 }
+      elsif ($x =~ /^(?:-f|-F|--raw-field|--field)$/) { push @fl, [$w[++$i] // '', ($x eq '-F' || $x eq '--field') ? 1 : 0] }
+      elsif ($x =~ /^--(raw-)?field=(.*)$/s) { push @fl, [$2, defined $1 ? 0 : 1] }
+      elsif ($x =~ /^-([fF])(.+)$/s) { push @fl, [$2, $1 eq 'F' ? 1 : 0] }
+      elsif ($x =~ /^--input(?:=|$)/) { $unk = 1; $i++ if $x eq '--input' }
+    }
+    my ($ep) = grep { m{^/?repos/} || m{^https?://api\.github\.com/repos/}i } @w[1 .. $#w];   # the endpoint, as a path or as a full API URL
+    my ($known, $phs) = (1, undef);
+    my $fill = sub {   # gh fills {owner}, {repo} and {branch} (also :owner, :repo and :branch) in the endpoint and in -F values; one the guard can't fill leaves the read unknown
+      my $t = shift; return $t unless $t =~ /\{(?:owner|repo|branch)\}|:(?:owner|repo|branch)\b/;
+      $phs //= gh_placeholders($ctx);
+      $t =~ s{\{(owner|repo|branch)\}|:(owner|repo|branch)\b}{ my $k = defined $1 ? $1 : $2; defined $phs->{$k} ? $phs->{$k} : do { $known = 0; '{' . $k . '}' } }ge;
+      return $t;
+    };
+    my ($epn, $epq);   # the endpoint with its host dropped and its placeholders filled; and as GitHub gets it, with an explicit GET's fields in its query string (undef when that can't be known)
+    if (defined $ep) {
+      ($epn = $ep) =~ s{^https?://api\.github\.com/}{}i; $epn = $fill->($epn); $epq = $epn;
+      if (@fl && ($method // '') eq 'GET') {   # gh sends the fields of a GET as its query string
+        my @q;
+        for my $f (@fl) {
+          my ($k, $v) = split /=/, $f->[0], 2;
+          if (!defined $v || ($f->[1] && $v =~ /^@/)) { $unk = 1; last }   # a field with no value is gh's error; -F key=@file (or @- for stdin) is read when it runs
+          push @q, [$k, $f->[1] ? $fill->($v) : $v];
+        }
+        $epq .= ($epq =~ /\?/ ? '&' : '?') . join('&', map { pct_enc($_->[0]) . '=' . pct_enc($_->[1]) } sort { $a->[0] cmp $b->[0] } @q) if @q && !$unk;
+      }
+      $epq = undef if !$known || $unk;
+    }
+    my $get = ($method // ((@fl || $unk) ? 'POST' : 'GET')) eq 'GET';   # fields make it a POST unless the method is given
+    $deny = github_local_deny($epq, (grep { $_ ne $ep && /$GH_ONLY/ } @w[1 .. $#w]) ? {skip => 1} : undef) if defined $epq && $get && !$ctx->{infile};
     if ($s2 eq 'graphql') { $state = 1; $mut = (grep { /\bmutation\b/ } @w) ? 1 : 0 }
-    elsif ($eff eq 'GET') { $state = defined $ep ? api_state($ep) : 1 }
+    elsif ($get) { $state = defined $ep ? api_state($epq // $epn) : 1 }
     else { $mut = 1 }
   } elsif ($GH_MUT{$s} && $s2 =~ $GH_MUT{$s}) { $mut = 1 }
   elsif (!($s eq 'repo' && $s2 eq 'clone') && $s !~ /^(?:extension|ext|gist)$/) { $state = 1 }

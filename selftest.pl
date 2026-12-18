@@ -505,6 +505,7 @@ EOD
 # saying so, when there is no git at /usr/bin/git or on the PATH.
 {
   local $ENV{HOME} = "$t/home";
+  delete local $ENV{GH_REPO};   # gh api's {owner} and {repo} come from GH_REPO before the clone of the working folder
   my $gitbin = -x '/usr/bin/git' ? '/usr/bin/git' : (system('git --version >/dev/null 2>&1') == 0 ? 'git' : '');   # the guard's own choice: /usr/bin/git when there is one, else the git on the PATH
   if (!$gitbin) { skip_section('rule 1 families', 'no git at /usr/bin/git or on the PATH') }
   else {
@@ -534,6 +535,7 @@ EOD
       system('mkdir', '-p', "$org/broken-repo/.git");   # a clone git cannot read
       system('cp', '-R', $cl, "$org/fam-repo4") == 0 or die "cp fam-repo4\n"; system($gitbin, '-C', "$org/fam-repo4", 'checkout', '-q', 'release') == 0 or die "checkout fam-repo4\n";
       system($gitbin, '-C', "$org/fam-repo4", 'update-ref', 'refs/remotes/origin/release', $id{c3}) == 0 or die "update-ref fam-repo4\n";   # a clone whose working tree is on a local branch that the remote's branch has moved past
+      system('mkdir', '-p', "$root/fam-work/.git") == 0 or die "mkdir fam-work\n"; open(my $fw, '>', "$root/fam-work/.git/config") or die "fam-work: $!\n"; print $fw "[remote \"origin\"]\n\turl = https://github.com/example-org/fam-repo.git\n"; close $fw;   # a working folder whose origin is the cloned repo: gh api's {owner} and {repo} name it
     }
     my $gh = 'gh api'; my $R = 'repos/example-org/fam-repo'; my $W = 'https://github.com/example-org/fam-repo'; my $A = 'https://api.github.com/' . $R; my $RAW = 'https://raw.githubusercontent.com/example-org/fam-repo';
     my @rows = (
@@ -559,6 +561,10 @@ EOD
       ['commit with an empty ref (a variable that expanded to nothing)', 'Bash', "$gh $R/commits/ --jq .sha", 'allow'],
       ['commit, asking for the author login (GitHub only)', 'Bash', "$gh $R/commits/\@c3\@ --jq .author.login", 'allow'],
       ['commit, asking for the message (git has it)', 'Bash', "$gh $R/commits/\@c3\@ --jq .commit.message", 'deny', 'CL show --stat @c3@.'],
+      ['commit at a SHA, the endpoint as a full API URL', 'Bash', "$gh $A/commits/\@c3\@", 'deny', 'CL show --stat @c3@.', 'never changes'],
+      ['commit at a SHA, {owner}/{repo} from the clone the command runs in', 'Bash', "cd $root/fam-work && $gh repos/{owner}/{repo}/commits/\@c3\@", 'deny', 'CL show --stat @c3@.'],
+      ['commit at a SHA, :owner/:repo from the clone the command runs in', 'Bash', "cd $root/fam-work && $gh repos/:owner/:repo/commits/\@c3\@", 'deny', 'CL show --stat @c3@.'],
+      ['commit at a SHA, {owner}/{repo} in a folder that is not a clone', 'Bash', "$gh repos/{owner}/{repo}/commits/\@c3\@", 'allow'],
       ['commit with curl', 'Bash', "curl -s $A/commits/\@c3\@", 'deny', 'CL show --stat @c3@.'],
       ['commit at a branch with wget', 'Bash', "wget -qO- $A/commits/release", 'hint', 'CL show --stat origin/release.'],
       ['curl with a body is a write', 'Bash', "curl -s -d x=y $A/commits/\@c3\@", 'allow'],
@@ -569,6 +575,7 @@ EOD
       ['history, path before sha', 'Bash', "$gh '$R/commits?path=src/b.txt&sha=main'", 'hint', 'CL log origin/main -- src/b.txt.'],
       ['history of the default branch', 'Bash', "$gh '$R/commits?per_page=5'", 'hint', 'CL log origin/HEAD.'],
       ['history from a SHA', 'Bash', "$gh '$R/commits?sha=\@c2\@'", 'deny', 'CL log @c2@.', 'never changes'],
+      ['history from a SHA, --method GET with the sha as a -F field', 'Bash', "$gh --method GET $R/commits -F sha=\@c2\@", 'deny', 'CL log @c2@.', 'never changes'],
       ['history of a branch the clone lacks', 'Bash', "$gh '$R/commits?sha=nobranch'", 'soft', 'CL fetch origin nobranch once'],
       ['history of a branch with an encoded slash', 'Bash', "$gh '$R/commits?sha=feature%2Fx'", 'hint', 'CL log origin/feature/x.'],
       ['history with an empty sha', 'Bash', "$gh '$R/commits?sha=&path=x'", 'allow'],
@@ -621,6 +628,7 @@ EOD
       ['updating a ref is a write', 'Bash', "$gh --method PATCH $R/git/refs/heads/main -f sha=\@c3\@", 'allow'],
       ['deleting a ref is a write', 'Bash', "$gh -X DELETE $R/git/refs/heads/old", 'allow'],
       ['a read with fields is a POST', 'Bash', "$gh $R/commits -f sha=main", 'allow'],
+      ['a GET with a field read from a file is left alone', 'Bash', "$gh -X GET $R/contents/a.txt -F ref=\@/dev/null", 'allow'],
       ['curl PATCH on a ref is a write', 'Bash', "curl -s -X PATCH -d '{}' $A/git/refs/heads/main", 'allow'],
       ['wget with a body is a write', 'Bash', "wget -qO- --post-data=x $A/commits/\@c3\@", 'allow'],
       ['http DELETE on a ref is a write', 'Bash', "http DELETE $A/git/refs/heads/release", 'allow'],
@@ -656,6 +664,9 @@ EOD
       ['directory at a branch, tree page on the web', 'WebFetch', "$W/tree/main/src", 'hint', 'CL show origin/main:src'],
       ['curl of two files at branches', 'Bash', "curl -s $RAW/release/a.txt $RAW/main/a.txt", 'hint', 'CL show origin/release:a.txt'],
       ['file at a full SHA, contents API', 'Bash', "$gh '$R/contents/a.txt?ref=\@c3\@'", 'deny', 'CL show @c3@:a.txt', 'never changes'],
+      ['file at a full SHA, contents API with -X GET and the ref as a -f field', 'Bash', "$gh -X GET $R/contents/a.txt -f ref=\@c3\@", 'deny', 'CL show @c3@:a.txt', 'never changes'],
+      ['file at a branch, contents API with -X GET and the ref as a -f field', 'Bash', "$gh -X GET $R/contents/a.txt -f ref=release", 'hint', 'CL show origin/release:a.txt'],
+      ['file at a full SHA, contents API with the ref after another parameter', 'Bash', "$gh '$R/contents/a.txt?per_page=1&ref=\@c3\@'", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a full SHA, raw URL with curl', 'Bash', "curl -s $RAW/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a short SHA, raw URL with curl', 'Bash', "curl -s $RAW/\@s3\@/a.txt", 'deny', 'CL show @s3@:a.txt', 'never changes'],
       ['file at a full SHA, blob page on the web', 'WebFetch', "$W/blob/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
