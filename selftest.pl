@@ -12,7 +12,7 @@ my $t = tempdir('code-guard-selftest.XXXXXX', TMPDIR => 1, CLEANUP => 1);
 my $root = "$t/root"; mkdir $root or die; my $state = "$t/state";
 my $J = JSON::PP->new->canonical->ascii;
 my ($pass, $fail) = (0, 0);
-my $skipped = 0; my @skipped_names; my $finished = 0;   # skipped: sections this system cannot run, each printed as "skip NAME: WHY", counted here and never counted as passed; finished: set when the totals have been printed
+my $skipped = 0; my @skipped_names; my $finished = 0; my $main_pid = $$;   # skipped: sections this system cannot run, each printed as "skip NAME: WHY", counted here and never counted as passed; finished: set when the totals have been printed; main_pid: the process that runs the sections (the END block below acts only in it)
 my $AT = '@';   # addresses below are spelled with it, so that the source holds no text shaped like an e-mail address; the strings the guard sees are the same
 sub hook {
   my ($mode, $in, %o) = @_;
@@ -48,6 +48,10 @@ sub finish {
   $finished = 1;
   print "\n$skipped section" . ($skipped == 1 ? '' : 's') . " skipped, none of them counted as passed: " . join('; ', @skipped_names) . "\n" if $skipped;
   print "\n$pass passed, $fail failed\n";
+}
+# A die that nothing catches (a setup call this system cannot do) must not end the run without its totals: the stop is counted as a failure, and the exit status is 1.
+END {
+  if (defined $main_pid && $$ == $main_pid && !$finished) { $fail++; print "FAIL the self-test stopped before its last section (the message is on stderr)\n"; finish(); $? = 1 }
 }
 sub age_keys {   # make every recorded call look $_[0] seconds older
   for my $k (glob("$state/sessions/selftest/keys/*")) { open my $fh, '<', $k or next; local $/; my $j = $J->decode(<$fh>); close $fh; $j->{ts} -= $_[0]; open $fh, '>', $k or die; print $fh $J->encode($j); close $fh }
@@ -2087,9 +2091,10 @@ EOD
       check("fail closed: ... and in the same copy a Bash write to a settings file is still denied", denied($o), $o);
     }
     my $sid = 'fo-nudge'; $says->($sid, 'self-test turn'); $call->($sid, $R1, 'fo-nudge-a'); $done->($sid, $R1, 'fo-nudge-a');
-    symlink("$state/no-such-dir/marker", $sp->($sid) . '/report-nudge') or die "symlink: $!";   # a marker that can't be made: root can't write through it either
-    my $e0 = $esize->(); ($o) = $stop->($sid, 'Done.');
-    check('fail open: a nudge marker that cannot be written lets the reply through, and errors.log says why', !$blocked->($o) && $o !~ /\S/ && $etail->($e0) =~ /External calls nudge marker: the call is allowed \(this rule is about waste, not safety\): cannot write \S*\/fo-nudge\/report-nudge/, $o . ' | ' . $etail->($e0));
+    my $linked = symlink("$state/no-such-dir/marker", $sp->($sid) . '/report-nudge'); my $linkerr = "$!";   # a marker that can't be made: root can't write through it either
+    skip_section('fail open: a nudge marker that cannot be written', "this system cannot make a symbolic link to a path that does not exist ($linkerr)") unless $linked;
+    my $e0 = $esize->(); ($o) = $stop->($sid, 'Done.') if $linked;
+    check('fail open: a nudge marker that cannot be written lets the reply through, and errors.log says why', !$blocked->($o) && $o !~ /\S/ && $etail->($e0) =~ /External calls nudge marker: the call is allowed \(this rule is about waste, not safety\): cannot write \S*\/fo-nudge\/report-nudge/, $o . ' | ' . $etail->($e0)) if $linked;
     unlink "$state/workflows/active.json";
     my $wfx = sub { my ($s, $tid, %x) = @_; return $h4->('pre', $s, {hook_event_name => 'PreToolUse', tool_name => 'Workflow', tool_input => {script => 'return await agent("b3")'}, tool_use_id => $tid}, %x) };
     $says->('wf-b3', 'self-test turn'); ($o, $rc) = $wfx->('wf-b3', 'wf-b3-1'); $wfpost->('wf-b3', 'wf-b3-1', 'wf_b3a', 'wtaskb301');
