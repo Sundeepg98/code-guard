@@ -3369,7 +3369,7 @@ my %PS_PARAM = ((map { $_ => 0 } qw(usebasicparsing usedefaultcredentials disabl
 my %GQL_OBJ = map { $_ => 1 } qw(oid abbreviatedOid text byteSize isBinary isTruncated entries name path type mode extension size lineCount object message messageHeadline messageBody
   committedDate authoredDate author committer tagger email date parents nodes edges node totalCount tree additions deletions changedFiles changedFilesIfAvailable target);   # the fields of a git object (blob, tree, commit, tag) that a clone holds: a GraphQL query that asks for any other gets no rule 1
 my %NETCMD = map { $_ => 1 } qw(curl wget http https xh httpie curlie aria2c axel lynx links w3m elinks nc ncat netcat socat telnet ftp tftp lftp
-  dig nslookup host whois ping ping6 traceroute traceroute6 mtr arping nmap networkquality networkQuality speedtest speedtest-cli iperf iperf3);
+  dig nslookup drill kdig delv host whois ping ping6 traceroute traceroute6 mtr arping nmap networkquality networkQuality speedtest speedtest-cli iperf iperf3);
 my %CLOUD = map { $_ => 1 } qw(aws gcloud gsutil bq az kubectl helm terraform pulumi doctl flyctl fly heroku vercel netlify firebase wrangler supabase
   stripe ngrok cloudflared tailscale oc eksctl argocd vault consul nomad jfrog sentry-cli);
 my %INTERP = map { $_ => 1 } qw(python python2 python3 pypy pypy3 node nodejs deno ruby perl php lua Rscript swift osascript tclsh groovy kotlin);
@@ -3717,12 +3717,13 @@ sub exec_words {
         if ($o =~ /^-[a-zA-Z]*s/) { return defined $stdin ? analyze_script($stdin, $ctx, $depth + 1) : ($ctx->{infile} ? undef : add_possible($ctx, 'shell-stdin', "$b reads its script from stdin")) }
         if ($o eq '-o' && @w) { shift @w; shift @d }
       }
+      if (@w && !$chk && !$d[0] && $w[0] !~ m{/} && !-f abspath($w[0], $ctx->{cwd})) { my $lt = path_listed($w[0], $ctx, 0); $w[0] = $lt->[1] if $lt }   # bash NAME looks in PATH when NAME is not in the folder it runs in
       return analyze_file($w[0], $ctx, $depth, 0, 'sh', ($chk ? undef : [@w[1 .. $#w]]), $uns->()) if @w;
       return analyze_script($stdin, $ctx, $depth + 1) if defined $stdin;
       return $ctx->{infile} ? undef : add_possible($ctx, 'shell-stdin', "$b reads its script from stdin (a pipe)");
     }
     if ($b eq 'eval') { shift @w; shift @d; add_possible($ctx, 'dynamic-script', 'eval of text built at run time: ' . head(join(' ', @w))) if (grep { $_ } @d) && !$ctx->{infile}; return analyze_script(join(' ', @w), $ctx, $depth + 1) }
-    if ($b eq 'source' || $b eq '.') { return analyze_file($w[1], $ctx, $depth, 0, 'sh', [@w[2 .. $#w]], $uns->()) }
+    if ($b eq 'source' || $b eq '.') { my $sf = $w[1]; if (defined $sf && !$d[1]) { my $lt = path_listed($sf, $ctx, 0); $sf = $lt->[1] if $lt } return analyze_file($sf, $ctx, $depth, 0, 'sh', [@w[2 .. $#w]], $uns->()) }   # source NAME looks in PATH first
     if ($b eq 'trap') { return analyze_script($w[1], $ctx, $depth + 1) }
     if ($b eq 'cd' || $b eq 'pushd') { my $t = $w[1]; if (defined $t && !$d[1] && $t !~ /^-/) { $ctx->{cwd} = abspath($t, $ctx->{cwd}) } return }
     if ($b eq 'git') { return git_cmd(\@w, \@d, $ctx, $depth) }
@@ -3746,12 +3747,20 @@ sub exec_words {
     if ($b =~ /^g?make$/) { return make_target(\@w, $ctx, $depth) }
     if (my $k = pkg_net($b, \@w)) { return add_item($ctx, {kind => $k, key => join(' ', @w) . ' @ ' . $ctx->{cwd}, summary => head(join(' ', @w)), nodedupe => ($k eq 'pkg-exec' ? 1 : 0)}) }
     if ($b eq 'docker' || $b eq 'podman') { my $s = $w[1] // ''; return add_item($ctx, {kind => 'docker', key => join(' ', @w), summary => head(join(' ', @w))}) if $s =~ /^(?:pull|push|login|search)$/; add_possible($ctx, 'docker', head(join(' ', @w)) . ' (may pull images)') if $s =~ /^(?:run|build|compose|buildx)$/; return }
-    if ($b eq 'perl' && @w > 4 && $w[1] eq '-e' && $w[2] =~ /\A\s*alarm\s*\(?\s*shift(?:\s+\@ARGV)?\s*\)?\s*;\s*exec\s*\(?\s*\@ARGV\s*\)?\s*;?\s*\z/) { splice(@w, 0, 4); splice(@d, 0, 4); next }   # perl -e 'alarm shift; exec @ARGV' SECONDS COMMAND: a timeout where there is no timeout command (a Mac); the command is what runs
-    if ($INTERP{$b} || $b =~ /^python\d(?:\.\d+)?$/) { return interp_cmd($b, \@w, $stdin, $ctx, $depth, $uns->()) }
+    if ($INTERP{$b} || $b =~ /^python\d(?:\.\d+)?$/) {
+      my $k = interp_runs_args($b, \@w, \@d, $ctx);   # inline code that runs its own arguments as a command (perl -e 'alarm shift; exec @ARGV' SECONDS COMMAND, a timeout where there is no timeout command): the command is what runs, so the loop goes on with it, as after timeout
+      interp_cmd($b, \@w, $stdin, $ctx, $depth, $uns->());
+      if (defined $k) { splice(@w, 0, $k); splice(@d, 0, $k); next }
+      return;
+    }
     if ($a0 =~ m{/}) {
       my $f = abspath($a0, $ctx->{cwd});
       if (-l $f) { my $t = readlink($f) // ''; my $tb = basename1($t); if (length $tb && $tb ne $b && ($NETCMD{$tb} || $CLOUD{$tb} || $tb =~ /^(?:gh|git|ssh|scp|rsync)$/)) { $w[0] = $t; next } }
       return analyze_file($a0, $ctx, $depth, 1, undef, [@w[1 .. $#w]], $uns->());
+    }
+    if (!$ctx->{ps}) {   # a bare name: a script of the external-tools list is found on PATH as the shell finds it, so this is a run of it. A program that is not listed is not looked at, as before
+      if ($ctx->{xenv} && exists $ctx->{xenv}{PATH} && !defined $ctx->{xenv}{PATH}) { add_possible($ctx, 'dynamic-command', 'a command found through a PATH built at run time, which may be a listed script: ' . head(join(' ', @w))) if ext_tools() && !$ctx->{infile}; return }
+      if (my $lt = path_listed($a0, $ctx, 1)) { return if eval { ext_item($lt->[0], $lt->[1], [@w[1 .. $#w]], $uns->(), $ctx); 1 }; note_error('external-tools: ' . clip($@, 200)) }
     }
     return;
   }
@@ -3793,9 +3802,9 @@ sub pkg_net {
   return 'pkg' if $b =~ /^(?:flutter|dart)$/ && (($s eq 'pub' && $s2 =~ /^(?:get|upgrade|add|outdated|downgrade|publish|cache)$/) || ($b eq 'flutter' && $s =~ /^(?:upgrade|precache|downgrade)$/));
   return undef;
 }
-my $NET_API = qr/\b(?:urllib|urlopen|requests\.(?:get|post|put|patch|delete|head|request|Session)|import\s+requests|http\.client|httpx|aiohttp|socket\.(?:socket|create_connection)|ftplib|smtplib|paramiko|websocket|fetch\s*\(|XMLHttpRequest|require\(\s*['"](?:https?|net|tls|dgram|axios|node-fetch|undici|got|ws|request)['"]\s*\)|from\s+['"](?:https?|node:https?|net|axios|node-fetch|undici|got|ws)['"]|Net::HTTP|open-uri|URI\.open|Faraday|HTTParty|RestClient|TCPSocket|LWP::|HTTP::Tiny|IO::Socket::(?:INET|IP|SSL)|WWW::Mechanize|URLSession|NSURLSession|NSURLRequest|NSURLConnection|curl_easy|Invoke-WebRequest|Invoke-RestMethod|do shell script|open location)/;
-# dig and nslookup do nothing but ask a name server, so a script that names one as a command is noted. host is left out on purpose: it is an everyday word in code that makes no call (['host', 'port'], "host",).
-my $NET_CMD_IN_CODE = qr/(?:\b(?:system|exec|spawn|execSync|spawnSync|popen|run|call|check_output|check_call|Popen|execFile|execFileSync)\s*\(\s*\[?\s*['"]|qx\(|\x60)\s*(?:\/\S*\/)?(?:gh|curl|wget|ssh|scp|nc|dig|nslookup)\b|['"]git['"]\s*,\s*['"](?:fetch|clone|pull|push|ls-remote)['"]|['"](?:gh|curl|wget|dig|nslookup)['"]\s*,/;
+my $NET_API = qr/\b(?:urllib|urlopen|requests\.(?:get|post|put|patch|delete|head|request|Session)|import\s+requests|http\.client|httpx|aiohttp|socket\.(?:socket|create_connection|gethostby(?:name|name_ex|addr)|getaddrinfo|getnameinfo)|dns\.resolver|dnspython|gethostby(?:name|namel|addr)|getaddrinfo|dns_get_record|checkdnsrr|getmxrr|Net::DNS|Resolv\b|IPSocket\.getaddress|ftplib|smtplib|paramiko|websocket|fetch\s*\(|XMLHttpRequest|require\(\s*['"](?:https?|net|tls|dgram|dns(?:\/promises)?|node:dns(?:\/promises)?|axios|node-fetch|undici|got|ws|request)['"]\s*\)|from\s+['"](?:https?|node:https?|net|dns(?:\/promises)?|node:dns(?:\/promises)?|axios|node-fetch|undici|got|ws)['"]|Net::HTTP|open-uri|URI\.open|Faraday|HTTParty|RestClient|TCPSocket|LWP::|HTTP::Tiny|IO::Socket::(?:INET|IP|SSL)|WWW::Mechanize|URLSession|NSURLSession|NSURLRequest|NSURLConnection|curl_easy|Invoke-WebRequest|Invoke-RestMethod|do shell script|open location)/;
+# dig, nslookup, drill, kdig and delv do nothing but ask a name server, so a script that names one as a command is noted, and so is code that looks a name up through a library (socket.gethostbyname, node's dns, a resolver module). host is left out on purpose: it is an everyday word in code that makes no call (['host', 'port'], "host",), and so is drill outside a command call.
+my $NET_CMD_IN_CODE = qr/(?:\b(?:system|exec|spawn|execSync|spawnSync|popen|run|call|check_output|check_call|Popen|execFile|execFileSync)\s*\(\s*\[?\s*['"]|qx\(|\x60)\s*(?:\/\S*\/)?(?:gh|curl|wget|ssh|scp|nc|dig|nslookup|drill|kdig|delv)\b|['"]git['"]\s*,\s*['"](?:fetch|clone|pull|push|ls-remote)['"]|['"](?:gh|curl|wget|dig|nslookup|kdig|delv)['"]\s*,/;
 sub code_scan {
   my ($code, $what, $ctx, $extra) = @_;
   return unless defined $code;
@@ -3834,6 +3843,84 @@ sub interp_cmd {
   return code_scan(join("\n", @code), "$b inline code", $ctx, join(' ', @opts)) if @code;
   return code_scan($stdin, "$b code from stdin", $ctx, join(' ', @opts)) if defined $stdin;
   return;
+}
+# ---------- an interpreter whose inline code runs its own arguments as a command ----------
+# perl -e 'alarm shift; exec @ARGV' SECONDS COMMAND is a timeout where there is no timeout command (a Mac), and other code does the same in other words: python's os.execvp(sys.argv[1], sys.argv[1:]), node's spawn(process.argv[1], process.argv.slice(2)), ruby's exec(*ARGV).
+# The command such code starts is what runs, so it is judged as it is after timeout. Where the code plainly shows where the command starts (it runs the whole of its argument list, after taking whole words off the front), the guard goes on with that command.
+# Any other code that takes a program or a command line from its arguments is noted as possible, and so is code built at run time that is given arguments.
+my %ARGS_READ = (perl => qr/\bARGV\b|\bshift\b|\bpop\b/, python => qr/\bargv\b/, node => qr/\bprocess\.argv\b|\bDeno\.args\b/, ruby => qr/\bARGV\b/, php => qr/\$argv\b|\$_SERVER\s*\[\s*['"]argv['"]\s*\]|\bgetopt\s*\(/, lua => qr/\barg\b/, Rscript => qr/\bcommandArgs\b/, osascript => qr/\bargv\b/);
+my %ARGS_RUN = (   # a call that starts a program or a shell and whose first argument is not a quoted word that holds no variable (it is a variable, or text with one in it, or taken from the arguments); a program named in quotes is read as before
+  perl => qr/\b(?:exec|system)\b[\s(]*+(?!'|"[^"\$\@]*")\S|\x60\s*[\$\@]|\bqx\b\s*.\s*[\$\@]/,
+  python => qr/\b(?:subprocess\.\w+|os\.(?:system|popen\w*|exec\w+|spawn\w+)|pty\.spawn|Popen|check_output|check_call|run|call)\s*\(\s*(?!\[?\s*(?:[rbuRBU]{0,2}['"]|[fF][rR]?['"][^{]))\S/,
+  node => qr/\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(\s*(?!['"]|\x60(?!\$\{))\S/,
+  ruby => qr/\b(?:exec|system|spawn|popen\w*)\b[\s(]*+(?!'|"[^"#]*")\S|\x60\s*#\{|%x[(\[{]\s*#\{/,
+  php => qr/\b(?:exec|system|passthru|shell_exec|proc_open|popen)\s*\(\s*(?!'|"[^"\$]*")\S|\x60\s*\$/,
+  lua => qr/\b(?:os\.execute|io\.popen)\s*\(\s*(?!['"])\S/, Rscript => qr/\bsystem2?\s*\(\s*(?!['"])\S/, osascript => qr/\bdo shell script\s+(?!")\S/);
+sub args_skip {   # the whole words that inline code takes off the front of its arguments before it runs all the rest as a command, when the code plainly shows it (a number, 0 or more); undef when it does not
+  my ($fam, $c, $opts) = @_;
+  if ($fam eq 'perl' || $fam eq 'ruby') {
+    my ($sh, $run, $other) = $fam eq 'perl'
+      ? (qr/shift(?:\s*\(\s*(?:\@ARGV\s*)?\)|\s+\@ARGV)?/, qr/\b(?:exec|system)\b\s*\(?\s*(?:\{\s*\$ARGV\[0\]\s*\}\s*)?\@ARGV(?![\w\[\{])(?!\s*[,.\[\{=])/, qr/\bARGV\b|\bshift\b/)
+      : (qr/ARGV\.shift(?:\s*\(\s*\))?/, qr/\b(?:exec|system|spawn)\b\s*\(?\s*\*ARGV\b(?![\[.])/, qr/\bARGV\b/);
+    return undef if $fam eq 'perl' && $c =~ /\bsub\b|\b(?:pop|splice|unshift|push)\b|\@_|\$_\[/;
+    return undef if grep { /^-[a-zA-Z]+$/ && !/^-[MmIdDCV]/ && /[npasiFx]/ } @{$opts // []};   # -n, -p, -a, -s, -i and -x read or take arguments themselves
+    my $n = () = $c =~ /$run/g; return undef unless $n == 1;
+    $c =~ /$run/; my ($bef, $aft) = (substr($c, 0, $-[0]), substr($c, $+[0]));
+    return undef if $aft =~ $other;   # a statement modifier after the run ("exec @ARGV if shift") is read before it
+    my $k = 0;
+    for my $st (split /[;\n]/, $bef) {   # before the run: only whole statements that take a word off the front or set an alarm; a condition, a loop or a block there could change how many
+      next if $st =~ /\A\s*\z/;
+      if ($fam eq 'perl' && $st =~ /\A\s*alarm\b\s*\(?\s*(?:\d+|($sh))\s*\)?\s*\z/) { $k++ if defined $1; next }
+      if ($st =~ /\A\s*$sh\s*\z/) { $k++; next }
+      return undef;
+    }
+    return $k;
+  }
+  if ($fam eq 'python') {
+    return undef if $c =~ /shell\s*=\s*True/;
+    my @sl = $c =~ /\bargv\s*\[\s*(\d+)\s*:\s*\]/g; return undef unless @sl;
+    my $n = $sl[0]; return undef if $n < 1 || grep { $_ != $n } @sl;
+    return undef unless $c =~ /\b(?:subprocess\.\w+|os\.(?:exec\w+|spawn\w+)|pty\.spawn|Popen|check_output|check_call|run|call)\s*\(\s*(?:\[\s*)?\*?\s*(?:sys\.)?argv\s*\[\s*$n\s*(?::\s*)?\]/;
+    (my $rest = $c) =~ s/\bargv\s*\[\s*$n\s*:\s*\]//g;
+    return undef if grep { $_ < 1 || $_ > $n } $rest =~ /\bargv\s*\[\s*(-?\d+)\s*\]/g;
+    $rest =~ s/\bargv\s*\[\s*-?\d+\s*\]//g;
+    return undef if $rest =~ /\bargv\b/;
+    return $n - 1;
+  }
+  if ($fam eq 'node') {
+    return undef unless $c =~ /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(\s*process\.argv\[\s*(\d+)\s*\]\s*,\s*process\.argv\.slice\(\s*(\d+)\s*\)/;
+    my ($p, $q) = ($1, $2); return undef unless $p >= 1 && $q == $p + 1;
+    (my $rest = $c) =~ s/process\.argv\[\s*$p\s*\]|process\.argv\.slice\(\s*$q\s*\)//g;
+    return undef if grep { $_ < 1 || $_ >= $p } $rest =~ /process\.argv\[\s*(-?\d+)\s*\]/g;
+    $rest =~ s/process\.argv\[\s*-?\d+\s*\]//g;
+    return undef if $rest =~ /process\.argv\b/;
+    return $p - 1;
+  }
+  return undef;
+}
+sub interp_runs_args {   # how many words at the front of an interpreter's command line come before the command its inline code runs from its arguments (a number), or undef. Code that takes its command from its arguments without plainly showing where it starts, and code built at run time that is given arguments, leave a note
+  my ($b, $w, $d, $ctx) = @_;
+  my @w = @$w; my @d = @{$d // []};
+  (my $fam = $b) =~ s/^(?:python\d?(?:\.\d+)?|pypy\d?)$/python/; $fam = 'node' if $fam eq 'nodejs';
+  return undef if $fam eq 'python' && grep { $_ eq '-m' } @w;
+  my $inl = $INLINE{$fam} // qr/^-[ce]$/; my $argo = $ARGOPT{$fam} // qr/^$/;
+  my (@code, @opts, $dyn, $pos);
+  for (my $i = 1; $i <= $#w; $i++) {   # as interp_cmd reads the command line: options and inline code first, then the arguments
+    my $o = $w[$i]; push @opts, $o if $o =~ /^-/;
+    if ($o =~ $inl && length $o) { push @code, $w[++$i] // ''; $dyn = 1 if $d[$i]; next }
+    if ($o eq '--') { $pos = $i + 1; last }
+    if ($o =~ /^-/ && $o ne '-') { $i++ if $o =~ $argo && $i < $#w; next }
+    $pos = $i; last;
+  }
+  return undef unless @code && defined $pos && $pos <= $#w;   # no inline code, or no argument after it: nothing can run from the arguments
+  my $args = join(' ', @w[$pos .. $#w]);
+  if ($dyn) { add_possible($ctx, 'dynamic-script', "$b inline code built at run time, with arguments: " . head($args)) unless $ctx->{infile}; return undef }
+  my $c = join("\n", @code);
+  return undef unless $ARGS_READ{$fam} && $ARGS_RUN{$fam} && $c =~ $ARGS_READ{$fam} && $c =~ $ARGS_RUN{$fam};
+  my $k = args_skip($fam, $c, \@opts);
+  return $pos + $k if defined $k;
+  add_possible($ctx, 'script-runs-arguments', "$b inline code takes a program or a command line from its arguments: " . head($args)) unless $ctx->{infile};
+  return undef;
 }
 # ---------- listed scripts: a run of a script named in GUARD_DIR/external-tools is an external call ----------
 # The guard can't see into a script that makes calls for you (a wrapper around dig or gh, a database client, an HTTP API), so by itself it can only suspect one (a note in the ledger).
@@ -3878,6 +3965,21 @@ sub ext_match {   # the listed tool this script file is, or undef. The file is t
   my $f = shift; my @t = ext_tools(); return undef unless @t;
   my @s = stat($f); return undef unless @s;
   for my $e (@t) { return $e if $e->{dev} == $s[0] && $e->{ino} == $s[1] }
+  return undef;
+}
+sub path_listed {   # the listed script a bare command name finds on PATH, as [tool, file], or undef. The shell runs the first file of that name in the PATH folders (an executable one, when it is to run the file itself), so that file is the one looked at, and it is a listed script when it is the same file by device and inode. The PATH is the guard's own (Claude Code's), or the one the command line sets in plain words: a folder that only the shell's startup files add is not in it
+  my ($name, $ctx, $need_x) = @_;
+  return undef unless defined $name && length $name && $name !~ m{/} && ext_tools();
+  my $p = ($ctx->{xenv} && exists $ctx->{xenv}{PATH}) ? $ctx->{xenv}{PATH} : $ENV{PATH};
+  return undef unless defined $p;
+  for my $d (split /:/, $p) {
+    next unless $d =~ m{\A/};
+    my $f = "$d/$name";
+    next unless -f $f && (!$need_x || -x _);
+    my $e = eval { ext_match($f) };
+    if (my $err = $@) { note_error('external-tools: ' . clip($err, 200)); return undef }
+    return $e ? [$e, $f] : undef;
+  }
   return undef;
 }
 sub ext_show { my $f = shift; my $h = $ENV{HOME} // ''; $h =~ s{/+\z}{}; return (length $h && index($f, "$h/") == 0) ? '~' . substr($f, length $h) : $f }   # the script as a message names it: ~/... when it is under the home folder

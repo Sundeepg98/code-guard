@@ -1749,6 +1749,54 @@ eval {{
     check('listed scripts: with no list nothing is counted, a script that runs dig, or code that runs nslookup, is a note, as one that runs gh or curl is (host is not a command name, so a script with the word host in a list is not), and a command run through the perl alarm timeout is read like one run through timeout',
       !@{$N{base}{items}} && !@{$N{base}{possible}} && @{$N{alarmcurl}{items}} == 1 && $N{alarmcurl}{items}[0]{kind} eq 'curl' && @{$N{digs}{possible}} == 1 && $N{digs}{possible}[0]{kind} eq 'script-runs-network-command' && @{$N{pyinline}{possible}} == 1 && $N{pyinline}{possible}[0]{kind} eq 'script-runs-network-command' && !@{$N{hostcfg}{possible}} && !@{$N{hostcfg}{items}},
       $J->encode(\%N));
+    # ---- other spellings of the interpreter wrapper, name lookups other than dig and nslookup, and a listed script run by its bare name ----
+    $put->("$B/drills.js", "const { spawnSync } = require('child_process');\nspawnSync('drill', ['example.test']);\n");
+    $put->("$B/drillcfg.js", "const words = ['drill', 'saw'];\nconsole.log(words);\n");
+    my $kinds = sub { my ($r, $w) = @_; return join(',', map { $_->{kind} // '' } @{ ($r && ref $r->{$w} eq 'ARRAY') ? $r->{$w} : [] }) };   # the kinds of a result's items or notes, in order
+    my %G2 = (
+      alarmw => "perl -we 'alarm shift; exec \@ARGV' 90 curl https://example.test/x", alarm0 => "perl -e 'alarm 30; exec \@ARGV' curl https://example.test/x", alarmp => "perl -e 'alarm(shift); exec(\@ARGV)' 90 curl https://example.test/x",
+      pyexec => q{python3 -c 'import os, sys; os.execvp(sys.argv[1], sys.argv[1:])' curl https://example.test/x}, pyrun2 => q{python3 -c 'import subprocess, sys; subprocess.run(sys.argv[2:])' 90 curl https://example.test/x},
+      nodespawn => q{node -e "require('child_process').spawnSync(process.argv[1], process.argv.slice(2), {stdio: 'inherit'})" curl https://example.test/x}, rubyexec => q{ruby -e 'exec(*ARGV)' curl https://example.test/x},
+      pysys => q{python3 -c 'import os, sys; os.system(sys.argv[1])' 'curl https://example.test/x'}, perlstr => "perl -e 'system \"\@ARGV\"' curl https://example.test/x", nodeexec => q{node -e "require('child_process').execSync(process.argv[1])" 'curl https://example.test/x'},
+      dyncode => q{python3 -c "$CODE" curl https://example.test/x}, shexec => q{sh -c 'exec "$@"' _ curl https://example.test/x},
+      pygit => q{python3 -c "import subprocess, sys; subprocess.run(['git', 'log', sys.argv[1]])" HEAD}, perlshift => q{perl -e 'print shift' hello}, dyncode0 => q{python3 -c "$CODE"},
+      perlafter => q{perl -e 'exec @ARGV if shift' true curl https://example.test/x}, perlcond => q{perl -e 'shift if $ENV{X}; exec @ARGV' true curl https://example.test/x}, perlq => q{perl -e 'system("git", "log", shift)' HEAD},
+      drill => 'drill example.test', kdig => 'kdig example.test', delv => 'delv example.test',
+      pyhost => q{python3 -c "import socket; print(socket.gethostbyname('example.test'))"}, nodedns => q{node -e "require('dns').lookup('example.test', console.log)"}, drills => "node $B/drills.js",
+      pyname => q{python3 -c "import socket; print(socket.gethostname())"}, drillcfg => "node $B/drillcfg.js",
+    );
+    my @g2 = sort keys %G2; my %G; @G{@g2} = $xcl->("$xd/gd0", map { $G2{$_} } @g2);
+    my $gd = sub {   # a case as the failure text shows it: the kinds of its items and notes and the start of the first key, never a summary (a long temp folder cuts the text)
+      my $n = shift; my $r = $G{$n}; my $i = ($r && ref $r->{items} eq 'ARRAY') ? $r->{items}[0] : undef;
+      return "$n: items=" . $kinds->($r, 'items') . ' notes=' . $kinds->($r, 'possible') . ' key=' . substr($i ? ($i->{key} // '') : '', 0, 8) . (($r && $r->{err}) ? " err=$r->{err}" : '') };
+    my @wb = map { $gd->($_) } grep { $kinds->($G{$_}, 'items') ne 'curl' } qw(alarmw alarm0 alarmp pyexec pyrun2 nodespawn rubyexec);
+    check('inline code that runs its own arguments as a command is judged by the command it starts, whatever its spelling (perl -we, no word taken off the front, parentheses, python os.execvp and a slice from 2, node spawnSync, ruby exec(*ARGV))', !@wb, join(' | ', @wb));
+    my @nb = map { $gd->($_) } grep { $kinds->($G{$_}, 'items') ne '' || $kinds->($G{$_}, 'possible') ne 'script-runs-arguments' } qw(pysys perlstr nodeexec perlafter perlcond);
+    push @nb, $gd->('dyncode') unless $kinds->($G{dyncode}, 'items') eq '' && $kinds->($G{dyncode}, 'possible') eq 'dynamic-script';
+    push @nb, $gd->('shexec') unless $kinds->($G{shexec}, 'items') eq '' && $kinds->($G{shexec}, 'possible') ne '';
+    push @nb, map { $gd->($_) } grep { $kinds->($G{$_}, 'items') ne '' || $kinds->($G{$_}, 'possible') ne '' } qw(pygit perlshift dyncode0 perlq);
+    check('inline code that takes a program or a command line from its arguments, and code built at run time that is given arguments, leave a note and no call (a shift that is conditional or comes after the run included); a program named in quotes, code that only reads its arguments, and built code with no arguments leave nothing', !@nb, join(' | ', @nb));
+    require Digest::SHA;   # an item's key comes back as the SHA-1 of its text
+    my @lb = map { $gd->($_) } grep { $kinds->($G{$_}, 'items') ne $_ || ($G{$_}{items}[0]{key} // '') ne Digest::SHA::sha1_hex("$_ example.test") } qw(drill kdig delv);
+    push @lb, map { $gd->($_) } grep { $kinds->($G{$_}, 'items') ne '' || $kinds->($G{$_}, 'possible') ne 'script-network' } qw(pyhost nodedns);
+    push @lb, $gd->('drills') unless $kinds->($G{drills}, 'items') eq '' && $kinds->($G{drills}, 'possible') eq 'script-runs-network-command';
+    push @lb, map { $gd->($_) } grep { $kinds->($G{$_}, 'items') ne '' || $kinds->($G{$_}, 'possible') ne '' } qw(pyname drillcfg);
+    check('name lookups: drill, kdig and delv on the command line are calls; a script that runs drill, and code that looks a name up through a library (python socket.gethostbyname, node dns), are notes; this machine host name and the word drill in a list are not', !@lb, join(' | ', @lb));
+    mkdir "$xd/bin2"; $put->("$xd/bin2/sync.sh", "#!/bin/sh\n", 0755);
+    my @pnames = qw(pbare pbash psrc pdot penv ptmo pnox pdyn);
+    my %PC = (pbare => 'sync.sh a b', pbash => 'bash sync.sh a b', psrc => 'source sync.sh a b', pdot => '. sync.sh a b', penv => 'env FOO=1 sync.sh a b', ptmo => 'timeout 5 sync.sh a b', pnox => 'lookup.js www.example.test A', pdyn => "PATH=\"$B:\$PATH\" sync.sh a b");
+    my (%PA, @PN, @PX);
+    { local $ENV{PATH} = "$B:" . ($ENV{PATH} // ''); @PA{@pnames} = $xcl->("$xd/gd", map { $PC{$_} } @pnames) }
+    @PN = $xcl->("$xd/gd", 'sync.sh a b', "PATH=$B:/usr/bin sync.sh a b");
+    { local $ENV{PATH} = "$xd/bin2:$B:" . ($ENV{PATH} // ''); @PX = $xcl->("$xd/gd", 'sync.sh a b') }
+    my $dk = $key->('direct'); my @pbd;
+    for my $n (qw(pbare pbash psrc pdot penv ptmo)) { push @pbd, "$n: " . $J->encode($PA{$n}) unless $kinds->($PA{$n}, 'items') eq 'sync' && ($PA{$n}{items}[0]{key} // '') eq $dk }
+    push @pbd, 'pnox: ' . $J->encode($PA{pnox}) if $kinds->($PA{pnox}, 'items') ne '';
+    push @pbd, 'pdyn: ' . $J->encode($PA{pdyn}) unless $kinds->($PA{pdyn}, 'items') eq '' && $kinds->($PA{pdyn}, 'possible') eq 'dynamic-command';
+    push @pbd, 'off PATH: ' . $J->encode($PN[0]) if $kinds->($PN[0], 'items') ne '';
+    push @pbd, 'PATH on the line: ' . $J->encode($PN[1]) unless $kinds->($PN[1], 'items') eq 'sync' && ($PN[1]{items}[0]{key} // '') eq $dk;
+    push @pbd, 'another file ahead: ' . $J->encode($PX[0]) if $kinds->($PX[0], 'items') ne '';
+    check('listed scripts: a listed script run by its bare name is found on PATH as the shell finds it (alone, behind env and timeout, by bash, source and a dot) and is the same call as by its path; a PATH without its folder, another file of that name ahead of it and a listed file that is not executable find nothing, a PATH written on the line is read, and one built at run time is a note', !@pbd, join(' | ', @pbd));
     { local $ENV{HOME} = $xd; my @h = $xcl->("$xd/gdhome", "node ~/bin/lookup.js x", "node $B/lookup.js x");
       check('listed scripts: a path in the list may start with ~/, and it finds the script however the command spells it', @{$h[0]{items}} == 1 && @{$h[1]{items}} == 1 && $h[0]{items}[0]{key} eq $h[1]{items}[0]{key}, $J->encode(\@h)); }
     $put->("$xd/gdbad/external-tools", "dns $B/lookup.js bogus files=0 env=1BAD\nbad-kind! $B/query.py\nnrql\nsync relative/path.sh\ndb $B/writer.js write # fine\ndns $B/lookup.js state\n");
