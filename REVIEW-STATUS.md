@@ -19,6 +19,7 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 6 adds F47, F48 and the Windows run to the end. Its lane run (50319134469, the same patches before rebasing): Linux 1096 passed, 0 failed, 0 skipped. Windows 1062 passed, 12 failed, 11 skipped: the 12 failures are the installer, render and options checks, which fail on Windows until the installer port lands; they are product failures, so they are not skipped.
 - Batch 7 adds the shared Windows path helper and the docs fixes. Lane runs: the helper (50332913212) Linux 1115 passed, 0 failed, 0 skipped, Windows 1081 passed, 12 failed, 11 skipped; the docs (50331607463) Linux 1111 passed, 0 failed, 0 skipped, Windows 1077 passed, 12 failed, 11 skipped. The 12 Windows failures are the installer, render and options checks that the installer port fixes.
 - Batch 8 adds F13 to F16 and F22 (GitHub reads and network calls). Lane run 50335532150: Linux 1181 passed, 0 failed, 0 skipped; Windows 1147 passed, 12 failed (the installer, render and options checks the installer port fixes), 11 skipped.
+- Batch 9 adds F27, F39 and P2 with the workflow-rule port (X1, W2, W3, X2). Lane run 50340104188: Linux 1134 passed, 0 failed, 2 skipped; Windows 1102 passed, 12 failed (the installer checks), 11 skipped.
 
 ## How to check
 
@@ -30,7 +31,7 @@ perl selftest.pl .
 
 Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check that passes there and fails here is a regression. Each commit message says what it fixes and why.
 
-## Fixed on this branch (25 findings and P1, plus 1 found while fixing, plus 1 from the macOS review)
+## Fixed on this branch (27 findings, P1 and P2, plus 1 found while fixing, plus 1 from the macOS review)
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
@@ -62,6 +63,9 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | F15 | medium | PowerShell network cmdlets are neither stopped nor recorded. | 23c04d67e9ae |
 | F16 | medium | GitHub-call output is not saved when the call text contains a word such as token, secret or cookie (a repo named tokenizer, say), yet the hint says it was saved. | 6c468c730004 |
 | F22 | low | Some download and object-read forms at a pinned SHA are only noted, not blocked. | d3b99051fb6e |
+| F27 | low | A workflow-list entry with a non-numeric pid crashes the check and blocks every Workflow launch; INSTALL.md says a damaged list reads as no runs. | 0806e974ffba |
+| F39 | low | The Workflow remote-isolation refusal matches only one spelling of the script text. | 6c46cabbf3a0 |
+| P2 | likely, unconfirmed | Rule set 2 depends on undocumented Workflow output shapes and on /private/tmp, and a mismatch fails open. | 8aa434283a74 |
 
 ## Other work on this branch
 
@@ -73,6 +77,7 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - The self-test runs to its end on Windows. A check this system cannot set up (symlinks that are copies, read-only folders and files that are not enforced, a disk limit that is not enforced) is skipped with its reason printed and counted; a skip never counts as a pass. The last line reads "N passed, M failed, K skipped".
 - Lane branches run the self-test on Linux and Windows; macOS runs on this branch after each merge.
 - A shared Windows path helper: cg_path_walk turns any Windows spelling of a path (a drive with either slash, /d/x, /cygdrive/d/x, \\?\ and \\.\ forms, UNC) into one Perl can open, with .. stopping at the root; cg_path_root gives the root it starts from. macOS and Linux are unchanged.
+- The workflow rules now work on Linux and Windows as well as macOS: they read the claude process's start time with /bin/ps or a ps on the PATH (X1), tell whether that process still runs and when it started (W2), and find a session's task output where Claude Code writes it on each system, never letting a TaskStop through unseen (W3). The settings rule protects each system's own managed settings folder (X2).
 
 ## Pending in this round (4, plus 4 from the macOS review)
 
@@ -96,7 +101,7 @@ Doc corrections, in one commit:
 From the macOS review of F1 to F6, one commit each:
 - R5: the check counts in INSTALL.md and in this file.
 
-## Covered by the cross-platform port (5)
+## Covered by the cross-platform port (4)
 
 | Item | Severity | What is wrong |
 |---|---|---|
@@ -104,9 +109,8 @@ From the macOS review of F1 to F6, one commit each:
 | F10 | medium | install.sh and uninstall.sh ignore CLAUDE_CONFIG_DIR. |
 | F24 | low | PowerShell gets only a plain-text settings check, which no doc describes. |
 | F30 | low | Settings files that start with a byte-order mark are not handled. |
-| P2 | likely, unconfirmed | Rule set 2 depends on undocumented Workflow output shapes and on /private/tmp, and a mismatch fails open. |
 
-## Added to this round on 2026-12-18 (15)
+## Added to this round on 2026-12-18 (13)
 
 These run in parallel lanes, each item with its own test, on GitHub. P1 would change what the README promises, so it is a question for the owner, to be confirmed on a Mac with Claude Code running.
 
@@ -115,11 +119,9 @@ These run in parallel lanes, each item with its own test, on GitHub. P1 would ch
 | F9 | medium | uninstall.sh --purge deletes the guard folder even when hooks remain in another settings file, which then blocks every gated tool. Needs an uninstaller run to test. | I |
 | F23 | low | Some wrapper commands are not looked through, which gives a silent allow with no log entry. | G |
 | F25 | low | Three small mismatches with INSTALL.md: the External calls line check, the known-reader list, and the guard's own dry-run and render commands. | E: docs done (batch 7); code items 1 and 2 next |
-| F27 | low | A workflow-list entry with a non-numeric pid crashes the check and blocks every Workflow launch; INSTALL.md says a damaged list reads as no runs. | P |
 | F28 | low | The command-substitution limit trips at 151, not the stated 300, and its refusal gives the wrong reason. | G |
 | F29 | low | The known-readers pass has a 2.5 s time budget, so the same command can pass or fail depending on machine load. | G |
 | F31 | low | Install, uninstall and reinstall are not exact inverses or transactional. | I |
-| F39 | low | The Workflow remote-isolation refusal matches only one spelling of the script text. | P |
 | F40 | low | Self-test gap: the installer section uses a stub self-test that always passes, and nothing runs uninstall. | I |
 | F41 | low | Self-test gap: the approval word "permissions" and promptSource "suggestion_accepted" have no case. | G |
 | F42 | low | Self-test gap: README item 2's time windows are tested on one side only. | G |
