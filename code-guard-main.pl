@@ -856,7 +856,21 @@ sub stop_intent {   # (1, the sentence that asks to stop) or (0, undef)
 }
 sub gq { my $s = shift // ''; $s =~ s/([\\\[\]{}*?~])/\\$1/g; return $s }   # a literal path inside a bsd_glob pattern
 sub bglob { require File::Glob; return File::Glob::bsd_glob(shift) }   # no splitting on spaces (S5)
-sub prune_state {   # at most once an hour, from UserPromptSubmit
+sub sess_recent {   # 1 when something in a session folder was written at or after $cut: the folder, an entry in it, or an entry in one of its folders (out, keys, bg, agents ...). Each message of a session rewrites its prompt.json, so a session in use is never dated by its ledger alone (F8). A folder that can't be read counts as recent: it is not removed
+  my ($d, $cut) = @_;
+  my $new = sub { my $m = (lstat $_[0])[9]; return defined $m && $m >= $cut };
+  return 1 if $new->($d);
+  opendir(my $dh, $d) or return 1;
+  for my $e (readdir $dh) {
+    next if $e eq '.' || $e eq '..'; my $p = "$d/$e";
+    return 1 if $new->($p);
+    next unless -d $p && !-l $p && opendir(my $sh, $p);
+    for my $f (readdir $sh) { next if $f eq '.' || $f eq '..'; return 1 if $new->("$p/$f") }
+  }
+  return 0;
+}
+sub prune_state {   # at most once an hour, from UserPromptSubmit; $keep is the folder of the session whose message runs it, which it never removes (F8)
+  my $keep = shift;
   my $mk = "$O{state}/.pruned"; my $pm = (stat $mk)[9];
   return if defined $pm && $pm > now() - 3600;
   if (open my $th, '>', $mk) { close $th } utime(undef, undef, $mk);
@@ -864,8 +878,7 @@ sub prune_state {   # at most once an hour, from UserPromptSubmit
   require File::Path;
   for my $d (bglob(gq($sr) . '*')) {
     next unless index($d, $sr) == 0 && substr($d, length $sr) =~ /^[\w.-]+$/ && substr($d, length $sr) !~ /^\.\.?$/ && -d $d && !-l $d;   # only session folders (S5)
-    my $m = (stat "$d/ledger.jsonl")[9] // (stat $d)[9] // next;
-    if ($m < $cut) { File::Path::remove_tree($d); next }
+    if (!(defined $keep && $d eq $keep) && !sess_recent($d, $cut)) { File::Path::remove_tree($d); next }   # a folder goes once nothing in it was written for 7 days (F8)
     for my $f (bglob(gq($d) . '/out/*.txt')) { my $fm = (stat $f)[9] // next; unlink $f if $fm < $cut }   # saved outputs by their own age (S4)
   }
   for my $f (bglob(gq("$O{state}/pending") . '/*')) { my $m = (stat $f)[9] // next; unlink $f if $m < now() - 86400 }
@@ -876,7 +889,7 @@ sub prune_state {   # at most once an hour, from UserPromptSubmit
 my $CFGW = qr/\b(?:settings?|hooks?|permissions?|code[- ]?guard)\b/i;   # words that let a change to settings or the guard through (D2); code-guard, code guard (one space) and codeguard
 sub prompt_hook {   # stores only the stop and settings flags, the time and the matched stop sentence (S3, D2); never the prompt text
   my $in = shift; my $t0 = now(); my $p = $in->{prompt} // ''; my $d = sdir();   # the record's time is taken first: the clean-up below can be slow, and the record must stay within 5 s of the prompt's transcript row
-  eval { prune_state() };
+  eval { prune_state($d) }; $d = sdir();   # the clean-up keeps this session's folder; sdir() again makes it should another session's clean-up have taken it meanwhile
   if ($p =~ /^\s*<task-notification/) {
     my $bw = ''; eval { $bw = bg_notified($p, $d); 1 } or note_error('background calls: task notification: ' . ($@ // 'unknown'));   # it may end a call that moved to the background
     $LOG{why} = 'task notification ignored (it changes no flag, and an open approval request stays: the main Stop that ends the notification turn keeps, drops or renews it)' . $bw; return undef;

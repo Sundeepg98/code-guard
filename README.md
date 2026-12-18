@@ -31,7 +31,7 @@ The tools it gates are Bash, Monitor, PowerShell, WebFetch, WebSearch, Workflow,
 
 ## What it stores
 
-Everything is under `~/.claude/code-guard/state` (folders 0700, files 0600): a ledger of each session's external calls, the saved output of GitHub calls, small state files and the decision log. Tokens, passwords and credentials in URLs are masked; names, email addresses and customer identifiers that a GitHub call returned are not, so treat `state/sessions/SID/out` like any investigation file and delete the session's folder when you are done with it. Session folders go after 7 days idle and log files after 7 days. Nothing is sent anywhere.
+Everything is under `~/.claude/code-guard/state` (folders 0700, files 0600): a ledger of each session's external calls, the saved output of GitHub calls, small state files and the decision log. Tokens, passwords and credentials in URLs are masked; names, email addresses and customer identifiers that a GitHub call returned are not, so treat `state/sessions/SID/out` like any investigation file and delete the session's folder when you are done with it. A session folder goes once nothing in it has been written for 7 days (each message of the session rewrites a file in it), and log files after 7 days. Nothing is sent anywhere.
 
 ## Requirements
 

@@ -481,7 +481,7 @@ session id.
 
 | File | What it holds | Deleted |
 |---|---|---|
-| sessions/SID/ledger.jsonl | One line per external call: number, time, agent type and id, tool, a masked summary (cut to 1,000 characters after masking), and its outcome | with the session folder, once the folder has been idle for 7 days |
+| sessions/SID/ledger.jsonl | One line per external call: number, time, agent type and id, tool, a masked summary (cut to 1,000 characters after masking), and its outcome | with the session folder, once nothing in the folder has been written for 7 days (each message rewrites its prompt.json) |
 | sessions/SID/keys/* | One file per call key: time, ledger number, status (pending, background, done or failed), tool use id, masked summary, agent, whether it is a state call, and for a call that moved to the background its task id, output file, when it moved and what ended it | same |
 | sessions/SID/bg/TASK.json | A call that moved to the background, found by its task id: ledger number, tool use id, output file, its keys and when it moved | when the call ends, else with the session folder |
 | sessions/SID/out/N.txt | The output of call N, kept only for GitHub calls (gh, git, github.com and raw.githubusercontent.com URLs), masked and then cut to max-out-kb | 7 days after it was written |
@@ -505,7 +505,8 @@ session id.
 | .pruned | Time of the last clean-up | kept |
 
 Clean-up runs at most once an hour, when a prompt is submitted, and removes only session
-folders whose names are plain ids.
+folders whose names are plain ids. It dates a folder by the newest file in it and in its folders, not by
+the ledger alone, and never removes the folder of the session whose message runs it.
 
 Masking covers tokens and token shapes, passwords, cookies, Basic and Bearer credentials,
 values named like a secret, and credentials in URLs. It doesn't cover email addresses, names

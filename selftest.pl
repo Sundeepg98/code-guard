@@ -2219,6 +2219,34 @@ EOD
   my @reads = do { my %r = map { (s/_/-/gr) => 1 } $slurp->("$dir/code-guard-main.pl") =~ /\$O\{([a-z0-9_]+)\}/g; sort keys %r };
   check('options: the list of known names in code-guard-main.pl and in merge-settings.py are the same, and hold every option the main file reads', %plk && join(',', sort keys %plk) eq join(',', sort keys %pyk) && !grep({ !$plk{$_} } @reads), 'main: ' . join(',', sort keys %plk) . ' | merge: ' . join(',', sort keys %pyk) . ' | read: ' . join(',', grep { !$plk{$_} } @reads));
 }
+# ---- The hourly clean-up of session folders: a folder goes once nothing in it has been written for 7 days, never the folder of the session whose message runs the clean-up, and a message's own record outlives it ----
+{
+  my $ps = "$t/state-prune"; my @pa = (args => ['--state', $ps]); my $pp = "$t/proj-prune"; mkdir $pp or die;   # a state folder of its own: the clean-up below must not touch the other blocks' sessions
+  my $pr = sub { my ($mode, $sid, $in) = @_; return hook($mode, {session_id => $sid, transcript_path => "$pp/$sid.jsonl", %$in}, @pa) };
+  my $say = sub { my ($sid, $text) = @_; return $pr->('prompt', $sid, {hook_event_name => 'UserPromptSubmit', prompt => $text}) };
+  my $gcall = sub { my ($sid, $tid) = @_; my $c = 'gh pr view 1 --repo example-org/example-repo';
+    $pr->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $c}, tool_use_id => $tid});
+    $pr->('post', $sid, {hook_event_name => 'PostToolUse', tool_name => 'Bash', tool_input => {command => $c}, tool_response => {stdout => 'title: clean-up', stderr => ''}, tool_use_id => $tid}) };
+  my $sw = sub { my ($sid, $tid) = @_; return $pr->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Write', tool_input => {file_path => "$root/.claude/settings.local.json", content => '{}'}, tool_use_id => $tid}) };
+  my $sd = sub { "$ps/sessions/$_[0]" };
+  my $old = time - 8 * 86400; my $age = sub { utime($old, $old, @_) };
+  my $ageall = sub { my $d = shift; require File::Find; my @all; File::Find::find({wanted => sub { push @all, $File::Find::name }, no_chdir => 1}, $d); $age->(reverse @all) };   # every file and folder in it (dot files too, such as the session lock), the folder last
+  for my $s (qw(pr-own pr-live pr-idle pr-keep)) { $say->($s, 'self-test turn'); $gcall->($s, "$s-a") }   # each has a ledger and a saved output
+  $ageall->($sd->('pr-own')); $ageall->($sd->('pr-idle'));   # nothing written in them for 8 days: a session left open, and one that is over
+  $age->($sd->('pr-live') . '/ledger.jsonl');   # its last external call was 8 days ago ...
+  $say->('pr-live', 'please update the settings');   # ... and it approved a settings change seconds ago
+  $age->(glob($sd->('pr-keep') . '/out/*.txt'));   # a session in use with an old saved output
+  my $nout = () = glob($sd->('pr-keep') . '/out/*.txt');
+  $age->("$ps/.pruned");   # the clean-up ran at the first message above; it runs again at a message once its marker is an hour old
+  $say->('pr-own', 'please update the settings');   # this message runs the clean-up
+  ($o, $rc) = $sw->('pr-own', 'pr-own-w');
+  check('clean-up: the folder of the session whose message runs the clean-up stays, though nothing in it was written for 8 days (its ledger is still there), and that message approves its settings write', $rc == 0 && !denied($o) && -s $sd->('pr-own') . '/prompt.json' && -s $sd->('pr-own') . '/ledger.jsonl', $o . ' ledger: ' . (-s $sd->('pr-own') . '/ledger.jsonl' ? 'kept' : 'gone'));
+  ($o, $rc) = $sw->('pr-live', 'pr-live-w');
+  check('clean-up: another session\'s folder whose last external call is 8 days old stays when a file in it was written since (its approval, seconds ago), and the approval still holds', $rc == 0 && !denied($o) && -d $sd->('pr-live'), $o);
+  check('clean-up: a folder in which nothing was written for 8 days is removed (the control)', !-e $sd->('pr-idle'), join(' ', glob($sd->('pr-idle') . '/*')));
+  my @left = glob($sd->('pr-keep') . '/out/*.txt');
+  check('clean-up: in a folder that stays, a saved output written 8 days ago is removed', $nout > 0 && -d $sd->('pr-keep') && !@left, "outputs before $nout, after: @left");
+}
 # ---- install.sh keeps a copy of every file it replaces, and the hook commands are made for the guard folder and the root it is given ----
 # It runs on a throwaway copy of the folder under test whose selftest.pl passes at once (install.sh runs the self-test of the folder it is in, which would start this one again), with its home, settings file, guard folder and root all inside a throwaway folder.
 {
