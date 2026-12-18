@@ -19,7 +19,7 @@ while (@ARGV) { my $k = shift @ARGV; if ($k =~ /^--([\w-]+)$/) { (my $n = $1) =~
 my $batch = ($mode eq 'classify' || $mode eq 'replay');
 my $raw = $batch ? '' : do { local $/; <STDIN> } // '';
 # The root check runs before the main file loads, so it carries a copy of the main file's OS switch and path key, kept the same word for word (the self-test compares them) (F5)
-our $OSNAME;   # undef: the system is $^O. A test sets it to force another system; nothing else does
+our $OSNAME;   # undef: the system is $^O. A test sets it to force another system, and managed_key for the one path key it makes; nothing else does
 sub cg_os {   # 'darwin', 'linux' or 'windows', worked out on every call: msys (the perl of Git Bash), cygwin and MSWin32 are windows; any other system but darwin counts as linux (POSIX tools, and names that differ only in case are different files)
   my $o = $OSNAME // $^O;
   return 'windows' if $o eq 'msys' || $o eq 'cygwin' || $o eq 'MSWin32';

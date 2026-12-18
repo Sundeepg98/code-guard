@@ -118,11 +118,17 @@ check('a session outside the root is ignored', $rc == 0 && $o !~ /\S/, $o);
   my $src = sub { my $f = shift; open(my $h, '<', $f) or return ''; local $/; my $s = <$h>; close $h; $s //= ''; $s =~ s/\r//g; return $s };   # a checkout with CRLF line ends (git on Windows) is compared as LF
   my ($ms, $ls) = ($src->("$dir/code-guard-main.pl"), $src->("$dir/code-guard.pl")); my @diff;
   my @re = (qr/^our \$OSNAME;[^\n]*$/m, qr/^sub cg_os \{.*?^\}$/ms, qr/^sub cg_path_key \{.*?^\}$/ms);
+  my $code = sub { my $s = shift; $s =~ s/[ \t]+#[ \t][^\n]*$//mg; return $s };   # a piece without its trailing comments: a comment edited in the main file is no difference, a change to the code is
   for my $re (@re) {
     my ($in_main) = $ms =~ /($re)/; my ($in_launcher) = $ls =~ /($re)/;
-    push @diff, (defined $in_main ? substr($in_main, 0, 20) : "$re") . (defined $in_launcher ? ' differs in the launcher' : ' is not in the launcher') unless defined $in_main && defined $in_launcher && $in_main eq $in_launcher;
+    push @diff, (defined $in_main ? substr($in_main, 0, 20) : "$re") . (defined $in_launcher ? ' differs in the launcher' : ' is not in the launcher') unless defined $in_main && defined $in_launcher && $code->($in_main) eq $code->($in_launcher);
   }
-  check('root check (F5): the launcher carries our $OSNAME, cg_os and cg_path_key word for word as code-guard-main.pl has them, so it compares the root as the main file compares paths', !@diff, join(' | ', @diff));
+  if (my ($pk) = $ms =~ /($re[2])/) {   # the comparison itself, on the main file's cg_path_key: a trailing comment added is the same code, a statement added is not
+    (my $cm = $pk) =~ s/\n\}\z/   # a note\n}/; (my $cd = $pk) =~ s/\n\}\z/\n  1;\n}/;
+    push @diff, 'a comment added counts as a difference' if $cm eq $pk || $code->($cm) ne $code->($pk);
+    push @diff, 'a statement added is no difference' if $cd eq $pk || $code->($cd) eq $code->($pk);
+  }
+  check('root check (F5): the launcher carries our $OSNAME, cg_os and cg_path_key as code-guard-main.pl has them, code for code (trailing comments aside, so a comment edited in the main file is no difference and a change to the code is), so it compares the root as the main file compares paths', !@diff, join(' | ', @diff));
   # the launcher's own root check, loaded from its text into a package of its own with the system forced, so every system checks the Windows spellings too
   my @part = map { my ($x) = $ls =~ /($_)/; defined $x ? ($x) : () } @re, qr/^sub under \{[^\n]*\}$|^sub under \{.*?^\}$/ms;
   my $loaded = (grep { /^sub under / } @part) && eval(join("\n", 'package CodeGuardF5Launcher;', "use feature 'fc';", @part, '1;')) ? 1 : 0; my $lerr = $@;
