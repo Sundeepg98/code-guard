@@ -126,7 +126,7 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - Turning hooks off: 7 gap classes closed (2 high, 4 medium, 1 low); every way the fresh check found to start claude with hooks switched off is refused as a class, and reading the variables involved stays allowed.
 - Self-test: 4 gap classes closed (low): the logs' file modes, the kept stop sentence, the error log's clean-up, and a setup call that dies.
 
-## Pending in this round (62 of the 77 gap classes from the fresh checks, plus 4 from the macOS review)
+## Pending in this round (61 of the 77 gap classes from the fresh checks, plus 4 from the macOS review)
 
 From 2026-12-18 each merged batch is re-checked by an agent that wrote none of its code, asking whether the fix closes the whole class of its finding or only the cases listed. These are the classes still open, counted by area and severity; each is fixed with its own cases, and the agent that found it re-runs its check before the fix is merged. Exact routes stay off this branch until their fix ships.
 
@@ -141,9 +141,9 @@ From 2026-12-18 each merged batch is re-checked by an agent that wrote none of i
 | Workflow rules | 0 | 0 | 10 | D |
 | Installer | 0 | 3 | 14 | I |
 | Session state and refusal wording | 0 | 0 | 3 | A |
-| Self-test | 0 | 0 | 1 | G |
+| Self-test | 0 | 0 | 0 | G |
 | Docs | 0 | 0 | 6 | E |
-| **Total** | **0** | **10** | **49** | |
+| **Total** | **0** | **10** | **51** | |
 
 Also pending: 7 installer follow-ups from the port (lane I), and one workflow-rule question that may come to the owner.
 
