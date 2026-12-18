@@ -1145,6 +1145,7 @@ eval {{
       system('cp', '-R', $cl, "$org/fam-repo4") == 0 or die "cp fam-repo4\n"; system($gitbin, '-C', "$org/fam-repo4", 'checkout', '-q', 'release') == 0 or die "checkout fam-repo4\n";
       system($gitbin, '-C', "$org/fam-repo4", 'update-ref', 'refs/remotes/origin/release', $id{c3}) == 0 or die "update-ref fam-repo4\n";   # a clone whose working tree is on a local branch that the remote's branch has moved past
       system('mkdir', '-p', "$root/fam-work/.git") == 0 or die "mkdir fam-work\n"; open(my $fw, '>', "$root/fam-work/.git/config") or die "fam-work: $!\n"; print $fw "[remote \"origin\"]\n\turl = https://github.com/example-org/fam-repo.git\n"; close $fw;   # a working folder whose origin is the cloned repo: gh api's {owner} and {repo} name it
+      system('cp', '-R', $cl, "$org/fam-repo5") == 0 or die "cp fam-repo5\n"; system($gitbin, '-C', "$org/fam-repo5", 'config', 'remote.origin.promisor', 'true') == 0 or die "config fam-repo5\n";   # a partial clone: it can hold a commit without the content of its files
     }
     my $gh = 'gh api'; my $R = 'repos/example-org/fam-repo'; my $W = 'https://github.com/example-org/fam-repo'; my $A = 'https://api.github.com/' . $R; my $RAW = 'https://raw.githubusercontent.com/example-org/fam-repo';
     my @rows = (
@@ -1317,6 +1318,23 @@ eval {{
       ['file at a full SHA, the SHA piped to xargs -I', 'Bash', "echo \@c3\@ | xargs -I{} curl -s $RAW/{}/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a full SHA, the URL piped to a while-read loop', 'Bash', "echo $RAW/\@c3\@/a.txt | while read u; do curl -s \"\$u\"; done", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a full SHA, the URL given to a while-read loop as a here-string', 'Bash', "while read -r u; do curl -s \"\$u\"; done <<< $RAW/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
+      ['file at a full SHA, the path in a variable the guard cannot read (G14-1)', 'Bash', "curl -s \"$RAW/\@c3\@/\$FILE\"", 'deny', 'CL show @c3@:PATH', 'never changes'],
+      ['file at a short SHA, the path in a variable the guard cannot read (G14-1)', 'Bash', "curl -s \"$RAW/\@s3\@/\$FILE\"", 'deny', 'CL show @s3@:PATH'],
+      ['file at a full SHA, a for loop over a brace list (G14-1)', 'Bash', "for f in {a.txt,src/b.txt}; do curl -s $RAW/\@c3\@/\$f; done", 'deny', 'CL show @c3@:PATH', 'never changes'],
+      ['file at a full SHA, a for loop over the words of a file (G14-1)', 'Bash', "for f in \$(cat list.txt); do curl -s $RAW/\@c3\@/\$f; done", 'deny', 'CL show @c3@:PATH'],
+      ['file at a full SHA, curl\'s own URL glob (G14-1)', 'Bash', "curl -s '$RAW/\@c3\@/{a.txt,src/b.txt}'", 'deny', 'CL show @c3@:PATH'],
+      ['file at a full SHA, GNU parallel with a ::: list (G14-1)', 'Bash', "parallel curl -s $RAW/\@c3\@/{} ::: a.txt src/b.txt", 'deny', 'CL show @c3@:PATH'],
+      ['file at a full SHA, sh -c with the path as an argument (G14-1)', 'Bash', "sh -c 'curl -s $RAW/\@c3\@/\$1' _ a.txt", 'deny', 'CL show @c3@:PATH'],
+      ['file at a full SHA, a PowerShell foreach over a list (G14-1)', 'PowerShell', "foreach (\$f in 'a.txt','src/b.txt') { Invoke-WebRequest \"$RAW/\@c3\@/\$f\" }", 'deny', 'CL show @c3@:PATH'],
+      ['file not at a full SHA the clone holds (G14-1)', 'Bash', "curl -s $RAW/\@c3\@/nofile.txt", 'deny', 'CL show @c3@:PATH', 'nofile.txt as written is not a path at that commit'],
+      ['file at a full SHA, the ref given with curl -G -d (G14-1)', 'Bash', "curl -s -G -d ref=\@c3\@ $A/contents/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
+      ['file at a full SHA, the ref given with curl -sGd (G14-1)', 'Bash', "curl -sGd ref=\@c3\@ $A/contents/a.txt", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, the ref given with curl --url-query (G14-1)', 'Bash', "curl -s --url-query ref=\@c3\@ $A/contents/a.txt", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, the ref in a GET -Body table in PowerShell (G14-1)', 'PowerShell', "Invoke-RestMethod -Uri $A/contents/a.txt -Body \@{ref='\@c3\@'}", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a SHA the clone lacks, the path in a variable (G14-1 control)', 'Bash', "curl -s \"$RAW/\@absent\@/\$FILE\"", 'allow'],
+      ['file at a branch, the path in a variable (G14-1 control)', 'Bash', "curl -s \"$RAW/release/\$FILE\"", 'allow'],
+      ['file not at a SHA a partial clone holds: the missing-object hint (G14-1 control)', 'Bash', "curl -s https://raw.githubusercontent.com/example-org/fam-repo5/\@c3\@/nofile.txt", 'soft', "git -C $org/fam-repo5 fetch origin once"],
+      ['curl -d without -G sends a body, not the ref (G14-1 control)', 'Bash', "curl -s -d ref=\@c3\@ $A/contents/a.txt", 'hint', 'CL show origin/HEAD:a.txt'],
       ['file at a full SHA, raw URL with no scheme', 'Bash', "curl -sL raw.githubusercontent.com/example-org/fam-repo/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a full SHA, raw URL with a user and token before the host', 'Bash', "curl -s https://x-access-token:abc${AT}raw.githubusercontent.com/example-org/fam-repo/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['commit page at a SHA, a user before the host', 'Bash', "curl -s https://tok${AT}github.com/example-org/fam-repo/commit/\@c3\@", 'deny', 'CL show --stat @c3@.'],

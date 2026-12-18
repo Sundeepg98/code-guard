@@ -4245,6 +4245,7 @@ sub net_cmd {
   return if !@a && $b !~ /^(?:telnet|ftp|nc|ncat|socat)$/;
   my @urls = grep { m{^[a-z][a-z0-9+.-]*://}i || m{^(?:[^/\s\@]+\@)?[\w-]+(?:\.[\w-]+)+\.?(?::\d+)?(?:/|$)} } @a;   # with a scheme, or a host with a dot (a user before it, a dot after it)
   return if @urls && !grep { !url_local($_) } @urls;
+  if ($b eq 'curl') { my (undef, $q) = curl_query(\@a); @urls = map { (my $x = $_) =~ s/#.*\z//s; $x . (index($x, '?') >= 0 ? '&' : '?') . $q } @urls if length $q }   # -G sends the -d fields, and --url-query adds its own, as the query string of the read (review G13-1)
   my $wr = net_writes($b, \@a) ? {skip => 1} : undef;
   my @dn = grep { defined } map { github_local_deny($_, $wr) } @urls;
   if ($b eq 'curl' && grep { gql_url($_) } @urls) { my $g = graphql_json_deny(curl_body(\@a)); push @dn, $g if defined $g }   # a GraphQL query sent with curl
@@ -4267,8 +4268,8 @@ sub ps_web {   # Invoke-WebRequest or Invoke-RestMethod ($k): the URL is -Uri or
       my ($n, $v) = ($1, $2); my $p = ps_param($n);
       next unless defined $p && $PS_PARAM{$p};   # a switch, or a name it does not know
       $v = $a[++$i] // '' unless defined $v;
-      if ($v =~ /\A\@\{/) { my $bal = ($v =~ tr/{//) - ($v =~ tr/}//); while ($bal > 0 && $i + 1 < @a) { my $x = $a[++$i]; $bal += ($x =~ tr/{//) - ($x =~ tr/}//) } }   # a hashtable's words (-Headers @{...})
-      if ($p eq 'uri') { $uri = $v } elsif ($p eq 'method') { $wr = 1 if $v !~ /\A(?:get|head)\z/i } elsif ($p =~ /\A(?:custommethod|body|infile|form)\z/) { $wr = 1; $body = $v if $p eq 'body' }
+      if ($v =~ /\A\@\{/) { my $bal = ($v =~ tr/{//) - ($v =~ tr/}//); while ($bal > 0 && $i + 1 < @a) { my $x = $a[++$i]; $v .= " $x"; $bal += ($x =~ tr/{//) - ($x =~ tr/}//) } }   # a hashtable's words (-Headers @{...})
+      if ($p eq 'uri') { $uri = $v } elsif ($p eq 'method') { $wr = 1 if $v !~ /\A(?:get|head)\z/i } elsif ($p =~ /\A(?:custommethod|infile|form)\z/) { $wr = 1 } elsif ($p eq 'body') { $body = $v }
       next;
     }
     push @pos, $a[$i];
@@ -4276,10 +4277,14 @@ sub ps_web {   # Invoke-WebRequest or Invoke-RestMethod ($k): the URL is -Uri or
   $uri //= (grep { m{\A[A-Za-z][A-Za-z0-9+.-]*://} || github_url($_) } @pos)[0] // $pos[0];   # the first plain word, or the first that is a URL
   return if defined $uri && url_local($uri);
   my $ok = (defined $uri && length $uri) ? 1 : 0;
+  my $bq = (defined $body && !$wr && $body =~ /\A\@\{(.*)\}\z/s) ? ps_hash_query($1) : undef;   # a GET whose -Body is a table: PowerShell sends its keys and values as the query string (review G13-1); any other body is sent as one, a write
+  $wr = 1 if defined $body && !defined $bq;
+  $uri .= (index($uri, '?') >= 0 ? '&' : '?') . $bq if $ok && defined $bq && length $bq;
   my $gql = ($ok && defined $body && gql_url($uri)) ? 1 : 0;   # a GraphQL query in -Body
   add_item($ctx, {kind => $k, key => join(' ', $k, @a), summary => head(join(' ', $w->[0], @a)), local_deny => ($gql ? graphql_json_deny($body) : $ok ? github_local_deny($uri, $wr ? {skip => 1} : undef) : undef),
     save => ($ok && github_url($uri)) ? 1 : 0, state => ($ok && url_state($uri)) ? 1 : 0, secret => may_print_secret($k, @a)});
 }
+sub ps_hash_query { my $t = shift // ''; my @q; while ($t =~ /([A-Za-z_][\w-]*)\s*=\s*([^\s;}]+)/g) { push @q, pct_enc($1) . '=' . pct_enc($2) } return join('&', @q) }   # the key = value pairs of a hashtable literal, as a query string
 sub ps_decode {   # the text of a -EncodedCommand (base64 of UTF-16LE), or undef
   my $b64 = shift; return undef unless defined $b64 && $b64 =~ m{\A[A-Za-z0-9+/]+={0,2}\z};
   require MIME::Base64; my $raw = MIME::Base64::decode_base64($b64);
@@ -4557,6 +4562,10 @@ sub github_local_deny {
   my ($u, $opt) = @_; $u = url_norm($u // '');   # $opt->{skip}: the call is a write, or asks for data a clone doesn't hold, so the commit, history, blob, tree, compare and branch rules don't apply
   my ($org, $repo, $ref, $path);
   if ($u =~ m{^https?://raw\.githubusercontent\.com/([\w.-]+)/([\w.-]+)/([^/]+)/(.+?)(?:\?.*)?$}i) { ($org, $repo, $ref, $path) = ($1, $2, $3, $4) }
+  elsif ($u =~ m{^https?://raw\.githubusercontent\.com/([\w.-]+)/([\w.-]+)/([0-9a-f]{7,40})/?(?:[?#].*)?$}i) {   # a commit and no path left (a part built at run time that expanded to nothing): only the class rule for a held commit can answer it
+    my ($o2, $r2, $c2) = ($1, $2, $3); my $p2 = clone_path($o2, $r2) or return undef;
+    return held_commit_deny($o2, $r2, $p2, $c2, undef);
+  }
   elsif ($u =~ m{^https?://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)/(?:blob|raw|tree)/([^/]+)/?(.*?)(?:[?#].*)?$}i) { ($org, $repo, $ref, $path) = ($1, $2, $3, $4) }
   elsif (my @m = $u =~ m{^(?:https?://api\.github\.com/|/?)repos/([\w.-]+)/([\w.-]+)/(?:contents|readme)(?:/([^?#]*))?(?:\?([^#]*))?}i) {   # the ref anywhere in the query, percent-decoded (a GET's fields come after the endpoint's own query)
     my $q = query_of($m[3]); ($org, $repo, $path, $ref) = ($m[0], $m[1], $m[2] // '', (defined $q->{ref} && length $q->{ref}) ? $q->{ref} : 'HEAD');
@@ -4578,9 +4587,21 @@ sub github_local_deny {
                  : " If the clone may be behind the remote for this task, refresh it once with $fetch (one external call), then read it locally.");
     return $pinned ? $msg : name_hint($org, $repo, 'file/name', $msg);
   }
+  if (!defined $ov) { my $hd = held_commit_deny($org, $repo, $p, $ref, $path); return $hd if defined $hd }   # a pinned commit the clone holds answers any path at it
   return {soft => 1, key => "$org/$repo", msg => "this reads $org/$repo content from GitHub; the repo is cloned at $p $state, but $ref:" . (length $path ? $path : '.') . " is not in the clone yet. "
     . "If you will read more than this one file, run $fetch once (one external call) and then use git -C $p show <ref>:<path> locally. If you need only this file, run the same call again: this hint is shown once per repo per session."};
 }
+sub held_commit_deny {   # the class rule for a read at a pinned commit (review G14-1): when the clone holds the commit, every path at it is answered locally, whatever spells the path (a part built at run time, a URL glob, a list the guard can't read) and even a path that is not there (git says so, as GitHub would): a block. A partial clone may lack a file's content, so it keeps the missing-object hint; a git failure or a spent budget allows the call (rule 1 is about waste)
+  my ($org, $repo, $p, $ref, $path) = @_;
+  return undef if $REPLAY || !(sha40($ref) || abbr_sha($p, $ref)) || clone_partial($p) || !r1_time_ok();
+  my @a = eval { clone_probe($p, "$ref^{commit}") };
+  if ($@) { (my $e = $@) =~ s/\s+$//; note_error("rule 1: clone check failed for $org/$repo at $ref, the call is allowed: " . clip($e, 200)); return undef }
+  return undef unless @a == 1 && ref $a[0] eq 'HASH' && index($a[0]{sha}, lc $ref) == 0;
+  return "this reads $org/$repo content at commit $ref from GitHub, and the local clone at $p has that commit (" . fetch_age($p) . '), so every file at it is local'
+    . ((defined $path && length $path) ? ' (' . clip($path, 120) . ' as written is not a path at that commit)' : '')
+    . ". Read it locally instead: git -C $p show $ref:PATH, and git -C $p ls-tree -r --name-only $ref lists the paths. A commit SHA never changes, so the clone is current for it.";
+}
+sub clone_partial { my $c = slurp((shift) . '/.git/config', 1_000_000) // ''; return $c =~ /^\s*(?:promisor\s*=\s*true|partialclonefilter\s*=|partialclone\s*=)/mi ? 1 : 0 }   # a partial clone (made with --filter): it can hold a commit without the content of its files
 # ---------- rule 1 for more GitHub reads: a commit, commit history, a blob, a tree, a comparison, a branch head; and a fetch of a commit the clone has ----------
 # One git process (cat-file --batch-check) answers every spelling of every ref in a call. A git failure, a timeout or a ref that can't be parsed never
 # denies: the call is allowed and the reason goes to errors.log (rule 1 is about waste, not safety).
@@ -4762,6 +4783,34 @@ sub fetch_sha_deny {   # git fetch of commits the clone already has: nothing to 
     . (@dst ? ' To keep a ref at it, no network is needed: ' . join(' and ', map { "git -C $top update-ref $_->[1] $_->[0]" } @dst) . '.' : '')};
 }
 sub gql_url { return url_norm(shift // '') =~ m{\Ahttps?://api\.github\.com/graphql/?(?:[?#]|\z)}i ? 1 : 0 }   # GitHub's GraphQL endpoint
+my %CURL_ARG = map { $_ => 1 } split //, 'AbcCdDeEFHKmoPQrtTuUwxXyYz';   # curl's short options that take a value, attached or as the next word
+sub curl_query {   # what curl adds to the URL's query string: the -d fields when -G (--get) is given, and --url-query fields in any case: (-G given, the query text). A field read from a file is left out
+  my $a = shift; my ($get, @d, @u) = (0);
+  for (my $i = 0; $i < @$a; $i++) {
+    my $o = $a->[$i];
+    if ($o eq '--get') { $get = 1 }
+    elsif ($o =~ /\A--(data|data-ascii|data-binary|data-raw|data-urlencode|url-query)(?:=(.*))?\z/s) { my ($k, $v) = ($1, defined $2 ? $2 : $a->[++$i]); push @{$k eq 'url-query' ? \@u : \@d}, [$k, $v] if defined $v }
+    elsif ($o =~ /\A-([^-].*)\z/s) {
+      my @ch = split //, $1;
+      for my $j (0 .. $#ch) {
+        if ($ch[$j] eq 'G') { $get = 1; next }
+        next unless $CURL_ARG{$ch[$j]};
+        my $rest = join('', @ch[$j + 1 .. $#ch]); my $v = length $rest ? $rest : $a->[++$i];
+        push @d, ['data', $v] if $ch[$j] eq 'd' && defined $v; last;
+      }
+    }
+  }
+  my @q;
+  for my $x (($get ? @d : ()), @u) {
+    my ($k, $v) = @$x;
+    if ($k =~ /\A(?:data|data-ascii|data-binary)\z/) { push @q, $v unless $v =~ /\A\@/ }
+    elsif ($k eq 'data-raw') { push @q, $v }
+    elsif ($k eq 'url-query' && $v =~ /\A\+(.*)\z/s) { push @q, $1 }   # +: sent as written
+    elsif ($v =~ /\A([^=\@]*)=(.*)\z/s) { push @q, (length $1 ? "$1=" : '') . pct_enc($2) }   # name=content or =content: the content URL-encoded
+    elsif ($v !~ /\@/) { push @q, pct_enc($v) }
+  }
+  return ($get, join('&', grep { length } @q));
+}
 sub curl_body {   # the one body a curl command sends, as typed (-d, --data, --data-raw, --data-binary, --data-ascii, --json); undef for none, for several, or for one read from a file
   my $a = shift; my @b;
   for (my $i = 0; $i < @$a; $i++) {
@@ -4869,14 +4918,15 @@ sub graphql_json_deny {   # a GraphQL request body ({"query": ..., "variables": 
 sub net_writes {   # curl or wget flags that make a call a write (a method other than GET or HEAD, or a body): the read rules don't apply to it
   my ($b, $a) = @_;
   return 1 unless $b eq 'curl' || $b eq 'wget';   # other clients take the method as a bare word or imply POST from key=value items: treat them as possible writes
+  my ($get) = $b eq 'curl' ? curl_query($a) : (0);   # curl -G: the -d fields go in the query string of a GET, not in a body
   for my $i (0 .. $#$a) {
     my $o = $a->[$i]; my $v = $a->[$i + 1] // '';
     if ($b eq 'curl') {
       return 1 if $o =~ /^(?:-X|--request)$/ && uc($v) !~ /^(?:GET|HEAD)$/;
       return 1 if $o =~ /^-X(.+)$/ && uc($1) !~ /^(?:GET|HEAD)$/;
       return 1 if $o =~ /^--request=(.+)$/ && uc($1) !~ /^(?:GET|HEAD)$/;
-      return 1 if $o =~ /^--(?:data(?:-[\w]+)?|form(?:-string)?|upload-file|json)(?:=|$)/;
-      return 1 if $o =~ /^-[A-Za-z]*[dFT][A-Za-z]*$/;
+      return 1 if $o =~ /^--(?:form(?:-string)?|upload-file|json)(?:=|$)/ || (!$get && $o =~ /^--data(?:-[\w]+)?(?:=|$)/);
+      return 1 if $o =~ /^-[A-Za-z]*[FT][A-Za-z]*$/ || (!$get && $o =~ /^-[A-Za-z]*d[A-Za-z]*$/);
     } else {
       return 1 if $o =~ /^--method$/ && uc($v) !~ /^(?:GET|HEAD)$/;
       return 1 if $o =~ /^--method=(.+)$/ && uc($1) !~ /^(?:GET|HEAD)$/;

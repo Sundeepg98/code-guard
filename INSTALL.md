@@ -162,7 +162,13 @@ codeload or archive link, and a GraphQL query that reads only git objects count 
 depends on the ref:
 - **A commit SHA** (a full one, or a short one that resolves in the clone) is a block: a SHA never
   changes, so the clone is current for it, and a `git fetch` of a SHA the clone has is a block too
-  (run in the clone, or naming it with `-C`, `--git-dir` or `GIT_DIR`).
+  (run in the clone, or naming it with `-C`, `--git-dir` or `GIT_DIR`). A file read at a commit the
+  clone holds is a block whatever its path: one the guard can't spell out (a part built at run time,
+  a URL glob such as `{a,b}`, a list it can't read) or one that is not at that commit, since git
+  answers either as GitHub would. A partial clone (made with `--filter`) can lack a file's content,
+  so a file it can't find there gets the missing-object hint instead. The ref counts where the
+  client puts it: curl's `-G` with `-d`, and `--url-query`, send it in the query string, and so does
+  a GET's `-Body` table in PowerShell.
 - **A branch, a tag, HEAD or the default branch** (any ref that is not a SHA) is a hint. The first
   such read per repo per session is denied with the local command, the clone's last fetch time (and,
   for reads other than a file, its HEAD and branch), and the one `git fetch origin BRANCH` that
