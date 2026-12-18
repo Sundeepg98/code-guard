@@ -22,6 +22,7 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 9 adds F27, F39 and P2 with the workflow-rule port (X1, W2, W3, X2). Lane run 50340104188: Linux 1134 passed, 0 failed, 2 skipped; Windows 1102 passed, 12 failed (the installer checks), 11 skipped.
 - Batch 10 adds F12 and F18. Lane run 50341707029: Linux 1196 passed, 0 failed, 0 skipped; Windows 1162 passed, 12 failed (the installer checks), 11 skipped. F18 was also proven by a mutant branch: the mutant failed exactly F18's ten cases.
 - Batch 11 merges the installer work (13 commits). Lane run 50341200889: Linux 1156 passed, 0 failed, 1 skipped; Windows 1137 passed, 0 failed, 12 skipped, the first Windows run with no failures. macOS first runs it on the shared branch after this push. Known gap, being fixed: the install gate counts skipped checks as missing, so an install on a system that skips checks by design (Windows, a root user, no /usr/bin/git) is refused.
+- Batch 12 adds F25's code part: the External calls line needs its label, and the refusal names more read-only tools. Lane run 50342674485: Linux 1222 passed, 0 failed, 0 skipped; Windows 1188 passed, 12 failed (the installer checks, fixed since in batch 11), 11 skipped.
 
 ## How to check
 
@@ -33,7 +34,7 @@ perl selftest.pl .
 
 Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check that passes there and fails here is a regression. Each commit message says what it fixes and why.
 
-## Fixed on this branch (37 findings, P1 and P2, plus 1 found while fixing, plus 1 from the macOS review)
+## Fixed on this branch (38 findings, P1 and P2, plus 1 found while fixing, plus 1 from the macOS review)
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
@@ -78,6 +79,7 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | F40 | low | Self-test gap: the installer section uses a stub self-test that always passes, and nothing runs uninstall. | da4c81293e69 |
 | F44 | low | A 1-2 s timing margin can fail a correct guard's install gate on a slow or busy machine. | cf9e388e23d8 |
 | F45 | low | The install gate checks the exit code only, not the expected number of checks. | fcecc14ee851 |
+| F25 | low | Three small mismatches with INSTALL.md: the External calls line check, the known-reader list, and the guard's own dry-run and render commands. | 5e9d048a2f42, 41daf61ffd16 |
 
 ## Other work on this branch
 
@@ -117,14 +119,13 @@ From the macOS review of F1 to F6, one commit each:
 | F5 | medium | The launcher compares the root as an exact string, so a differently spelled root turns the guard off. |
 | F24 | low | PowerShell gets only a plain-text settings check, which no doc describes. |
 
-## Added to this round on 2026-12-18 (9)
+## Added to this round on 2026-12-18 (8)
 
 These run in parallel lanes, each item with its own test, on GitHub. P1 would change what the README promises, so it is a question for the owner, to be confirmed on a Mac with Claude Code running.
 
 | Item | Severity | What is wrong | Lane |
 |---|---|---|---|
 | F23 | low | Some wrapper commands are not looked through, which gives a silent allow with no log entry. | G |
-| F25 | low | Three small mismatches with INSTALL.md: the External calls line check, the known-reader list, and the guard's own dry-run and render commands. | E: docs done (batch 7); code items 1 and 2 next |
 | F28 | low | The command-substitution limit trips at 151, not the stated 300, and its refusal gives the wrong reason. | G |
 | F29 | low | The known-readers pass has a 2.5 s time budget, so the same command can pass or fail depending on machine load. | G |
 | F31 | low | Install, uninstall and reinstall are not exact inverses or transactional. | I: partly fixed in 9324ce4b664b (uninstall takes out only the hooks that run the launcher); install and reinstall are not yet transactional |
