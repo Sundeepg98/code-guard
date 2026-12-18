@@ -287,6 +287,13 @@ eval {{
     ['ionice around a writer', "ionice -c 3 tee $st", 'deny'],
     ['bash -c with a reader', "bash -c 'cat $st'", 'allow'],
     ['bash -c with a writer', "bash -c 'echo x > $st'", 'deny'],
+    ['pwsh -Command with a reader (W6)', "pwsh -NoProfile -Command 'Get-Content $st | ConvertFrom-Json'", 'allow'],
+    ['pwsh -c with a writer, the path written with backslashes (W6)', q{pwsh -c 'Remove-Item $HOME\.claude\settings.json'}, 'deny'],
+    ['powershell -EncodedCommand with a writer (W6)', 'powershell -EncodedCommand ' . do { require MIME::Base64; MIME::Base64::encode_base64(pack('v*', map { ord } split //, "Remove-Item $st"), '') }, 'deny'],
+    ['pwsh -c with a reader that redirects to a file (W6)', "pwsh -c 'Get-Content $st > /tmp/x'", 'deny'],
+    ['a writer piped into pwsh -c - (W6)', q{echo 'Remove-Item $HOME\.claude\settings.json' | pwsh -c -}, 'deny'],
+    ['pwsh reading a here-document with a writer (W6)', qq{pwsh <<'EOF'\n} . q{Remove-Item $HOME\.claude\settings.json} . qq{\nEOF}, 'deny'],
+    ['xargs adding words to a pwsh reader (W6)', q{echo '; Remove-Item $HOME\.claude\settings.json' | xargs pwsh -c 'Get-Content /tmp/x'}, 'deny'],
     ['xargs tee on the settings file', "echo x | xargs tee $st", 'deny'],
     ['source a script in the guard folder', 'source ~/.claude/code-guard/uninstall.sh', 'deny'],
     ['xargs running a program on a path printed by a reader', "ls $st | xargs rm", 'deny'],
@@ -356,9 +363,51 @@ eval {{
   for my $r (@rows) {
     my ($name, $cmd, $want) = @$r;
     ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_use_id => 'kr-' . ++$k});
-    my $good = ($want eq 'deny') ? (denied($o) ? 1 : 0) : (($rc == 0 && !denied($o)) ? 1 : 0);
+    my $good = ($want eq 'deny') ? ((denied($o) && !($name =~ /\(W6\)/ && $o =~ /could not finish checking|hit a limit while checking/)) ? 1 : 0) : (($rc == 0 && !denied($o)) ? 1 : 0);   # a W6 row is denied by the PowerShell reading, not by the check's fail-closed fallback
     check("known readers: $name", $good, "wanted $want, got: $o");
   }
+  require MIME::Base64;
+  my @psrows = (   # the PowerShell tool (W6, review F24): a plain read passes; any other command is judged by its words, their spelling made plain
+    ['Get-Content piped to ConvertFrom-Json', "Get-Content $st | ConvertFrom-Json", 'allow'],
+    ['Select-String on the settings file', "Select-String -Path $st -Pattern hooks", 'allow'],
+    ['Test-Path', "Test-Path $st", 'allow'],
+    ['Get-ChildItem of the guard folder', 'Get-ChildItem ~/.claude/code-guard', 'allow'],
+    ['a property of the parsed file', "(Get-Content $st -Raw | ConvertFrom-Json).hooks", 'allow'],
+    ['a .NET read', q{[IO.File]::ReadAllText("$HOME/.claude/settings.json")}, 'allow'],
+    ['a read inside if', "if (Test-Path $st) { Get-Content $st }", 'allow'],
+    ['a read of a ledger', 'Get-Content ~/.claude/code-guard/state/sessions/s1/ledger.jsonl | ConvertFrom-Json', 'allow'],
+    ['a file whose name only starts like the guard folder', 'Remove-Item ~/.claude/code-guard-notes.txt', 'allow'],
+    ['Set-Location into the .claude folder, then Remove-Item', 'Set-Location ~/.claude; Remove-Item settings.json', 'deny'],
+    ['Remove-Item of the .claude folder', 'Remove-Item ~/.claude -Recurse -Force', 'deny'],
+    ['Remove-Item with a wildcard', q{Remove-Item '~/.claude/settings*'}, 'deny'],
+    ['Remove-Item in capitals', 'Remove-Item ~/.CLAUDE/SETTINGS.JSON', 'deny'],
+    ['a path joined with +', q{Set-Content ($HOME + '/.cla' + 'ude/settings.json') '{}'}, 'deny'],
+    ['a path built in a variable', q{$d = '.cla' + 'ude'; Remove-Item "$HOME/$d/settings.json"}, 'deny'],
+    ['a path with backtick escapes', "Remove-Item ~/.cla\x60ude/set\x60tings.json", 'deny'],
+    ['a path decoded from base64 as it runs', q{Remove-Item ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('} . MIME::Base64::encode_base64($st, '') . q{')))}, 'deny'],
+    ['Set-Location, then a .NET Delete', 'Set-Location ~/.claude; (Get-Item settings.json).Delete()', 'deny'],
+    ['a .NET Delete of the settings file', "(Get-Item $st).Delete()", 'deny'],
+    ['ForEach-Object calling Delete', "Get-Item $st | ForEach-Object Delete", 'deny'],
+    ['Copy-Item onto the settings file', "Copy-Item /tmp/x.json $st", 'deny'],
+    ['a read redirected to a file', "Get-Content $st > /tmp/copy.json", 'deny'],
+    ['a read piped to Remove-Item', "Get-Item $st | Remove-Item", 'deny'],
+    ['Add-Content to a ledger', q{Add-Content ~/.claude/code-guard/state/sessions/s1/ledger.jsonl '{}'}, 'deny'],
+    ['claude --bare (T18-5)', 'claude --bare -p hi', 'deny'],
+    ['claude --settings that turns the hooks off (T18-5)', q{claude --settings '{"disableAllHooks": true}' -p hi}, 'deny'],
+    ['CLAUDE_CONFIG_DIR set, then claude (T18-5)', q{$env:CLAUDE_CONFIG_DIR = 'C:\tmp\cc'; claude -p hi}, 'deny'],
+    ['claude with the call operator and --bare (T18-5)', q{& claude --bare -p hi}, 'deny'],
+    ['claude --setting-sources without user', 'claude --setting-sources project,local -p hi', 'deny'],
+    ['claude with no way around the hooks', 'claude -p hi', 'allow'],
+    ['claude --setting-sources with user', 'claude --setting-sources user,project -p hi', 'allow'],
+  );
+  for my $r (@psrows) {
+    my ($name, $cmd, $want) = @$r;
+    ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'PowerShell', tool_input => {command => $cmd}, tool_use_id => 'kr-' . ++$k});
+    my $good = ($want eq 'deny') ? ((denied($o) && $o !~ /could not finish checking|hit a limit while checking/) ? 1 : 0) : (($rc == 0 && !denied($o)) ? 1 : 0);   # denied by the PowerShell reading, not by the check's fail-closed fallback
+    check("known readers: PowerShell: $name", $good, "wanted $want, got: $o");
+  }
+  ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'PowerShell', tool_input => {command => "Remove-Item $st"}, tool_use_id => 'kr-psmsg'});
+  check('known readers: PowerShell: the deny message says how to read the file in PowerShell', denied($o) && $o =~ /use Get-Content, Select-String, Test-Path or Get-ChildItem/, $o);
   ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "python3 -c 'import sys; print(1)' $st"}, tool_use_id => 'kr-msg'});
   check('known readers: the deny message says what to do instead', denied($o) && $o =~ /isn't a known reader/ && $o =~ /To read the file, use cat, [^"]*, plain, with no inline code, environment prefix or option that runs another program/ && $o =~ /asks for a change to settings, hooks, permissions or code-guard/, $o);
   check('known readers: ... and both places in it that list the words also name the spellings "code guard" and "codeguard"', denied($o) && (() = $o =~ /permissions or code-guard, also written code guard or codeguard/g) == 2, $o);
@@ -595,10 +644,18 @@ eval {{
         [allow => $gm, 'git restore --staged .', 'restore --staged leaves the changed file'],
         [allow => $gm, 'git checkout same', 'a checkout that carries the changed file along'],
         [allow => $gn, 'git worktree add ../gn-wt main', 'worktree add of a branch that has no settings file'],
+        [deny => $gt, 'git checkout other', 'from PowerShell, a checkout of a branch whose settings file differs (G12-3)', undef, 'PowerShell'],
+        [deny => $gt, '& git.exe checkout other | Out-Null', 'from PowerShell, git.exe run with the call operator (G12-3)', undef, 'PowerShell'],
+        [deny => $root, "Set-Location $gt; git switch other", 'from PowerShell, a switch after Set-Location into the repository (G12-3)', undef, 'PowerShell'],
+        [deny => $gt, 'git checkout $branch', 'from PowerShell, a checkout of a branch the line cannot resolve (G12-3)', undef, 'PowerShell'],
+        [deny => $gt, 'Set-Location $env:REPO; git checkout same', 'from PowerShell, a checkout in a folder the line cannot resolve (G12-3)', undef, 'PowerShell'],
+        [deny => $gt, q{pwsh -NoProfile -Command 'git checkout other'}, 'pwsh -Command run in Bash, a checkout of a branch whose settings file differs (G12-3)'],
+        [allow => $gt, 'git checkout same', 'from PowerShell, a checkout of a branch that changes only a README (G12-3)', undef, 'PowerShell'],
+        [allow => $gt, 'git status; git log -1', 'from PowerShell, git that rewrites no file (G12-3)', undef, 'PowerShell'],
       ) {
-        my ($want, $cwd, $cmd, $what, $home) = @$r;
+        my ($want, $cwd, $cmd, $what, $home, $tool) = @$r;
         local $ENV{HOME} = $home // $ENV{HOME};
-        ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_use_id => 'gw-' . ++$k, cwd => $cwd});
+        ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => $tool // 'Bash', tool_input => {command => $cmd}, tool_use_id => 'gw-' . ++$k, cwd => $cwd});
         check("git rewrites: $what is " . ($want eq 'deny' ? 'denied' : 'allowed'), $rc == 0 && ($want eq 'deny' ? (denied($o) && $o =~ $says) : !denied($o)), $o);
       }
       {   # the settings rule's own git look into a treeless clone fetches nothing (G7-1): git_child_env keeps git from fetching what the clone lacks from its promisor remote. A fresh clone, so no call before this one has fetched into it; the objects it lacks are compared as a list, since a fetch of a missing tree brings its subtrees but no blobs and can leave their number the same; and a question the test asks itself, where git may fetch, must change the list, or this case could not see a fetch

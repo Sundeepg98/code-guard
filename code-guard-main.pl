@@ -1522,7 +1522,7 @@ sub config_gate {
   }
   if ($opaque) {
     return {deny => 'this ' . ($in->{tool_name} // 'call') . " runs code the guard can't inspect, or isn't a known reader (" . clip($who // 'command', 60) . "), and it names $why (" . clip($what, 300) . '), so it is treated as a change. That can switch off or alter the hooks that enforce the ' . root_show() . ' rules, so code-guard allows it only when the '
-      . "user's latest message asks for a change to settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt To read the file, use cat, head, tail, grep, rg, jq, wc, sed -n, awk, sort, ls, tree, stat, diff or sha256sum, plain, with no inline code, environment prefix or option that runs another program (for sed and awk, a script that only prints or selects). $how", why => "config-guard: $detail"};
+      . "user's latest message asks for a change to settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt " . (($in->{tool_name} // '') eq 'PowerShell' ? 'To read the file, use Get-Content, Select-String, Test-Path or Get-ChildItem, piped only to commands that read or print (ConvertFrom-Json, Select-Object, Where-Object, Format-List and the like), with no redirect but to $null, no method that changes a file and no assignment but to a plain variable.' : 'To read the file, use cat, head, tail, grep, rg, jq, wc, sed -n, awk, sort, ls, tree, stat, diff or sha256sum, plain, with no inline code, environment prefix or option that runs another program (for sed and awk, a script that only prints or selects).') . " $how", why => "config-guard: $detail"};
   }
   my $risk = $why =~ /code-guard reads/ ? 'code-guard reads that file to tell which messages the user typed, which agent holds an approval and whether a workflow still runs, and a change to it could make the guard misread them (reading it is fine: cat, grep, jq, python3 and the like)'
                                        : 'That can switch off or alter the hooks that enforce the ' . root_show() . ' rules';
@@ -1722,7 +1722,7 @@ sub cfg_paren_end {   # index of the ) that closes the ( at $pos, skipping quote
   return @b;
 }
 sub cfg_lex {   # a small sh lexer for the settings check: simple commands with their words (quotes removed), redirection targets and heredoc bodies. A command substitution stays in its word as written; its body is lexed as commands whose {outer} is the command it sits in. Only space, tab and newline separate words (as in zsh).
-  my ($s, $depth) = @_; $s //= ''; $depth //= 0; my $n = length $s; my $i = 0; my @cmds; my $new = sub { return +{w => [], r => [], here => '', in => [], rw => [], hs => '', subs => [], ub => [], gl => {}} }; my $cur = $new->(); my ($hb_nl, $hb_next);
+  my ($s, $depth) = @_; $s //= ''; $depth //= 0; my $n = length $s; my $i = 0; my @cmds; my $new = sub { return +{w => [], wr => [], r => [], here => '', in => [], rw => [], hs => '', subs => [], ub => [], gl => {}} }; my $cur = $new->(); my ($hb_nl, $hb_next);
   my $gid = 0;
   my $wgl = 0;   # set by word(): 1 when the word has an unquoted wildcard or brace, or anything that expands ($NAME, a substitution)
   my @stack;   # open ( ) groups: the command each process substitution sits in, or undef for a plain subshell
@@ -1831,7 +1831,7 @@ sub cfg_lex {   # a small sh lexer for the settings check: simple commands with 
       my $e = cfg_paren_end($s, $i);
       if ($e < $n && substr($s, $e, 1) eq ')' && $e - 1 > $i + 1 && substr($s, $e - 1, 1) eq ')') { $take->($_) for cfg_body_subs(substr($s, $i + 2, $e - $i - 3)); $i = $e + 1; next }
     }
-    if ($c =~ /[&|()]/ && @{$cur->{w}} && $cur->{w}[0] eq '[[' && !grep { $_ eq ']]' } @{$cur->{w}}) { my $op = ($c =~ /[&|]/ && substr($s, $i + 1, 1) eq $c) ? $c x 2 : $c; push @{$cur->{w}}, $op; $i += length $op; next }   # inside [[ ]]: && || ( ) are test operators, not command separators
+    if ($c =~ /[&|()]/ && @{$cur->{w}} && $cur->{w}[0] eq '[[' && !grep { $_ eq ']]' } @{$cur->{w}}) { my $op = ($c =~ /[&|]/ && substr($s, $i + 1, 1) eq $c) ? $c x 2 : $c; push @{$cur->{w}}, $op; push @{$cur->{wr}}, $op; $i += length $op; next }   # inside [[ ]]: && || ( ) are test operators, not command separators
     if ($c =~ /[;&|()]/) {
       my $outer = $cur; $outer->{pipe} = 1 if $c eq '|' && substr($s, $i + 1, 1) ne '|' && ($i == 0 || substr($s, $i - 1, 1) ne '|');   # a real pipe, not ||
       $flush->();
@@ -1839,10 +1839,10 @@ sub cfg_lex {   # a small sh lexer for the settings check: simple commands with 
       elsif ($c eq ')') { pop @stack if @stack }
       $i++; next;
     }
-    my $wd = $word->(); if (!defined $wd) { $i++; next }
+    my $w0 = $i; my $wd = $word->(); if (!defined $wd) { $i++; next }
     next if $wd =~ /^\d+$/ && $i < $n && substr($s, $i, 1) =~ /[<>]/;
     $cur->{gl}{$wd} = 1 if $wgl;
-    push @{$cur->{w}}, $wd;
+    push @{$cur->{w}}, $wd; push @{$cur->{wr}}, substr($s, $w0, $i - $w0);   # wr: the word as written, quotes and all (pwsh run from the line reads it unquoted the way sh does: bash_word)
   }
   $flush->();
   return \@cmds;
@@ -3058,6 +3058,10 @@ sub cfg_opaque {   # [why, what, 'opaque', who] for each command that names a pr
         my ($itxt, $iextra) = cfg_inline($b, \@a);
         if (defined $itxt) { $i->{inline} = $itxt; $i->{iextra} = $iextra; $i->{reader} = 0; $i->{plain} = 1; $i->{se} = 0 }
       }
+      if (!defined $i->{inline} && !$shadow{$b} && (my $fx = cfg_foreign($c, \@w))) {   # pwsh and powershell run PowerShell text, not sh: a plain read of it is a known reader; anything else is judged by its words below (cfg_ps_floor)
+        if (defined $fx->[1] && !$fx->[2] && !@envn && !$taint && ($i->{wrapper} // '') !~ /\bxargs\b/ && $cmd !~ /psmodulepath/i && ps_reads_only($fx->[1])) { $i->{reader} = 1; $i->{se} = 0 }   # xargs adds words to the text
+        else { $i->{foreign} = $fx; $i->{reader} = 0; $i->{se} = 1 if $fx->[5] }
+      }
     }
   }
   my @se = map { $_->{b} } grep { $_->{se} } @info;
@@ -3158,6 +3162,13 @@ sub cfg_opaque {   # [why, what, 'opaque', who] for each command that names a pr
     if (defined $i->{inline}) {   # the text is judged with the variables and the folder of this line; operands left after it are positional parameters
       push @hits, @{$i->{inline_hits} || []};
       for my $x (@{$i->{iextra}}) { my $n = cfg_names_word($x, $cw, \%vars, 0, !$c->{gl}{$x}); if ($n) { push @hits, [$n->[0], $n->[1], 'opaque', $b]; last } }
+    }
+    if (my $fx = $i->{foreign}) {   # PowerShell text that is not a plain read: its words, their spelling made plain, judged as paths in the folder it starts in; when the text is not known in full (read from standard input or a file, or built by the shell) the whole line is judged so
+      my ($fcw, $unk) = ($cw, 0);
+      if (defined $fx->[3]) { my $e = cfg_expand($fx->[3]); my $r = $e =~ /[\$\x60*?\[{]/ ? undef : real_path($e, $cw); if (defined $r) { $fcw = $r } else { $unk = 1 } }   # -WorkingDirectory
+      my $txt = (defined $fx->[1] && !$fx->[2] && ($i->{wrapper} // '') !~ /\bxargs\b/) ? join("\n", $fx->[1], $fx->[4] // ()) : join("\n", $cmd, grep { defined } $c->{here}, $c->{hs});
+      my $fh = cfg_ps_floor($txt, $fcw, $fx->[0], $unk);
+      if ($fh) { push @hits, [$fh->[0], $fh->[1], $fh->[2] // 'opaque', $i->{wrapper} ? "$i->{wrapper} $b" : $b]; next }
     }
     if ($i->{wrapper}) { for my $x (@{$i->{wdrop} || []}) { next if $x =~ /^[A-Za-z_]\w*\+?=/; my $n = cfg_names_word($x, $cw, \%vars, 0, !$c->{gl}{$x}); if ($n) { push @hits, [$n->[0], $n->[1], 'opaque', $i->{wrapper}]; last } } }   # an operand of the wrapper itself (script FILE cmd, env -C DIR cmd) is not an operand of the program it runs
     my $ro = ($i->{reader} || $i->{plain}) ? 1 : 0; my $ftext = 0;
@@ -3285,15 +3296,339 @@ sub mcp_config_gate {   # D2 for MCP tools (any server): a one-line string in to
   return config_gate($in, 'this call', 'a settings or guard path (code-guard could not read all of this call: it is nested more than 10 levels deep or holds more than 5000 values)', 'opaque', $tool) if $cut && canon($ti) =~ /\.claude|code-guard|settings/i;   # a limit hit denies a call that could name one, as in the Bash check
   return undef;
 }
-sub bash_config_gate {   # D2 for Bash and Monitor: writes to settings files or the code-guard folder, runs of its installer, Claude Code starts without these hooks (cfg_hits), then the known-readers pass (cfg_opaque): a command that names a protected path and is not a known reader is a change. A limit hit while checking (size, time, depth, a cap on expansions) denies a command that has a program other than a known reader and any text that could name a protected path. Indirect routes (scripts run by name, encodings, paths built at run time) are only partly seen.
-  my $in = shift; return text_config_gate($in) if ($in->{tool_name} // '') eq 'PowerShell';
+# ---------- PowerShell: the PowerShell tool, and pwsh or powershell run from a shell line (W6, review F24) ----------
+# PowerShell text is not sh. A plain read passes (ps_reads_only); any other text is judged by its words once their spelling is made plain (cfg_ps_floor). Not seen: profiles, modules and
+# scripts PowerShell runs by name, encodings other than base64, and paths built at run time in other ways (format strings, character codes, -replace and the like).
+my %PS_READER = map { $_ => 1 } qw(get-content gc cat type select-string sls test-path get-item gi get-childitem gci ls dir resolve-path rvpa convert-path cvpa split-path join-path
+  get-filehash format-hex fhx get-acl get-itemproperty gp get-itempropertyvalue gpv import-csv ipcsv import-powershelldatafile test-json convertfrom-json convertto-json convertfrom-csv
+  convertto-csv convertfrom-stringdata select-object select where-object where ? foreach-object foreach % sort-object sort group-object group measure-object measure compare-object diff
+  get-unique gu out-string out-null out-host oh format-list fl format-table ft format-wide fw write-output echo write-host write-verbose write-warning write-debug write-information
+  get-location gl pwd set-location sl cd chdir push-location pushd pop-location popd get-date get-member gm start-sleep sleep jq);   # commands that only read or print, in lower case (on Linux and macOS sort, diff, cat, ls and the like are the system's own programs, which read too; sort is held to no -o)
+my %PS_PURE = map { $_ => 1 } qw(tostring trim trimstart trimend tolower toupper tolowerinvariant toupperinvariant split substring contains containskey containsvalue startswith endswith
+  indexof indexofany lastindexof padleft padright equals gettype gethashcode compareto normalize toarray tochararray getbytes getstring tobase64string frombase64string readtoend readline
+  read peek close dispose isnullorempty isnullorwhitespace exists getfiles getdirectories getfilesystementries enumeratefiles enumeratedirectories getfilename getdirectoryname getextension
+  getfullpath getfilenamewithoutextension combine join format concat getfolderpath getenvironmentvariable getenvironmentvariables readalltext readalllines readallbytes readlines openread
+  opentext getattributes getlastwritetime getcreationtime match matches ismatch escape unescape getenumerator getvalue item);   # methods that only read or compute (Replace is not one: FileInfo.Replace writes)
+my %PS_CTRL = map { $_ => 1 } qw(if elseif else while do until foreach try catch finally return break continue exit throw);
+my %PS_CAST = map { $_ => 1 } qw(int int16 int32 int64 long uint16 uint32 uint64 short ushort byte sbyte char bool boolean string double float single decimal datetime datetimeoffset timespan
+  guid version regex xml array hashtable ordered pscustomobject psobject object void uri io.fileinfo io.directoryinfo);   # types a value may be converted to: none opens a file when it is made from a string
+my @PS_SETVAR = qw(outvariable errorvariable warningvariable informationvariable pipelinevariable);   # common parameters that set a variable
+sub ps_reads_only {   # 1 when PowerShell text only reads: every command a known reader, no redirect but to $null, no method call but a pure one, no assignment but to a plain variable, no & or dot-sourcing, no script built from text; 0 for anything else, and for anything this reader does not know
+  my $s = shift; return 0 unless defined $s && !ref $s && length $s && length($s) <= 65_536 && $s !~ /[^\t\n\r\f\x20-\x7e]/ && $s !~ /--%|#\s*requires\b/i;
+  return eval { ps_ro_scan($s); 1 } ? 1 : 0;
+}
+sub ps_ro_scan {   # dies at the first thing that is not a plain read
+  my $s = shift; my $len = length $s; pos($s) = 0; my $nest = 0;
+  my $no = sub { die "not a plain read\n" };
+  my ($scan, $dq, $post);
+  my $var = sub {   # a variable at pos: its text, or undef
+    return $1 if $s =~ /\G(\$\{(?:[^}\x60]|\x60.)*\})/gcs;
+    return $1 if $s =~ /\G(\$(?:[A-Za-z_]\w*:)?\w+)/gc;
+    return $1 if $s =~ /\G(\$[\$^?])/gc;
+    return undef;
+  };
+  my $type = sub {   # a type literal at [: its name in lower case, without System. and blanks
+    $s =~ /\G\[((?:[^\[\]\r\n]|\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\])*)\]/gc or $no->();
+    my $t = $1; $no->() unless $t =~ /\A[\w.,\x60 \[\]]+\z/ && $t !~ /scriptblock/i;
+    (my $n = lc $t) =~ s/[\s\x60]+//g; $n =~ s/\Asystem\.//; return $n;
+  };
+  my $sq = sub { $s =~ /\G(?:[^']|'')*'/gc or $no->() };   # after the opening quote of '...'
+  $dq = sub {   # after the opening quote of "..." ($here: of a here-string): a $( ) in it is code
+    my $here = shift;
+    while (1) {
+      $no->() if pos($s) >= $len;
+      if ($here) { return if $s =~ /\G\r?\n"\@/gc }
+      else { next if $s =~ /\G""/gc; return if $s =~ /\G"/gc }
+      next if $s =~ /\G\x60./gcs;
+      if ($s =~ /\G\$\(/gc) { $scan->(')'); next }
+      $s =~ /\G(?:[^"\x60\$\r\n]+|.)/gcs;
+    }
+  };
+  $post = sub {   # members and indexes glued to a value, where a method call must be a pure one: 'call' or 'index' when it stopped after the ( or [ that opens one
+    while (1) {
+      return '' if substr($s, pos($s), 2) eq '..';
+      if ($s =~ /\G(?:\.|::|\?\.)/gc) {
+        $s =~ /\G([A-Za-z_]\w*)/gc or $no->();   # a member named by a string, a variable or an expression
+        my ($m, $p) = (lc $1, pos($s));
+        $s =~ /\G\[[\w.,\[\] ]*\]/gc;   # .Method[T](...)
+        if ($s =~ /\G\(/gc) { $no->() unless $PS_PURE{$m}; return 'call' }
+        pos($s) = $p; next;
+      }
+      return 'index' if $s =~ /\G\??\[/gc;
+      return '';
+    }
+  };
+  $scan = sub {   # statements up to $close (the ) of a $( ) in a string), or to the end of the text
+    my $close = shift; $no->() if ++$nest > 40;
+    my @st = ({close => $close, kind => 'top', mode => 'stmt'}); my $f = $st[0];
+    my $open = sub { my ($kind, $cl, $mode, $ret) = @_; $no->() if @st > 60; push @st, {close => $cl, kind => $kind, mode => $mode, ret => $ret}; $f = $st[-1] };
+    my $after = sub {   # a value ended: what is glued to it is read now
+      my $r = shift; $f->{mode} = $r; my $pf = $post->();
+      $open->($pf, $pf eq 'call' ? ')' : ']', 'expr', $r) if $pf;
+    };
+    while (1) {
+      if (pos($s) >= $len) { $no->() if @st > 1 || defined $close; $nest--; return }
+      next if $s =~ /\G(?:[ \t\f]+|\x60\r?\n|\r(?!\n))/gc;
+      if ($s =~ /\G<#/gc) { $s =~ /\G.*?#>/gcs or $no->(); next }
+      if (substr($s, pos($s), 1) eq '#') { $no->() if pos($s) && substr($s, pos($s) - 1, 1) !~ /[\s;{(|]/; $s =~ /\G[^\n]*/gc; next }   # a comment; a # glued to a word is not read here
+      my $m = $f->{mode};
+      if ($s =~ /\G(\r?\n|;)/gc) {
+        if ($f->{kind} eq 'hash') { $f->{mode} = 'key' }
+        elsif ($m eq 'pipe') { $no->() if $1 eq ';' }
+        else { $f->{mode} = 'stmt'; $f->{cmd} = undef }
+        next;
+      }
+      if ($s =~ /\G([)}\]])/gc) {
+        my $c = $1;
+        if (@st == 1) { $no->() unless defined $close && $c eq $close; $nest--; return }
+        $no->() unless $c eq $f->{close} && $m ne 'pipe';
+        my $ret = $f->{ret}; pop @st; $f = $st[-1];
+        if ($ret eq 'expr' || $ret eq 'arg') { $after->($ret) } else { $f->{mode} = $ret }
+        next;
+      }
+      if ($m eq 'ctrl') {   # after if, while, foreach, else, try, catch, do: its ( ), its { }, catch's types
+        if ($s =~ /\G\(/gc) { $open->('paren', ')', 'stmt', 'ctrl'); next }
+        if ($s =~ /\G\{/gc) { $open->('block', '}', 'stmt', 'stmt'); next }
+        if (substr($s, pos($s), 1) eq '[') { $type->(); next }
+        next if $s =~ /\G,/gc;
+        $no->();
+      }
+      if ($m eq 'key') {   # a key of a hashtable
+        if ($s =~ /\G(?:[A-Za-z_][\w-]*|\d+)/gc) { $f->{mode} = 'kv'; next }
+        if ($s =~ /\G'/gc) { $sq->(); $f->{mode} = 'kv'; next }
+        if ($s =~ /\G"/gc) { $dq->(0); $f->{mode} = 'kv'; next }
+        $no->();
+      }
+      if ($m eq 'kv') { $s =~ /\G=/gc or $no->(); $f->{mode} = 'stmt'; next }
+      if ($m eq 'arg' || $m eq 'expr') {   # the end of a pipeline element, or a redirect
+        if ($s =~ /\G(?:&&|\|\|)/gc) { $f->{mode} = 'stmt'; $f->{cmd} = undef; next }
+        if ($s =~ /\G\|/gc) { $f->{mode} = 'pipe'; $f->{cmd} = undef; next }
+        if ($s =~ /\G[*1-6]?>>?/gc) { next if $s =~ /\G&[1-6]/gc; $s =~ /\G[ \t]*/gc; $s =~ /\G\$null(?=[\s;|)}&]|\z)/gci or $no->(); next }   # only to $null, or one stream into another
+        $no->() if $s =~ /\G[<&]/;
+      }
+      if ($m eq 'stmt' || $m eq 'pipe') {
+        if ($s =~ /\G((?:[A-Za-z_?%]|\x60[^\r\n])(?:[\w.\\:?%-]|\x60[^\r\n])*)/gc) {   # a command name or a keyword
+          my $tok = $1; $no->() unless pos($s) >= $len || substr($s, pos($s), 1) =~ /[\s;|)}({]/;
+          (my $nm = lc $tok) =~ s/\x60//g; $nm =~ s/\Amicrosoft\.powershell\.(?:management|utility|core|security)\\//; $nm = 'jq' if $nm eq 'jq.exe';
+          if ($m eq 'stmt' && $PS_CTRL{$nm}) { $f->{mode} = $nm =~ /\A(?:return|throw|exit|break|continue)\z/ ? 'stmt' : 'ctrl'; next }
+          $no->() unless $PS_READER{$nm};
+          $f->{cmd} = ($nm eq '%' || $nm eq 'foreach') ? 'foreach-object' : $nm; $f->{mode} = 'arg'; next;
+        }
+        $no->() if $m eq 'pipe';   # after a pipe, only a command
+        if (substr($s, pos($s), 1) eq '$' && substr($s, pos($s) + 1, 1) ne '(') {   # a variable that starts a statement: an assignment only to a plain variable
+          my $v = $var->() // $no->();
+          if ($s =~ /\G[ \t]*(?:[-+*\/%]|\?\?)?=(?!=)/gc) { $no->() unless $v =~ /\A\$[A-Za-z_]\w*\z/ && lc($v) ne '$psdefaultparametervalues'; next }
+          $after->('expr'); next;
+        }
+      }
+      my $vr = $m eq 'arg' ? 'arg' : 'expr';   # a value: in a statement, an expression or a command's arguments
+      my $strict = ($m eq 'arg' && defined $f->{cmd} && ($f->{cmd} eq 'foreach-object' || $f->{cmd} eq 'sort')) ? $f->{cmd} : '';
+      if ($s =~ /\G\{/gc) { $no->() if $strict eq 'sort'; $open->('block', '}', 'stmt', $vr); next }
+      if ($strict eq 'foreach-object') {   # ForEach-Object takes only script blocks here: a name given to it would call that method of each item
+        ($s =~ /\G-([A-Za-z]\w*)(?=[\s;|)}]|\z)/gc && $1 =~ /\A[bpe]/i) or $no->(); next;
+      }
+      if ($s =~ /\G[\$\@]\(/gc) { $no->() if $strict; $open->('sub', ')', 'stmt', $vr); next }
+      if ($s =~ /\G\(/gc) { $no->() if $strict; $open->('paren', ')', 'stmt', $vr); next }
+      if ($s =~ /\G\@\{/gc) { $no->() if $strict; $open->('hash', '}', 'key', $vr); next }
+      if ($s =~ /\G\@'[ \t]*\r?\n/gc) { $no->() if $strict; $s =~ /\G.*?\r?\n'\@/gcs or $no->(); $after->($vr); next }
+      if ($s =~ /\G\@"[ \t]*\r?\n/gc) { $no->() if $strict; $dq->(1); $after->($vr); next }
+      $no->() if substr($s, pos($s), 1) eq '@';   # splatting
+      if ($s =~ /\G(['"])/gc) {
+        my ($q, $p) = ($1, pos($s)); if ($q eq "'") { $sq->() } else { $dq->(0) }
+        if ($strict) { my $t = substr($s, $p, pos($s) - $p - 1); $no->() if ($q eq '"' && $t =~ /[\$\x60]/) || $t =~ /\A-(?:-|[a-z]*o)/i }   # sort -o writes a file
+        $after->($vr); next;
+      }
+      if (substr($s, pos($s), 1) eq '$') { $no->() if $strict; $var->() // $no->(); $after->($vr); next }
+      if (substr($s, pos($s), 1) eq '[') {   # a type: a conversion only to a type that opens nothing; static members are read as above
+        $no->() if $strict; my $n = $type->();
+        if (substr($s, pos($s), 2) ne '::') { (my $b = $n) =~ s/(?:\[\])+\z//; $no->() unless $PS_CAST{$b} }
+        $after->($vr); next;
+      }
+      if ($m eq 'arg') {
+        if ($s =~ /\G-([A-Za-z_?][\w-]*)(:?)/gc) {   # a parameter
+          my ($pn, $col) = (lc $1, $2);
+          $no->() if $pn =~ /\A[oewip]v\z/ || (length($pn) >= 3 && grep { index($_, $pn) == 0 } @PS_SETVAR) || $pn =~ /\A(?:out|error|warning|information|pipeline)v/;   # these set a variable
+          $no->() if $strict eq 'sort' && $pn =~ /\A(?:-|[a-z]*o)/;
+          $no->() unless $col || pos($s) >= $len || substr($s, pos($s), 1) =~ /[\s;|)},]/;
+          next;
+        }
+        if ($s =~ /\G((?:[^\s'"\$\@{}();|&<>,\x60]|\x60[^\r\n])(?:[^\s'"\${}();|&<>,\x60]|\x60[^\r\n])*)/gc) {   # a plain word
+          $no->() if $strict eq 'sort' && $1 =~ /\A-/;
+          $no->() if pos($s) < $len && substr($s, pos($s), 1) eq '(';   # x.Method( glued to a word
+          next;
+        }
+        next if $s =~ /\G,/gc;
+        $no->();
+      }
+      if ($s =~ /\G(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?:[kmgtp]b)?[ld]?(?!\w)/gci) { $after->('expr'); next }
+      $no->() if $s =~ /\G(?:\+\+|--|[-+*\/%]?=|\?\?=)/;   # an increment or an assignment (one to a plain variable at the start of a statement was read above)
+      if ($s =~ /\G-[A-Za-z]+/gc || $s =~ /\G(?:\.\.|\?\?|[-+*\/%!,?:])/gc) { $f->{mode} = 'expr'; next }   # an operator
+      if ($m eq 'expr' && $s =~ /\Gin(?![\w-])/gc) { next }   # foreach ($x in ...)
+      $no->();
+    }
+  };
+  my $ok = eval { $scan->(undef); 1 }; my $err = $@; undef $scan; undef $dq; undef $post;
+  die $err unless $ok;
+}
+sub bash_word {   # a shell word as written, unquoted the way sh does it: [its text, 1 when the shell puts something in it that is not written there]. $( ), backticks and $NAME are kept as written; ~ and $HOME are the home folder
+  my $s = shift // ''; $s =~ s/\A(?:[ \t]|\\\n)+//; my ($o, $dy, $i, $n) = ('', 0, 0, length $s);
+  my $sub = sub { my $j = shift; my $e = substr($s, $j, 1) eq '$' ? cfg_paren_end($s, $j + 1) : cfg_bt_end($s, $j); $e = $n - 1 if $e >= $n; $o .= substr($s, $j, $e - $j + 1); $dy = 1; return $e + 1 };
+  my $dol = sub { my $j = shift; $dy = 1 unless substr($s, $j) =~ /\A\$(?:HOME\b|\{HOME\})/ };
+  while ($i < $n) {
+    my $c = substr($s, $i, 1);
+    if ($c eq '\\') { my $d = substr($s, $i + 1, 1); $o .= $d unless $d eq "\n"; $i += 2; next }
+    if ($c eq "'") { my $j = index($s, "'", $i + 1); $j = $n if $j < 0; $o .= substr($s, $i + 1, $j - $i - 1); $i = $j + 1; next }
+    if ($c eq '$' && substr($s, $i + 1, 1) eq "'") { my $j = $i + 2; while ($j < $n && substr($s, $j, 1) ne "'") { $j += substr($s, $j, 1) eq '\\' ? 2 : 1 } $j = $n if $j > $n; $o .= ansi_c(substr($s, $i + 2, $j - $i - 2)); $i = $j + 1; next }
+    if ($c eq '"') {
+      my $j = $i + 1;
+      while ($j < $n && substr($s, $j, 1) ne '"') {
+        my $d = substr($s, $j, 1);
+        if ($d eq '\\') { my $e = substr($s, $j + 1, 1); $o .= $e =~ /[\$\x60"\\]/ ? $e : $e eq "\n" ? '' : "\\$e"; $j += 2; next }   # in double quotes a backslash stays, but before $ backtick " \ and a new line
+        if (($d eq '$' && substr($s, $j + 1, 1) eq '(') || $d eq "\x60") { $j = $sub->($j); next }
+        $dol->($j) if $d eq '$' && substr($s, $j + 1, 1) =~ /[\w{@*#?!\$-]/;
+        $o .= $d; $j++;
+      }
+      $i = $j + 1; next;
+    }
+    if (($c eq '$' && substr($s, $i + 1, 1) eq '(') || $c eq "\x60") { $i = $sub->($i); next }
+    $dol->($i) if $c eq '$' && substr($s, $i + 1, 1) =~ /[\w{@*#?!\$-]/;
+    $dy = 1 if $c =~ /[*?\[{]/;   # a pattern or a brace list: sh puts other words in its place
+    $o .= $c; $i++;
+  }
+  return [$o, $dy];
+}
+sub cfg_foreign {   # pwsh or powershell run from a shell line: [kind ('ps'), the text it runs (undef when it reads it from standard input or a file), 1 when that text is not known in full or more than it may run, the folder it is told to start in, operands handed to the text, 1 when it reads commands from standard input]
+  my ($c, $w) = @_; return undef unless @$w;
+  (my $p0 = $w->[0]) =~ tr{\\}{/}; (my $b = lc basename1($p0)) =~ s/\.(?:exe|com|bat|cmd)\z//;
+  return undef unless $b =~ /\A(?:pwsh(?:-preview)?|powershell)\z/;
+  my ($cw0, $cwr) = ($c->{w} || [], $c->{wr} || []); my $off = @$cw0 - @$w;
+  my $al = ($off >= 0 && @$cwr == @$cw0) ? 1 : 0;   # the words as written line up with the words given (a wrapper in front was peeled off): read them unquoted the way sh does (bash_word)
+  if ($al) { for my $k (1 .. $#$w) { if (($cw0->[$off + $k] // "\0") ne $w->[$k]) { $al = 0; last } } }
+  my (@t, @dy);
+  for my $k (1 .. $#$w) { my $bw = $al ? bash_word($cwr->[$off + $k]) : [$w->[$k], 1]; push @t, $bw->[0]; push @dy, $bw->[1] }
+  my $any = sub { my $from = shift; return (grep { $_ } @dy[$from .. $#dy]) ? 1 : 0 };
+  my ($win, $wd, $odd) = ($b eq 'powershell' ? 1 : 0, undef, 0);
+  for (my $k = 0; $k < @t; $k++) {
+    my $x = $t[$k];
+    return ['ps', undef, 1, $wd, undef, 1] if $x eq '-';
+    if ($x !~ ($win ? qr{\A[-/]} : qr{\A-})) { return $win ? ['ps', join(' ', @t[$k .. $#t]), $odd || $any->($k), $wd, undef, $odd] : ['ps', undef, 1, $wd, undef, 0] }   # the first plain word: Windows PowerShell runs it and the rest as a command, pwsh a script file
+    (my $o = lc $x) =~ s{\A(?:--?|/)}{}; my $att = $o =~ s/:.*\z//s;
+    if ($o =~ /\A(?:c|co|com|comm|comma|comman|command)\z/) { my @r = @t[$k + 1 .. $#t]; return ['ps', undef, 1, $wd, undef, 1] if !@r || (@r == 1 && $r[0] eq '-'); return ['ps', join(' ', @r), $odd || $any->($k + 1), $wd, undef, $odd] }
+    if ($o =~ /\A(?:cwa|commandwithargs)\z/) { return ['ps', $t[$k + 1], ($odd || !defined $t[$k + 1] || $any->($k + 1)) ? 1 : 0, $wd, join(' ', @t[$k + 2 .. $#t]), $odd] }   # the operands after the text are handed to it
+    if ($o =~ /\A(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc\w*)\z/) { my $d = $dy[$k + 1] ? undef : ps_decode($t[$k + 1]); return ['ps', $d, (defined $d ? $odd : 1), $wd, undef, $odd] }
+    return ['ps', undef, 1, $wd, undef, ($t[$k + 1] // '') eq '-' ? 1 : 0] if $o =~ /\A(?:f|fi|fil|file)\z/;
+    if ($o =~ /\A(?:wd|wo\w*)\z/) { if ($att) { ($wd = $x) =~ s/\A[^:]*://s } else { $wd = $t[$k + 1]; $k++ } next }
+    if ($o =~ /\A(?:v|ve\w*|ex|ep|exe\w*|inp|if|inputf\w*|o|of|ou\w*|w|wi\w*|config\w*|cu\w*|settings\w*|ps\w*|ea|encodeda\w*)\z/) { $odd = 1 unless $o =~ /\A(?:ex|ep|exe\w*|inp|if|inputf\w*|o|of|ou\w*|w|wi\w*)\z/; $k++ unless $att; next }   # an option that takes a value
+    $odd = 1 unless $o =~ /\A(?:nop\w*|noni\w*|nol\w*|sta|mta)\z/;   # any other option (a login shell, no exit, a server mode, a version) can run more than the text
+  }
+  return ['ps', undef, 1, $wd, undef, 1];   # no command: it reads one from standard input
+}
+sub ps_b64_texts {   # the readable texts a base64 string decodes to: as UTF-16LE (what -EncodedCommand takes) and as plain bytes
+  my $b = shift; require MIME::Base64; my $raw = MIME::Base64::decode_base64($b); my @o;
+  return () unless length $raw;
+  if (length($raw) % 2 == 0) { my $u = join('', map { chr } unpack('v*', $raw)); push @o, $u if $u =~ /\A[\t\n\r\x20-\x7e]+\z/ }
+  push @o, $raw if $raw =~ /\A[\t\n\r\x20-\x7e]+\z/;
+  return @o;
+}
+sub cfg_ps_link {   # the word of PowerShell or cmd text (its spelling made plain) that makes a link: mklink, fsutil hardlink, ln, Sysinternals junction, New-Item -ItemType or -Type with a link type (New-Item takes the first type its value starts, and a wildcard), the .NET calls; undef when there is none
+  my $n = shift;
+  return $1 if $n =~ /(?<![\w.\$-])(mklink|linkd|junction(?:64)?|g?ln)(?:\.exe)?(?![\w.-])/i;
+  return $1 if $n =~ /(?<![\w-])(symboliclink|symlink|hardlink)(?![\w-])/i;
+  return $1 if $n =~ /(create(?:as)?symboliclink|createhardlink)/i;
+  while ($n =~ /(?<![\w-])(-(?:it|ty)\w*)\s+['"]?([^\s'";|)}]*)/gi) {
+    my ($p0, $v0) = ($1, $2); my ($p, $v) = (lc $p0, lc $v0); next unless length $v && (index('-itemtype', $p) == 0 || index('-type', $p) == 0);
+    return "$p0 $v0" if $v =~ /[*?\[\$]/ || grep { index($_, $v) == 0 } qw(symboliclink junction hardlink);
+  }
+  return undef;
+}
+sub cfg_ps_floor {   # PowerShell (or cmd) text that is not a plain read: [why, what, verb] when, its spelling made plain, it makes a link to or in a .claude folder or a settings file, turns the hooks off, has a word that names a protected path, names a .claude folder, mentions .claude together with settings or code-guard, or runs in a protected folder. Backtick escapes, backslashes, the home folder's variables and pieces joined with + are undone, a plain variable set from text takes its value, and a base64 string in it is read as text too. Letter case is ignored. $unk: the folder it starts in is not known
+  my ($t, $cw, $kind, $unk) = @_; return undef unless defined $t && length $t; $kind //= 'ps';
+  if (defined $cw && cg_os() eq 'windows') { $cw =~ tr{\\}{/}; $cw =~ s{\A([A-Za-z]):(?=/|\z)}{'/' . lc $1}e }   # C:\x as Git Bash writes it
+  my $n = $t; $n =~ tr/\0//d;
+  { my @dec; while ($n =~ /(?<![A-Za-z0-9+\/=])([A-Za-z0-9+\/]{12,}={0,2})(?![A-Za-z0-9+\/=])/g) { my $b = $1; next if length($b) % 4; push @dec, ps_b64_texts($b); last if @dec > 20 } $n .= "\n" . join("\n", @dec) if @dec }   # an encoded command, or a path decoded as it runs
+  $n =~ s/\x60\r?\n/ /g; $n =~ s/\x60(.)/$1/gs;   # the escape character
+  $n =~ s/\^(.)/$1/gs if $kind eq 'cmd';
+  $n =~ tr{\\}{/};
+  $n =~ s{\$\{env:(?:USERPROFILE|HOME)\}|\$env:(?:USERPROFILE|HOME)\b|\$\{HOME\}|\$HOME\b|\$\{?env:HOMEDRIVE\}?\$\{?env:HOMEPATH\}?|%(?:USERPROFILE|HOME)%|%HOMEDRIVE%%HOMEPATH%}{\$HOME}gi;
+  $n =~ s/(?<=\s)(-[A-Za-z]\w*):(?=\S)/$1 /g;   # -Path:value
+  for my $round (1 .. 6) {   # pieces joined with + become one, and a plain variable set from text takes its value
+    my $was = $n;
+    $n =~ s/(['"])([^'"\r\n]*)\1\s*\+\s*(['"])([^'"\r\n]*)\3/$1$2$4$1/g;
+    $n =~ s/(\$[A-Za-z_]\w*)\s*\+\s*(['"])([^'"\r\n]*)\2/"$1$3"/g;
+    $n =~ s/(['"])([^'"\r\n]*)\1\s*\+\s*(\$[A-Za-z_]\w*)/"$2$3"/g;
+    my %v; while ($n =~ /\$([A-Za-z_]\w*)\s*=\s*(['"])([^'"\r\n]{1,400})\2/g) { $v{lc $1} = $3 unless lc($1) eq 'home' }
+    for my $k (sort keys %v) { my $val = $v{$k}; $n =~ s/\$(?:\Q$k\E\b|\{\Q$k\E\})(?!\s*=)/$val/gi }
+    last if $n eq $was;
+  }
+  $n =~ s{(?<![\w.])([A-Za-z]):/}{'/' . lc($1) . '/'}ge if cg_os() eq 'windows';   # D:/x as Git Bash writes it
+  return ['Claude Code settings or the code-guard files', "command text $1", 'change'] if $n =~ /(disableAllHooks|allowManagedHooksOnly|CLAUDE_CONFIG_DIR)/i;
+  return ['Claude Code settings or the code-guard files', "command text $1 set", 'change'] if $n =~ $CFG_HFSET;   # Claude Code's own variables that start it without these hooks or change how they run, being set (reading one is fine) (G18)
+  for my $v (cfg_unescape_views($t)) { return ['Claude Code settings or the code-guard files', "command text $1 (written with escapes)", 'change'] if $v =~ /(disableAllHooks|allowManagedHooksOnly)/i }   # the key spelled with JSON or PowerShell escapes (G18-1)
+  return ['Claude Code settings or the code-guard files', "command text claude $1", 'change'] if $n =~ /\bclaude\b/i && $n =~ /(?<![\w-])(--bare|--safe-mode|--settings)(?![\w-])/i;   # any letter case: Windows finds claude.exe as Claude
+  return ['Claude Code settings or the code-guard files', 'command text claude --setting-sources without user', 'change'] if $n =~ /\bclaude\b/i && $n =~ /(?<![\w-])--setting-sources(?:=|\s+)(?!['"]?[^\s'"]*\buser\b)/i;   # the user settings, which hold these hooks, left out
+  return ['Claude Code settings or the code-guard files', "command text claude with $1 changed", 'change'] if $t =~ /(?<![\w.-])claude(?:-code)?(?:\.exe|\.cmd|\.ps1)?(?![\w.\/\\-])/i && $t =~ $CFG_HFSETALL;   # claude started in a text that sets HOME, USERPROFILE, PATH and the like for it (G18-3): $env:, a -Environment table, cmd's set
+  if (defined(my $mk = cfg_ps_link($n))) {   # a link made in a .claude folder, or whose words name one, a settings file or a managed settings location: the words don't say which is the link and which its target, so both count
+    my $cwn = $cw // ''; $cwn =~ tr{\\}{/}; my $named = $cwn =~ m{(?:\A|/)\.claude(?:/|\z)}i ? $cwn : undef;
+    pos($n) = undef;
+    while (!defined $named && $n =~ /([^\s'"\x60,;()<>|&{}]+)/g) {
+      my $x = $1; my $lx = lc $x;
+      $named = $x if $lx =~ m{/etc/claude-code(?![\w.-])} || grep { $_ eq '.claude' || $_ eq 'claudecode' || /\Asettings[\w.-]*\.json/ || /managed-settings/ } split m{/+}, $lx;
+    }
+    return ['Claude Code settings or the code-guard files', "a link ($mk) to or in a .claude folder or a settings file: " . clip($named, 200), 'change'] if defined $named;
+  }
+  local $CFG_UNKCWD = ($CFG_UNKCWD || $unk || ($n =~ /(?<![\w-])(?:set-location|sl|cd|chdir|push-location|pushd|pop-location|popd)(?![\w-])/i && $n =~ /\.cla|\$|~|\.\.|[*?]/i)) ? 1 : 0;   # the folder can change on the way
+  my $cnt = 0; pos($n) = undef;
+  while ($n =~ /([^\s'"\x60,;()<>|&{}]+)/g) {   # each word that can be a path, judged as one in the folder the command starts in
+    my $x = $1; next unless $x =~ m{[/~*?]|\.\.|\.claude|settings|code-guard|claude-?code|prompt\.json}i;
+    if (++$cnt > 3000) { return ['a settings or guard path (more words than code-guard can check)', 'command text'] if $n =~ /\.claude|code-guard|settings/i; last }
+    my $r = cfg_names_word($x, $cw, {}, 0, ($x =~ /[*?\[\$]/ ? 0 : 1)); return $r if $r;
+  }
+  return ['a .claude folder (it can hold settings files)', '.claude'] if $n =~ m{(?:\A|[\s'"\x60,;()<>|&=\[\]{}])\.claude/?(?=\z|[\s'"\x60,;()<>|&=\[\]{}])}i;
+  (my $pt = $n) =~ s/(?<![\w-])(code-guard|settings)(?=-)/$1 . 'x'/gie;   # code-guard-notes and settings-old are other names
+  return ['text that mentions .claude together with settings or code-guard', 'command text'] if cfg_text_pair($pt);
+  my $rcw = real_path($cw // '/', '/'); my $cp = defined $rcw ? (protected_target("$rcw/x") // cfg_parent($rcw)) : undef;   # run in a folder that holds settings, or in the code-guard folder: it can change them without naming them
+  return [$cp, $rcw] if $cp;
+  if ($kind eq 'ps' && $n =~ /(?<![\w.-])(?:git|gh)(?:\.exe)?(?![\w-])/i) { my $g = cfg_ps_git($n, $cw, $unk); return $g if $g }   # git that rewrites the working tree, asked of git as for Bash (review G12-3)
+  return undef;
+}
+sub cfg_ps_git {   # PowerShell text: [why, what, 'change'] for the first protected file a git (or gh) command in it would rewrite in a working tree, asked of git as for a Bash command (cfg_git_tree). Set-Location, cd, Push-Location and the like move the folder git is asked in; one the text can't resolve, Pop-Location, or git's folder set through the environment leaves it unknown, which refuses the git command
+  my ($t, $cw, $unk) = @_;
+  my $cmds = cfg_lex(ps_text($t)); my ($cur, $cunk) = ($cw // '/', $unk ? 1 : 0);
+  $cunk = 1 if $t =~ /\bGIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM)\b/i;
+  for my $c (@$cmds) {
+    my @w = grep { length } @{$c->{w}}; shift @w while @w && $w[0] =~ /\A[&.]\z/;   # the call and dot operators
+    next unless @w;
+    (my $b = lc basename1($w[0])) =~ s/\.exe\z//;
+    my @a = @w[1 .. $#w];
+    if ($b =~ /\A(?:cd|chdir|sl|set-location|pushd|push-location|popd|pop-location)\z/) {
+      my @p; for (my $i = 0; $i < @a; $i++) { my $x = $a[$i]; if ($x =~ /\A-(?:path|literalpath|lp|pspath)\z/i) { push @p, $a[++$i] if $i + 1 < @a; next } next if $x =~ /\A-/; push @p, $x }
+      my $e = (@p == 1 && $b !~ /\Apop/) ? cfg_expand($p[0]) : undef;
+      my $r = (defined $e && $e !~ /[\$\x60*?\[{]/) ? real_path($e, $cur) : undef;
+      if (defined $r && -d $r) { $cur = $r } else { $cunk = 1 }
+      next;
+    }
+    next unless $b eq 'git' || $b eq 'gh';
+    my @h = cfg_git_tree(\@a, $cur, $cunk, {}, {}, 0, $c, $b eq 'gh', 0);
+    return $h[0] if @h;
+  }
+  return undef;
+}
+sub bash_config_gate {   # D2 for Bash, Monitor and PowerShell: writes to settings files or the code-guard folder, runs of its installer, Claude Code starts without these hooks (cfg_hits), then the known-readers pass (cfg_opaque): a command that names a protected path and is not a known reader is a change. PowerShell text is not sh: a plain read passes and any other text is judged by its words (cfg_ps_floor). A limit hit while checking (size, time, depth, a cap on expansions) denies a command that has a program other than a known reader and any text that could name a protected path. Indirect routes (scripts run by name, encodings, paths built at run time) are only partly seen.
+  my $in = shift; my $ps = ($in->{tool_name} // '') eq 'PowerShell' ? 1 : 0;
   my $ti = tin($in);
   my $cmd = $ti->{command}; return undef unless defined $cmd && !ref $cmd && length $cmd;
   $cmd =~ tr/\0//d;   # a NUL byte cannot reach a program argument; dropping it keeps '~/.cla<NUL>ude/settings.json' protected and keeps Perl from warning about NUL in a path
-  if (my $rk = reg_policy_text($cmd, 0)) { return config_gate($in, "command text $rk", 'a managed settings location of Claude Code') }   # Windows' policy registry keys of Claude Code: the plain-text check the PowerShell tool gets, for reg, regedit, regini, .NET and a powershell run
+  if (my $rk = reg_policy_text($cmd, $ps)) { return config_gate($in, "command text $rk", 'a managed settings location of Claude Code') }   # Windows' policy registry keys of Claude Code: a plain-text check, for reg, regedit, regini, .NET, and the registry provider in the PowerShell tool or a powershell run
   if (length($cmd) > 262_144) { my $c2 = $cmd =~ /\.claude\/projects/i ? cfg_strip_projects($cmd) : $cmd; return config_gate($in, 'a command longer than 256 KB', 'Claude Code settings or the code-guard files (too long to check)') if grep { /\.claude\/settings|disableAllHooks|allowManagedHooksOnly|CLAUDE_CONFIG_DIR|code-guard/ || $_ =~ $CFG_HFNAME } cfg_unescape_views($c2) }
   my $cwd = $in->{cwd}; $cwd = '/' unless defined $cwd && !ref $cwd && length $cwd;
   %CFG_FLAG = (); %CFG_B = (); %CFG_LINKS = (); %PT_STATC = (); %CFG_LIVE = (); $CFG_UNKCWD = 0; $CFG_GDIRTY = 0; $CFG_GITEND = undef; $CFG_DOTS = ($cmd =~ /g_*l_*o_*b_*d_*o_*t_*s|d_*o_*t_*g_*l_*o_*b|\((?:#q)?[A-Za-z.^\/=@*+<>0-9-]*D[A-Za-z.^\/=@*+<>0-9-]*\)/i) ? 1 : 0;
+  if ($ps) {   # a plain read passes; anything else is judged by its words, their spelling made plain
+    return undef if ps_reads_only($cmd);
+    %CFG_RPC = (); cfg_budget_start();
+    my $h = eval { cfg_ps_floor($cmd, $cwd, 'ps', 0) };
+    if ($@) { note_error('PowerShell settings check failed: ' . substr($@, 0, 200)); $h = cfg_innocent($cmd) ? undef : ['a settings or guard path (code-guard could not finish checking this command)', 'unparsed command'] }   # a failure of the check treats a command that could name one as a change
+    return $h ? config_gate($in, $h->[1], $h->[0], $h->[2] // 'opaque', 'a command that is not a plain read') : undef;
+  }
   my ($h) = cfg_hits($cmd, $cwd);
   if (!$h) {
     %CFG_RPC = (); delete $CFG_FLAG{nsub};   # each pass counts the substitutions it follows on its own, so the limit of 300 holds per pass (the two passes together tripped it at 151)
@@ -3334,29 +3669,6 @@ sub reg_policy_text {   # plain text: what a command that writes Claude Code's p
   return "$w, with Policies and ClaudeCode in the text" if $n =~ /(?<![\w.-])Policies(?![\w.-])/i && $n =~ /(?<![\w.-])ClaudeCode(?![\w.-])/i;
   return "$w, a file of changes the guard can't read" if $file;
   return undef;
-}
-sub text_config_gate {   # PowerShell only: the plain-text check (the rules above read sh syntax): backslashes, $HOME, $env:USERPROFILE and Join-Path are normalized; indirect routes (variables, scripts, encodings) are not seen
-  my $in = shift; my $cmd = tin($in)->{command} // ''; return undef unless length $cmd && !ref $cmd;
-  if (my $rk = reg_policy_text($cmd, 1)) { return config_gate($in, "command text $rk", 'a managed settings location of Claude Code') }   # Windows' policy registry keys of Claude Code
-  my $hit; my $home = $ENV{HOME} // '';
-  (my $n = $cmd) =~ tr{\\}{/};
-  $n =~ s{\$env:(?:USERPROFILE|HOME)\b|\$\{env:(?:USERPROFILE|HOME)\}|\$HOME\b|\$\{HOME\}}{$home}g if length $home;
-  if ($n =~ /(\.claude\/settings[\w.-]*\.json|disableAllHooks|allowManagedHooksOnly|CLAUDE_CONFIG_DIR)/) { $hit = $1 }
-  elsif ($n =~ $CFG_HFSET) { $hit = "$1 set" }   # Claude Code's own variables that start it without these hooks or change how they run, being set (reading one is fine)
-  elsif (my ($ek) = map { /(disableAllHooks|allowManagedHooksOnly)/ ? $1 : () } cfg_unescape_views($cmd)) { $hit = "$ek (written with escapes)" }   # the key spelled with JSON or PowerShell escapes (G18-1)
-  elsif ($n =~ /\bJoin-Path\b/i && cfg_text_pair($n)) { $hit = 'a .claude path joined from parts' }
-  elsif ($cmd =~ /\bclaude\b/i && $cmd =~ /(?<![\w-])(--bare|--safe-mode|--settings)(?![\w-])/) { $hit = "claude $1" }   # any letter case: Windows finds claude.exe as Claude
-  elsif ($cmd =~ /(?<![\w.-])claude(?:-code)?(?:\.exe|\.cmd|\.ps1)?(?![\w.\/\\-])/i && $cmd =~ $CFG_HFSETALL) { $hit = "claude with $1 changed" }   # claude started in a text that sets HOME, USERPROFILE, PATH and the like for it (G18-3): $env:, a -Environment table, cmd's set
-  else {
-    (my $c2 = $cmd) =~ s{\S*/sessions/[\w.-]+/(?:out/\d+\.txt|ledger\.jsonl)}{}g;   # reading a saved output or a ledger is fine
-    for my $g (guard_dirs(), '.claude/code-guard') { if (index($c2, $g) >= 0 || index($n, $g) >= 0) { $hit = $g; last } }
-  }
-  if (!defined $hit && $n =~ /(mklink|fsutil(?:\.exe)?\s+hardlink|SymbolicLink|Symlink|Junction|HardLink|\blinkd\b|(?<![\w.\$-])g?ln(?:\.exe)?\s)/i) {   # a link (mklink, fsutil hardlink, New-Item -ItemType Junction, SymbolicLink or HardLink, .NET, ln) whose text names a .claude folder, a file named settings*.json or a managed settings location, or that is made in a .claude folder, is a change: the text doesn't say which word is the link and which its target, so both count (W4; parsed words can replace this text match)
-    (my $mk = $1) =~ s/\s+\z//; my $cw = $in->{cwd}; $cw = '' unless defined $cw && !ref $cw; $cw =~ tr{\\}{/};
-    $hit = "a link ($mk) to or in a .claude folder or a settings file" if $n =~ m{(?<![\w.-])\.claude(?![\w.-])|(?<![\w.-])settings[\w.-]*\.json|managed-settings|(?<![\w.-])ClaudeCode(?![\w.-])|/etc/claude-code(?![\w.-])}i || $cw =~ m{(?:^|/)\.claude(?:/|\z)}i;
-  }
-  return undef unless defined $hit;
-  return config_gate($in, "command text $hit", 'Claude Code settings or the code-guard files');
 }
 # ---------- shell analysis ----------
 my %PS_WEB = ('invoke-webrequest' => 'Invoke-WebRequest', iwr => 'Invoke-WebRequest', 'invoke-restmethod' => 'Invoke-RestMethod', irm => 'Invoke-RestMethod');   # PowerShell's web cmdlets and their aliases, in lower case

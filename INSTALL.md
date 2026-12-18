@@ -362,29 +362,53 @@ deep or holding more than 5000 values is read only that far, and the call is the
 input mentions .claude, code-guard or settings anywhere. Not seen: other key names, a file name
 and its folder given in separate fields, and programs the server runs from a file.
 
-PowerShell commands get a plain-text check instead of the three below. With backslashes read as
-slashes and $HOME and $env:USERPROFILE resolved, a command is refused when its text names a settings
-file in a .claude folder, disableAllHooks or allowManagedHooksOnly (also spelled with JSON or
-PowerShell escapes), CLAUDE_CONFIG_DIR, the guard folder or a .claude path joined with Join-Path, when
-it sets CLAUDE_CODE_SIMPLE, CLAUDE_CODE_SAFE_MODE, CLAUDE_CODE_SHELL_PREFIX or
-CLAUDE_CODE_GIT_BASH_PATH (reading one is fine), or when it starts `claude` (in any letter case)
-with `--bare`, `--safe-mode` or `--settings`, or with HOME, USERPROFILE, PATH, BASH_ENV,
-NODE_OPTIONS or the like set in the same text. A command that makes a link
-(mklink, fsutil hardlink, New-Item -ItemType Junction, SymbolicLink or HardLink, a .NET
-CreateSymbolicLink, ln) is refused when its text names a .claude folder, a file named
-settings*.json in any folder or a managed settings location, or when it runs in a .claude folder:
-the text doesn't say which word is the link and which its target, so both count. On Windows, Claude
-Code also reads managed settings from the registry (the Settings value under HKLM and HKCU
-SOFTWARE\Policies\ClaudeCode), and a command that writes there is refused as a change to a managed
-settings location. The writers: reg add, delete, copy, restore and load; .NET's
+On Windows, Claude Code also reads managed settings from the registry (the Settings value under HKLM
+and HKCU SOFTWARE\Policies\ClaudeCode), and a command that writes there is refused as a change to a
+managed settings location. The writers: reg add, delete, copy, restore and load; .NET's
 Microsoft.Win32.Registry, Python's winreg, WMI's StdRegProv and the Group Policy cmdlets that set
 registry values; and, in a command that names a registry drive, the registry provider's cmdlets and
 their aliases (Set-ItemProperty, New-Item, mkdir, Remove-Item and the like). One is refused when the
 text names that key, a key below it or a key that holds it (a hive, SOFTWARE, Policies), or both of
 the names Policies and ClaudeCode. A program that applies a file of changes (reg import, regedit,
 regini, LGPO) is refused whatever the text names, where the text runs it; a search for its name or a
-message that mentions it is not a run. Bash and Monitor commands get the same check, the provider's
-cmdlets only in a powershell or pwsh run. Variables, scripts and encoded commands are not seen.
+message that mentions it is not a run. PowerShell, Bash and Monitor commands all get this check,
+Bash and Monitor the provider's cmdlets only in a powershell or pwsh run. It reads the text as
+written: variables, scripts and encoded commands are not seen.
+
+PowerShell commands (the PowerShell tool, and `pwsh` or `powershell` run from Bash with `-Command`,
+`-CommandWithArgs` or `-EncodedCommand`) are read as PowerShell, not sh. A plain read passes: every
+command in it is a known reader (Get-Content, Select-String, Test-Path, Get-Item, Get-ChildItem,
+Resolve-Path, ConvertFrom-Json, Select-Object, Where-Object, Sort-Object, Format-List, Write-Output
+and the like, and their aliases; ForEach-Object only with script blocks), a redirect goes only to
+`$null` or from one stream to another, a .NET method is one that only reads or computes
+(ReadAllText, Exists, GetFiles, ToString and the like), and a value is assigned only to a plain
+variable. Anything else is not a plain read: a script block run with `&` or a dot, Invoke-Expression,
+a method that changes a file, a property set, a pwsh option that can run more than the text (a
+login shell, `-NoExit`, a configuration or settings file, a server mode), and text over 64 KB or
+with characters outside ASCII. Any other command is refused when, with backtick escapes and
+backslashes undone, `$HOME`, `$env:USERPROFILE`, `~` and `%USERPROFILE%` resolved, strings joined
+with + put together, a plain variable set from a string replaced by its value and base64 strings
+decoded, a word of it names a protected path or the .claude folder that holds settings, it names a
+.claude folder by itself or mentions .claude together with settings or code-guard, it mentions
+disableAllHooks or allowManagedHooksOnly (also spelled with JSON or PowerShell escapes) or
+CLAUDE_CONFIG_DIR, it sets CLAUDE_CODE_SIMPLE, CLAUDE_CODE_SAFE_MODE, CLAUDE_CODE_SHELL_PREFIX or
+CLAUDE_CODE_GIT_BASH_PATH (reading one is fine), it starts `claude` (in any letter case) with
+`--bare`, `--safe-mode`, `--settings` (whatever the settings hold: this check does not parse the
+JSON) or `--setting-sources` without user, or with HOME, USERPROFILE, PATH, BASH_ENV, NODE_OPTIONS
+or the like set in the same text, it runs in a protected folder, or it runs git (or gh) that would
+rewrite a protected file in a working tree, asked of git as for Bash (item 1 below: Set-Location and
+the like move the folder git is asked in, and one the text can't resolve refuses it). A command that
+makes a link (mklink, fsutil hardlink, New-Item -ItemType Junction, SymbolicLink or HardLink or a
+value they start with, a .NET CreateSymbolicLink, ln) is refused when its words name a .claude
+folder, a file named settings*.json in any folder or a managed settings location, or when it runs in
+a .claude folder: the words don't say which is the link and which its target, so both count. When
+pwsh's text is not known in full (it reads it from standard input or a file, or the shell builds
+part of it), the whole Bash line is judged that way. A copy whose words name a protected file, made
+by a PowerShell command that is not a plain read (Copy-Item and the like), is refused too, because
+its direction is not read; Get-Content reads the file. Not seen: PowerShell profiles and modules
+(like shell startup files), scripts PowerShell runs by name,
+encodings other than base64, paths built at run time in other ways, and variables set by other
+means.
 
 Bash and Monitor commands get three checks:
 1. **Writers.** A redirection, tee, cp, mv, ln, rm, chmod, sed -i, or inline python, perl or
@@ -477,7 +501,9 @@ clearly innocent, the command counts as a change: it fails closed.
 
 The deny message for case 2 says the command runs code the guard can't inspect or isn't a known
 reader, names the path, and says what to do: to read, use cat, head, tail, grep, rg, jq, wc, sed -n,
-awk, sort, ls, tree, stat, diff or sha256sum, plain (the known readers above have the rest); to
+awk, sort, ls, tree, stat, diff or sha256sum, plain (the known readers above have the rest; in
+PowerShell: Get-Content, Select-String, Test-Path or Get-ChildItem, piped only to commands that
+read or print); to
 change it, tell you what and why, end the reply with the approval line (below) as its last line,
 and wait for your answer. An agent's deny message says instead that it can't ask you and must
 report to the main thread what it wanted to change. Every decision, allowed or denied, is recorded
