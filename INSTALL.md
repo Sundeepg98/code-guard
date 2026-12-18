@@ -177,12 +177,14 @@ Two decisions stay yours, through your own messages:
   mentions settings, hooks, permissions or code-guard (also written code guard or codeguard), or is a plain go-ahead ("go", "ok", "yes",
   "go ahead", "install", "do it", "proceed" and a few like them, 60 characters at most) sent right
   after a reply of Claude's that ended with the line `Reply "go" to approve this code-guard change.`
-  as its last line. The go-ahead counts for that one message. An approval also stays with the
+  as its last line. The go-ahead counts for that one message. Any mention counts, a negated one
+  ("don't touch my settings") or one about another program's settings included. An approval also stays with the
   agents Claude launched while it was on, each until that agent stops, a message of yours asks to
   stop, or 90 minutes after the approving message; your next message without the words locks the
   main session again (see "Settings and guard files");
 - a running workflow is stopped only when your latest message asks for it (stop, kill,
-  cancel, abort, terminate or halt, and not negated), or is a plain go-ahead sent right after a reply of
+  cancel, abort, terminate or halt, in any sense and not negated: "stop saying sorry" counts, "end the
+  workflow now" does not), or is a plain go-ahead sent right after a reply of
   Claude's that ended with the line `Reply "go" to approve stopping this workflow.` as its last line.
   That go-ahead approves stopping a workflow for that message and nothing else (see "The stop line").
 
