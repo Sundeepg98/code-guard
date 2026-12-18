@@ -1335,6 +1335,8 @@ eval {{
       ['file at a branch, the path in a variable (G14-1 control)', 'Bash', "curl -s \"$RAW/release/\$FILE\"", 'allow'],
       ['file not at a SHA a partial clone holds: the missing-object hint (G14-1 control)', 'Bash', "curl -s https://raw.githubusercontent.com/example-org/fam-repo5/\@c3\@/nofile.txt", 'soft', "git -C $org/fam-repo5 fetch origin once"],
       ['curl -d without -G sends a body, not the ref (G14-1 control)', 'Bash', "curl -s -d ref=\@c3\@ $A/contents/a.txt", 'hint', 'CL show origin/HEAD:a.txt'],
+      ['file at a full SHA, Start-BitsTransfer in PowerShell (G15-1)', 'PowerShell', "Start-BitsTransfer -Source $RAW/\@c3\@/a.txt -Destination a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
+      ['file at a full SHA, Invoke-Expression of a web cmdlet (G15-1)', 'PowerShell', "iex \"iwr $RAW/\@c3\@/a.txt\"", 'deny', 'CL show @c3@:a.txt'],
       ['file at a full SHA, raw URL with no scheme', 'Bash', "curl -sL raw.githubusercontent.com/example-org/fam-repo/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a full SHA, raw URL with a user and token before the host', 'Bash', "curl -s https://x-access-token:abc${AT}raw.githubusercontent.com/example-org/fam-repo/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['commit page at a SHA, a user before the host', 'Bash', "curl -s https://tok${AT}github.com/example-org/fam-repo/commit/\@c3\@", 'deny', 'CL show --stat @c3@.'],
@@ -1605,7 +1607,7 @@ eval {{
     push @pbad, "$cmd: $why" if length $why;
   }
   check('notes: ' . (@pk - @pbad) . ' of ' . @pk . ' package commands get the wanted decision (npm with the bare --offline is not recorded; --prefer-offline, --no-offline, --offline=false, a later --no-offline, pnpm and yarn are)', !@pbad, join(' | ', @pbad));
-  my @psw = (   # PowerShell's web cmdlets, from the PowerShell tool and from pwsh or powershell run in Bash: [name, tool, command, recorded as a call]
+  my @psw = (   # PowerShell's web cmdlets, from the PowerShell tool and from pwsh or powershell run in Bash: [name, tool, command, recorded as a call (1), not recorded (0), or the kind of the one possible-call note]
     ['Invoke-WebRequest -Uri', 'PowerShell', 'Invoke-WebRequest -Uri https://example.org/data.json -UseBasicParsing', 1],
     ['iwr piped on', 'PowerShell', 'iwr https://example.org/data.json | Select-Object -ExpandProperty Content', 1],
     ['Invoke-RestMethod in capitals', 'PowerShell', 'INVOKE-RESTMETHOD https://example.org/data.json', 1],
@@ -1616,12 +1618,24 @@ eval {{
     ['powershell.exe -c in Bash', 'Bash', q{powershell.exe -c 'Invoke-RestMethod -Uri https://example.org/data.json'}, 1],
     ['a local file is not a web call', 'PowerShell', 'Get-Content data.json', 0],
     ['a web call to this machine is not recorded', 'PowerShell', 'Invoke-WebRequest -Uri http://localhost:8080/x', 0],
+    ['.NET WebClient used directly is a possible call (G15-1)', 'PowerShell', q{(New-Object System.Net.WebClient).DownloadString('https://example.org/data.json')}, 'script-network'],
+    ['.NET WebClient through a variable is a possible call (G15-1)', 'PowerShell', q{$wc = New-Object Net.WebClient; $wc.DownloadFile('https://example.org/data.json', 'r.json')}, 'script-network'],
+    ['.NET HttpClient is a possible call (G15-1)', 'PowerShell', q{[System.Net.Http.HttpClient]::new().GetStringAsync('https://example.org/data.json').Result}, 'script-network'],
+    ['a COM HTTP object is a possible call (G15-1)', 'PowerShell', q{$x = New-Object -ComObject MSXML2.XMLHTTP; $x.open('GET', 'https://example.org/data.json', $false); $x.send()}, 'script-network'],
+    ['WebClient in pwsh -Command from Bash is a possible call (G15-1)', 'Bash', q{pwsh -NoProfile -Command "(New-Object Net.WebClient).DownloadString('https://example.org/data.json')"}, 'script-network'],
+    ['Start-BitsTransfer is a web call (G15-1)', 'PowerShell', 'Start-BitsTransfer -Source https://example.org/data.json -Destination r.json', 1],
+    ['Invoke-Expression of a web cmdlet is a web call (G15-1)', 'PowerShell', 'iex "iwr https://example.org/data.json"', 1],
+    ['Invoke-Expression -Command of a web cmdlet is a web call (G15-1)', 'PowerShell', q{Invoke-Expression -Command 'Invoke-RestMethod https://example.org/data.json'}, 1],
+    ['Invoke-Expression of text built at run time is a possible call (G15-1)', 'PowerShell', 'Invoke-Expression $script', 'dynamic-script'],
+    ['a URL kept in a variable and printed is not recorded (G15-1 control)', 'PowerShell', q{$u = 'https://example.org/data.json'; Write-Output $u}, 0],
   );
   $k = 0;
   for my $r (@psw) {
     my ($nm, $tool, $cmd, $want) = @$r; my $sid = 'psw-' . ++$k;
     ($o, $rc) = $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => $tool, tool_input => {command => $cmd}, tool_use_id => "$sid-a"}); my @n = $notes->($sid);
-    my $why = $rc != 0 ? "exit $rc" : $want ? ((@n == 1 && !$n[0]{possible} && $o =~ /recorded as #1/) ? '' : "not recorded as a call: $o") : ((@n || $o =~ /\S/) ? "recorded: $o" : '');
+    my $why = $rc != 0 ? "exit $rc"
+            : $want =~ /\D/ ? (((grep { $_->{possible} && $_->{kind} eq $want } @n) && !(grep { !$_->{possible} } @n) && $o !~ /\S/) ? '' : "not a silent $want note: $o " . join(',', map { ($_->{possible} ? 'possible ' : '') . $_->{kind} } @n))
+            : $want ? ((@n == 1 && !$n[0]{possible} && $o =~ /recorded as #1/) ? '' : "not recorded as a call: $o") : ((@n || $o =~ /\S/) ? "recorded: $o" : '');
     check("PowerShell web call: $nm", !length $why, $why);
   }
   ($o, $rc) = $call->('np-real', $R1, 'np-real-a');

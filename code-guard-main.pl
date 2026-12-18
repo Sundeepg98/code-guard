@@ -260,7 +260,9 @@ sub classify_call {
     my $cmd = $ti->{command} // '';
     local ($R1_END, $R1_OVER) = (Time::HiRes::time() + ($O{rule1_secs} // 8), 0);
     my $ps = $tool eq 'PowerShell' ? 1 : 0;   # PowerShell's text is rewritten into the form the sh reader takes, and its names are read in any case
-    analyze_script($ps ? ps_text($cmd) : $cmd, {cwd => $cwd, vars => {}, xenv => {}, budget => 400, r => $r, infile => 0, ps => $ps}, 0);
+    my $ctx = {cwd => $cwd, vars => {}, xenv => {}, budget => 400, r => $r, infile => 0, ps => $ps};
+    analyze_script($ps ? ps_text($cmd) : $cmd, $ctx, 0);
+    ps_net_scan($cmd, $ctx) if $ps;   # .NET, COM and transfer cmdlets: a possible call (review G15-1)
     $r->{refresh} = $1 if $cmd =~ /#\s*refresh:\s*(\S[^\n]{7,}?)\s*$/;
   } elsif ($tool eq 'WebFetch') {
     my $u = $ti->{url} // '';
@@ -3672,6 +3674,35 @@ sub reg_policy_text {   # plain text: what a command that writes Claude Code's p
 }
 # ---------- shell analysis ----------
 my %PS_WEB = ('invoke-webrequest' => 'Invoke-WebRequest', iwr => 'Invoke-WebRequest', 'invoke-restmethod' => 'Invoke-RestMethod', irm => 'Invoke-RestMethod');   # PowerShell's web cmdlets and their aliases, in lower case
+my $PS_NET_API = qr/(?<![\w-])(?:(?:System\.)?Net\.(?:WebClient|(?:Http|Ftp|File)?WebRequest|Http\.HttpClient(?:Handler)?|Sockets\.(?:TcpClient|UdpClient|Socket|TcpListener|NetworkStream)|Dns|NetworkInformation\.Ping|Mail\.SmtpClient|Security\.SslStream|HttpListener)|(?:MSXML2|Microsoft)\.(?:Server)?XMLHTTP(?:\.[\d.]+)?|WinHttp\.WinHttpRequest(?:\.[\d.]+)?|InternetExplorer\.Application|Add-BitsFile|Resume-BitsTransfer|New-WebServiceProxy|Send-MailMessage|Test-NetConnection|Resolve-DnsName|Test-Connection|(?:Enter|New)-PSSession|Invoke-Command\b[^\n;|]*?\s-(?:ComputerName|Cn|HostName|ConnectionUri|Session))(?![\w-])/i;   # PowerShell's other ways to the network: the .NET network classes, the COM HTTP objects, BITS, remoting and the network cmdlets
+sub ps_net_scan {   # PowerShell text that reaches the network through .NET, COM, BITS or remoting, which the per-command reading does not see as a call: a possible-call note, as for python -c and node -e network code (review G15-1)
+  my ($t, $ctx, $what) = @_; return unless defined $t && $t =~ $PS_NET_API;
+  my ($m) = $t =~ /($PS_NET_API)/; $m =~ s/\s+/ /g; my $s = ($what // 'PowerShell code') . ' uses ' . head($m);
+  return if grep { $_->{kind} eq 'script-network' && $_->{summary} eq $s } @{$ctx->{r}{possible}};   # the same text read twice (PowerShell that runs pwsh -Command) is one note
+  add_possible($ctx, 'script-network', $s);
+}
+my %BITS_PARAM = ((map { $_ => 1 } qw(source destination transfertype displayname description priority credential authentication proxyusage proxylist proxybypass proxycredential retryinterval retrytimeout transferpolicy customheaders customheaderswriteonly notifyflags notifycmdline maxdownloadtime certstorelocation certstorename certhash usestoredcredential)),
+  (map { $_ => 0 } qw(asynchronous suspended dynamic whatif confirm verbose debug)));   # Start-BitsTransfer's parameters: 1 takes a value
+sub ps_bits {   # Start-BitsTransfer: a web read like Invoke-WebRequest; -Source (or the first plain word) is the URL list, and -TransferType Upload or UploadReply sends a file (review G15-1)
+  my ($w, $ctx) = @_; my @a = @$w[1 .. $#$w]; my ($src, $up, @pos);
+  for (my $i = 0; $i < @a; $i++) {
+    if ($a[$i] =~ /\A-([A-Za-z]+)(?::(.*))?\z/s) {
+      my ($n, $v) = (lc $1, $2); my @m = grep { index($_, $n) == 0 } keys %BITS_PARAM; my $p = exists $BITS_PARAM{$n} ? $n : @m == 1 ? $m[0] : undef;
+      next unless defined $p && $BITS_PARAM{$p};
+      $v = $a[++$i] // '' unless defined $v;
+      if ($p eq 'source') { $src = $v } elsif ($p eq 'transfertype') { $up = 1 if $v =~ /\Aupload/i }
+      next;
+    }
+    push @pos, $a[$i];
+  }
+  $src //= $pos[0];
+  my @u = grep { length } split /,/, ($src // '');
+  return if @u && !grep { !url_local($_) } @u;
+  my @dn = grep { defined } map { github_local_deny($_, $up ? {skip => 1} : undef) } @u;
+  my ($deny) = ((grep { !ref $_ || $_->{hard} } @dn), @dn);
+  add_item($ctx, {kind => 'Start-BitsTransfer', key => join(' ', 'Start-BitsTransfer', @a), summary => head(join(' ', $w->[0], @a)), local_deny => $deny,
+    save => ((@u && !grep { !github_url($_) } @u) ? 1 : 0), state => ((grep { url_state($_) } @u) ? 1 : 0), secret => may_print_secret('Start-BitsTransfer', @a)});
+}
 my %PS_PARAM = ((map { $_ => 0 } qw(usebasicparsing usedefaultcredentials disablekeepalive passthru skipcertificatecheck skipheadervalidation skiphttperrorcheck noproxy allowunencryptedauthentication
     allowinsecureredirect preserveauthorizationonredirect preservehttpmethodonredirect resume proxyusedefaultcredentials followrellink verbose debug vb db)),
   (map { $_ => 1 } qw(uri method custommethod body infile outfile headers contenttype useragent websession sessionvariable sv credential certificate certificatethumbprint proxy proxycredential
@@ -3949,6 +3980,14 @@ sub exec_words {
     if ($ctx->{ps}) {   # PowerShell: a name in any case, with its module (Microsoft.PowerShell.Utility\) or .exe
       $b = lc $b; $b =~ s/\A.*\\//s; $b =~ s/\.exe\z//;
       return ps_web($PS_WEB{$b}, \@w, $ctx) if $PS_WEB{$b};
+      return ps_bits(\@w, $ctx) if $b eq 'start-bitstransfer';
+      if ($b eq 'iex' || $b eq 'invoke-expression') {   # Invoke-Expression runs its text as PowerShell: literal text is read as such, and text built at run time is a possible call (review G15-1)
+        my @a = @w[1 .. $#w]; my @ad = @d[1 .. $#d];
+        if (@a && $a[0] =~ /\A-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?(?::(.*))?\z/is) { my $at = $1; shift @a; shift @ad; if (defined $at) { unshift @a, $at; unshift @ad, 0 } }   # -Command, also -Command:TEXT
+        return unless @a;
+        add_possible($ctx, 'dynamic-script', 'Invoke-Expression of text built at run time: ' . head(join(' ', @a))) if (grep { $_ } @ad) && !$ctx->{infile};
+        return analyze_script(ps_text(join(' ', @a)), $ctx, $depth + 1);
+      }
       return ps_web('Invoke-WebRequest', \@w, $ctx) if ($b eq 'curl' || $b eq 'wget') && $a0 !~ /\.exe\z/i && grep { /\A-([A-Za-z]{3,})(?::.*)?\z/s && defined ps_param($1, 1) } @w[1 .. $#w];   # Windows PowerShell's curl and wget aliases: a PowerShell parameter tells them from the programs
     }
     if ($b eq 'function') { shift @w; shift @d; shift @w; shift @d; next }
@@ -4234,7 +4273,7 @@ sub analyze_file {
   }
   $lang = 'ps' if $lang =~ /\A(?:pwsh|powershell)(?:\.exe)?\z/i;
   $lang =~ s/[\d.]+$// if $lang =~ /^(?:python|ruby|perl|node)\d/;
-  if ($lang eq 'ps') { return analyze_script(ps_text($t), {%$ctx, vars => {}, multi => {}, infile => 1, ps => 1}, $depth + 1) }
+  if ($lang eq 'ps') { ps_net_scan($t, $ctx, "PowerShell script $p"); return analyze_script(ps_text($t), {%$ctx, vars => {}, multi => {}, infile => 1, ps => 1}, $depth + 1) }
   if ($SHELL{$lang} || $lang eq 'sh') { return analyze_script($t, {%$ctx, vars => {%{$ctx->{vars}}}, multi => {}, infile => 1, ps => 0}, $depth + 1) }
   return code_scan($t, "$lang script $p", $ctx);
 }
@@ -4297,6 +4336,7 @@ sub ps_host {   # pwsh or powershell: the PowerShell its -Command, -EncodedComma
   my $run = sub {
     my ($t, $dy) = @_;
     add_possible($ctx, 'dynamic-script', 'PowerShell with a script built at run time: ' . head(join(' ', @$w))) if $dy && !$ctx->{infile};
+    ps_net_scan($t, $ctx);
     return analyze_script(ps_text($t), {%$ctx, ps => 1, vars => {}, xenv => {%{$ctx->{xenv} || {}}}, multi => {}}, $depth + 1);
   };
   for (my $i = 1; $i < @$w; $i++) {
