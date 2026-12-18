@@ -62,6 +62,28 @@ sub cg_path_key {   # the form in which two paths are compared: only for compari
   $k = $unc ? "//$k" : $root ? "$pre/$k" : length($pre . $k) ? $pre . $k : '.';
   return $os eq 'linux' ? $k : fc($k);
 }
+sub cg_path_walk {   # the path spelled so that the guard can open it and walk it on a system (the second argument, one of cg_os()'s answers, else cg_os()). Only windows changes it: \ separates, \\?\ and \\.\ go, a drive (D:\x, d:/x, /d/x of Git Bash, /cygdrive/d/x) becomes D:/x and \\server\share\x //server/share/x, repeated separators go and so does a .. right after the root (the root is its own parent), and the perls of Git Bash, Cygwin and Windows all open the result; on darwin and linux it is the path itself. Lexical: nothing is looked up, and the other . and .. stay for the walk, which applies each one after any link before it. D:x stays relative to the drive's own folder, a Git Bash path such as /usr/bin stays as it is, and undef is for undef or a reference. Self-contained but for cg_os. cg_path_root gives the root the result starts with
+  my ($p, $os) = @_; return undef unless defined $p && !ref $p;
+  return $p unless length $p && ($os // cg_os()) eq 'windows';
+  $p =~ tr{\\}{/};
+  $p =~ s{\A//[?.]/unc/}{//}i or $p =~ s{\A//[?.]/(?=[A-Za-z]:)}{};   # \\?\ and \\.\ before a drive or UNC\ name the same file, as in cg_path_key
+  my $r = '';
+  if ($p =~ s{\A([A-Za-z]):}{}) {
+    my $d = uc($1) . ':';
+    if ($p =~ s{\A/+}{}) { $r = "$d/" } else { $p =~ s{/{2,}}{/}g; return "$d$p" }   # D:x: relative to the drive's own folder
+  }
+  elsif ($p =~ s{\A/(?:cygdrive/)?([A-Za-z])(?:/+|\z)}{}) { $r = uc($1) . ':/' }
+  elsif ($p =~ s{\A//([^/]+)(?:/+([^/]*))?/*}{}) { $r = "//$1/" . (defined $2 && length $2 ? "$2/" : '') }
+  elsif ($p =~ s{\A/+}{}) { $r = '/' }
+  $p =~ s{/{2,}}{/}g;
+  if (length $r) { 1 while $p =~ s{\A\.\.(?:/|\z)}{} }
+  return $r . $p;
+}
+sub cg_path_root {   # the root that cg_path_walk's answer for the same path and system starts with, which a walk never climbs above: / on darwin and linux; on windows D:/ (a drive), //server/share/ (UNC) or / (a Git Bash or Cygwin path such as /usr/bin); '' for a relative path (D:x included); undef for undef or a reference
+  my ($p, $os) = @_; $os //= cg_os(); my $w = cg_path_walk($p, $os); return undef unless defined $w;
+  return $w =~ m{\A/} ? '/' : '' unless $os eq 'windows';
+  return $w =~ m{\A([A-Za-z]:/|//[^/]+/(?:[^/]+/)?|/)} ? $1 : '';
+}
 
 sub fix_surrogates {   # a \uD800-\uDFFF escape that is not half of a high-low pair becomes \uFFFD: JSON::PP dies on it, and Claude Code passes such text on as typed (an escaped backslash before u is left as it is)
   my $s = shift; return $s unless defined $s && $s =~ /\\u[dD][89a-fA-F]/;

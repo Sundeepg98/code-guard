@@ -435,6 +435,68 @@ EOD
     check("path key, the system forced to $o ($f): $what{$f}", !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
   }
 }
+# ---- The walk form, the other half of the contract: cg_path_walk() spells a path so that the guard can open it and walk it on a system, and cg_path_root() gives the root it starts with, which a walk never climbs above. Only windows changes a path. The system is an argument, so every machine runs the Windows rows too, and a child also forces each system name to show that with no argument they ask cg_os() ----
+{
+  my $drv = "$t/os-walk-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
+  print $fh <<'EOD'; close $fh;
+use strict; use warnings; no warnings 'once'; use JSON::PP ();
+my ($dir) = @ARGV;
+do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
+my $J = JSON::PP->new->ascii->canonical->allow_nonref; my $q = $J->decode(do { local $/; <STDIN> }); my %r;
+for my $f (qw(darwin linux windows)) { $r{given}{$f} = [map { [CodeGuard::cg_path_walk($_, $f), CodeGuard::cg_path_root($_, $f)] } @{$q->{paths}}] }
+for my $o (@{$q->{os}}) { local $CodeGuard::OSNAME = $o; $r{asked}{$o} = [map { [CodeGuard::cg_path_walk($_), CodeGuard::cg_path_root($_)] } @{$q->{paths}}] }
+{ local $CodeGuard::OSNAME = 'msys'; $r{again} = [map { my $w = CodeGuard::cg_path_walk($_, 'windows'); [CodeGuard::cg_path_walk($w, 'windows'), CodeGuard::cg_path_key($w), CodeGuard::cg_path_key($_)] } @{$q->{paths}}] }
+print $J->encode(\%r), "\n";
+EOD
+  my %fam = (darwin => 'darwin', linux => 'linux', freebsd => 'linux', msys => 'windows', cygwin => 'windows', MSWin32 => 'windows');
+  my @rows = (   # [path, its walk form on windows, its root there]; on darwin and linux the walk form is the path itself and the root is / when it starts with /; every backslash in these quotes is doubled
+    [undef, undef, undef], [[], undef, undef], ['', '', ''],
+    ['/', '/', '/'], ['/usr/bin/perl', '/usr/bin/perl', '/'], ['/dx/y', '/dx/y', '/'], ['ab/cd', 'ab/cd', ''], ['.', '.', ''],
+    ['D:\\Code\\x', 'D:/Code/x', 'D:/'], ['d:/code/x/', 'D:/code/x/', 'D:/'], ['/d/Code/x', 'D:/Code/x', 'D:/'], ['/cygdrive/d/Code/x', 'D:/Code/x', 'D:/'],
+    ['\\\\?\\D:\\Code\\x', 'D:/Code/x', 'D:/'], ['\\\\.\\D:\\Code\\x', 'D:/Code/x', 'D:/'], ['//./D:/Code/x', 'D:/Code/x', 'D:/'],
+    ['D:\\Code\\\\x\\', 'D:/Code/x/', 'D:/'], ['D:\\Code\\.\\y\\..\\x', 'D:/Code/./y/../x', 'D:/'], ['C:\\..\\..\\x', 'C:/x', 'C:/'], ['C:/ab/../..', 'C:/ab/../..', 'C:/'],
+    ['C:\\', 'C:/', 'C:/'], ['/c', 'C:/', 'C:/'], ['/C/', 'C:/', 'C:/'], ['\\\\?\\C:', 'C:', ''],
+    ['C:', 'C:', ''], ['C:x\\..\\y', 'C:x/../y', ''], ['x\\y', 'x/y', ''], ['..\\x', '../x', ''],
+    ['/ab\\cd/ef', '/ab/cd/ef', '/'], ['\\Users\\x', '/Users/x', '/'], ['///ab', '/ab', '/'], ['/..', '/', '/'],
+    ['\\\\Server\\Share\\Dir\\', '//Server/Share/Dir/', '//Server/Share/'], ['\\\\server\\share', '//server/share/', '//server/share/'],
+    ['\\\\server\\share\\..\\..\\x', '//server/share/x', '//server/share/'], ['\\\\?\\UNC\\Server\\Share\\x', '//Server/Share/x', '//Server/Share/'], ['//server/share/x', '//server/share/x', '//server/share/'],
+  );
+  my $px = sub { my $p = shift; return [undef, undef] if !defined $p || ref $p; return [$p, $p =~ m{\A/} ? '/' : ''] };   # darwin and linux: the path itself
+  my %want = (darwin => [map { $px->($_->[0]) } @rows], linux => [map { $px->($_->[0]) } @rows], windows => [map { [$_->[1], $_->[2]] } @rows]);
+  my $qf = "$t/os-walk-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode({os => [sort keys %fam], paths => [map { $_->[0] } @rows]}); close $qh;
+  my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
+  my ($line) = grep { /\A\{/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
+  my $nores = ref $res eq 'HASH' ? '' : 'the child that loads the guard gave no answer: ' . substr($out, 0, 200);
+  my $sh = sub { my $v = shift; return 'undef' unless defined $v; return 'a reference' if ref $v; (my $s = $v) =~ s/([^\x20-\x7e])/sprintf('\\x{%x}', ord $1)/ge; return "'$s'" };
+  my $same = sub { my ($g, $w) = @_; return defined $g ? (defined $w && !ref $g && $g eq $w) : !defined $w };
+  my $cmp = sub {   # the answers [walk, root] for every row against the wanted ones
+    my ($got, $want, $what) = @_; return ($nores) if $nores; return ("no answer $what") if ref $got ne 'ARRAY';
+    my @b;
+    for my $i (0 .. $#rows) {
+      my $g = $got->[$i]; my $w = $want->[$i];
+      if (ref $g ne 'ARRAY') { push @b, $sh->($rows[$i][0]) . " gave no answer $what"; next }
+      push @b, $sh->($rows[$i][0]) . " walked to " . $sh->($g->[0]) . ", wanted " . $sh->($w->[0]) . " $what" unless $same->($g->[0], $w->[0]);
+      push @b, $sh->($rows[$i][0]) . " had the root " . $sh->($g->[1]) . ", wanted " . $sh->($w->[1]) . " $what" unless $same->($g->[1], $w->[1]);
+    }
+    return @b;
+  };
+  my @bad = $cmp->($nores ? undef : $res->{given}{windows}, $want{windows}, 'on windows');
+  check('path walk, the system given as windows: D:\\x, d:/x, /d/x (Git Bash), /cygdrive/d/x, \\\\?\\D:\\x and \\\\.\\D:\\x walk to D:/x with the root D:/, \\\\server\\share\\x and \\\\?\\UNC\\server\\share\\x to //server/share/x with the root //server/share/; \\ separates, repeated separators go, a .. right after the root goes and other . and .. stay; D:x stays relative to the drive; /x and /usr/bin/perl keep the root /; undef for undef or a reference', !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
+  @bad = map { $cmp->($nores ? undef : $res->{given}{$_}, $want{$_}, "on $_") } qw(darwin linux);
+  check('path walk, the system given as darwin and as linux: every path walks to itself (\\ is part of a name, D: is no drive, nothing resolves) and its root is / when it starts with /, else none; undef for undef or a reference', !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
+  @bad = map { $cmp->($nores ? undef : $res->{asked}{$_}, $want{$fam{$_}}, "with no system given and $_ forced") } sort keys %fam;
+  check('path walk: with no system given, both ask cg_os(): forced to darwin, linux, freebsd, msys, cygwin and MSWin32 in turn, each answers as its system does', !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
+  @bad = $nores ? ($nores) : ref $res->{again} ne 'ARRAY' ? ('no answer for the walk again') : ();
+  if (!@bad) {
+    for my $i (0 .. $#rows) {
+      my $g = $res->{again}[$i]; my $w = $want{windows}[$i][0];
+      if (ref $g ne 'ARRAY') { push @bad, $sh->($rows[$i][0]) . ' gave no answer'; next }
+      push @bad, $sh->($rows[$i][0]) . ' walked again to ' . $sh->($g->[0]) . ', not to ' . $sh->($w) unless $same->($g->[0], $w);
+      push @bad, $sh->($rows[$i][0]) . ' has the key ' . $sh->($g->[2]) . ', its walk form ' . $sh->($g->[1]) unless $same->($g->[1], $g->[2]);
+    }
+  }
+  check('path walk, on windows: a walked path walks to itself, and it has the key of the path it came from, so the walk and the key agree', !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
+}
 # ---- Rule 1 for commits, history, blobs, trees, comparisons, branch heads and file content: the answers a clone holds are not fetched from GitHub ----
 # The fixture clone is made here with git alone (no network): refs under refs/remotes/origin are set the way a fetch leaves them. Each row runs in a
 # session of its own. "deny" wants a block (a pinned SHA) that names the local command, and the repeat blocked too; "hint" wants the once-per-repo hint (the clone has
