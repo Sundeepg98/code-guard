@@ -17,6 +17,7 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 3 adds R1 to R3, the macOS review's follow-ups to F1, F1b and F3. Their lane run (50310903957, before rebasing onto batch 2): macOS and Linux 1089 passed, 0 failed, and the red-check failed exactly the 19 new cases; Windows stops at the same symlink step.
 - Batch 5 adds F11, F19, F20 and F26. Their lane run (50320087287): macOS and Linux 1111 passed, 0 failed; the red-check failed exactly F26's six new cases. F19 and F20 add tests for behaviour the guard already had, so their proof is a run against a copy with that behaviour removed (Linux and Windows), where exactly their new checks fail.
 - Batch 6 adds F47, F48 and the Windows run to the end. Its lane run (50319134469, the same patches before rebasing): Linux 1096 passed, 0 failed, 0 skipped. Windows 1062 passed, 12 failed, 11 skipped: the 12 failures are the installer, render and options checks, which fail on Windows until the installer port lands; they are product failures, so they are not skipped.
+- Batch 7 adds the shared Windows path helper and the docs fixes. Lane runs: the helper (50332913212) Linux 1115 passed, 0 failed, 0 skipped, Windows 1081 passed, 12 failed, 11 skipped; the docs (50331607463) Linux 1111 passed, 0 failed, 0 skipped, Windows 1077 passed, 12 failed, 11 skipped. The 12 Windows failures are the installer, render and options checks that the installer port fixes.
 
 ## How to check
 
@@ -28,7 +29,7 @@ perl selftest.pl .
 
 Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check that passes there and fails here is a regression. Each commit message says what it fixes and why.
 
-## Fixed on this branch (13 findings, plus 1 found while fixing, plus 3 from the macOS review)
+## Fixed on this branch (20 findings and P1, plus 1 found while fixing, plus 1 from the macOS review)
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
@@ -40,15 +41,21 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | F6 | medium | A declined Workflow launch held the one-at-a-time slot for 180 s. Fixed for Workflow launches; its other two parts wait on the open question below. | 202494553440 |
 | F7 | medium | Rule 1's look into a partial clone could fetch missing objects from the network. | 699bec2b84e6 |
 | F8 | medium | The 7-day clean-up dated a session folder by its ledger alone, so it could delete a live session's folder mid-turn, its own included. | this commit |
-| R1 | from the macOS review | F1 follow-up: more ways to name a protected folder. | e59dfd4ad8c9 |
-| R2 | from the macOS review | F1b follow-up. | b1b0f1b86702 |
-| R3 | from the macOS review | F3 follow-up: what the call walker does at its limits. | 0dd99218ebad |
 | F11 | medium | Approval and stop words match anywhere in a message, so a negated or unrelated mention counts. Fixed in the docs; its code part is a question for the owner. | fce99f2b700e |
 | F19 | medium | Self-test gap: stop words other than "stop", and the negation filter, are untested. | f6d3d199dd59 |
 | F20 | medium | Self-test gap: masking, the 7-day clean-up and the file modes promised in "What it stores" have no case. The modes part cannot be shown on Windows. | f50cf5a98c24 |
 | F26 | low | A void approval's refusal says the message does not mention settings when it does. | 7a220a617ed1 |
 | F47 | low | The Rule-1 block is skipped with one printed line, and the run still exits 0, when /usr/bin/git is missing. | de59ba8062d4 |
 | F48 | low | One unsupported setup call ends the whole self-test. | a8dce4bed412 |
+| F17 | medium | README and INSTALL.md give Claude Code 2.1.295 as the minimum; the PreSkillShellCommand hook needs 2.1.332. | 5e9d048a2f42 |
+| F33 | low | INSTALL.md says prompt.json holds only a yes/no flag; it also keeps the stop sentence (masked, up to 160 characters). | 5e9d048a2f42 |
+| F34 | low | README says state files are 0600; several are created with the default mode. | 5e9d048a2f42 |
+| F35 | low | README item 9 says agents keep an approval "until they stop"; it also ends on a stop message or 90 minutes after the approving message. | 5e9d048a2f42 |
+| F37 | low | INSTALL.md says find -exec always removes a reader's standing; the code keeps it in one case. | 5e9d048a2f42 |
+| F38 | low | README lists the log's decision values as allow or deny; the code writes more values. | 5e9d048a2f42 |
+| F32 | low | DesignSync and McpTaskCheck are gated, but no Claude Code doc describes them. | 5e9d048a2f42 |
+| P1 | likely, unconfirmed | A project's own .claude/settings.json can switch off every code-guard hook. The owner decided to document it as a known limit, with no managed settings; README and INSTALL.md now say so. | 5e9d048a2f42 |
+| R4 | low | INSTALL.md says how the guard reads a lone surrogate escape (macOS review). | 5e9d048a2f42 |
 
 ## Other work on this branch
 
@@ -59,8 +66,9 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - The GitHub self-test runs the system Perl on every OS (`/usr/bin/perl`; on macOS that is 5.34.1, not the newer Perl that Homebrew puts first) and prints which Perl it found and which it used. Branches made only to prove a test can fail run on Linux only.
 - The self-test runs to its end on Windows. A check this system cannot set up (symlinks that are copies, read-only folders and files that are not enforced, a disk limit that is not enforced) is skipped with its reason printed and counted; a skip never counts as a pass. The last line reads "N passed, M failed, K skipped".
 - Lane branches run the self-test on Linux and Windows; macOS runs on this branch after each merge.
+- A shared Windows path helper: cg_path_walk turns any Windows spelling of a path (a drive with either slash, /d/x, /cygdrive/d/x, \\?\ and \\.\ forms, UNC) into one Perl can open, with .. stopping at the root; cg_path_root gives the root it starts from. macOS and Linux are unchanged.
 
-## Pending in this round (14, plus 2 from the macOS review)
+## Pending in this round (8, plus 4 from the macOS review)
 
 Code fixes, one commit each, each with self-test cases that fail before the fix and pass after it:
 
@@ -78,16 +86,12 @@ Doc corrections, in one commit:
 
 | Item | Severity | What is wrong |
 |---|---|---|
-| F17 | medium | README and INSTALL.md give Claude Code 2.1.295 as the minimum; the PreSkillShellCommand hook needs 2.1.332. |
-| F33 | low | INSTALL.md says prompt.json holds only a yes/no flag; it also keeps the stop sentence (masked, up to 160 characters). |
-| F34 | low | README says state files are 0600; several are created with the default mode. |
-| F35 | low | README item 9 says agents keep an approval "until they stop"; it also ends on a stop message or 90 minutes after the approving message. |
 | F36 | low | INSTALL.md's backup-name suffixes (-2, -3) do not match what merge-settings.py writes. |
-| F37 | low | INSTALL.md says find -exec always removes a reader's standing; the code keeps it in one case. |
-| F38 | low | README lists the log's decision values as allow or deny; the code writes more values. |
+| R1 | from the macOS review | F1 follow-up: more ways to name a protected folder. Holds for every case the macOS review listed, but close variants of the same class still pass; the owner ruled to fix the rule for the whole class, and the Mac is doing that rework on lane/mac-r1-r3. |
+| R2 | from the macOS review | F1b follow-up. Holds for every case the macOS review listed, but close variants of the same class still pass; the owner ruled to fix the rule for the whole class, and the Mac is doing that rework on lane/mac-r1-r3. |
+| R3 | from the macOS review | F3 follow-up: what the call walker does at its limits. Holds for every case the macOS review listed, but close variants of the same class still pass; the owner ruled to fix the rule for the whole class, and the Mac is doing that rework on lane/mac-r1-r3. |
 
 From the macOS review of F1 to F6, one commit each:
-- R4: INSTALL.md: one sentence on how a lone surrogate escape is read.
 - R5: the check counts in INSTALL.md and in this file.
 
 ## Covered by the cross-platform port (5)
@@ -100,7 +104,7 @@ From the macOS review of F1 to F6, one commit each:
 | F30 | low | Settings files that start with a byte-order mark are not handled. |
 | P2 | likely, unconfirmed | Rule set 2 depends on undocumented Workflow output shapes and on /private/tmp, and a mismatch fails open. |
 
-## Added to this round on 2026-12-18 (17), and one question (P1)
+## Added to this round on 2026-12-18 (16)
 
 These run in parallel lanes, each item with its own test, on GitHub. P1 would change what the README promises, so it is a question for the owner, to be confirmed on a Mac with Claude Code running.
 
@@ -109,12 +113,11 @@ These run in parallel lanes, each item with its own test, on GitHub. P1 would ch
 | F9 | medium | uninstall.sh --purge deletes the guard folder even when hooks remain in another settings file, which then blocks every gated tool. Needs an uninstaller run to test. | I |
 | F22 | low | Some download and object-read forms at a pinned SHA are only noted, not blocked. | B |
 | F23 | low | Some wrapper commands are not looked through, which gives a silent allow with no log entry. | G |
-| F25 | low | Three small mismatches with INSTALL.md: the External calls line check, the known-reader list, and the guard's own dry-run and render commands. | E |
+| F25 | low | Three small mismatches with INSTALL.md: the External calls line check, the known-reader list, and the guard's own dry-run and render commands. | E: docs done (batch 7); code items 1 and 2 next |
 | F27 | low | A workflow-list entry with a non-numeric pid crashes the check and blocks every Workflow launch; INSTALL.md says a damaged list reads as no runs. | P |
 | F28 | low | The command-substitution limit trips at 151, not the stated 300, and its refusal gives the wrong reason. | G |
 | F29 | low | The known-readers pass has a 2.5 s time budget, so the same command can pass or fail depending on machine load. | G |
 | F31 | low | Install, uninstall and reinstall are not exact inverses or transactional. | I |
-| F32 | low | DesignSync and McpTaskCheck are gated, but no Claude Code doc describes them. | E |
 | F39 | low | The Workflow remote-isolation refusal matches only one spelling of the script text. | P |
 | F40 | low | Self-test gap: the installer section uses a stub self-test that always passes, and nothing runs uninstall. | I |
 | F41 | low | Self-test gap: the approval word "permissions" and promptSource "suggestion_accepted" have no case. | G |
@@ -123,7 +126,6 @@ These run in parallel lanes, each item with its own test, on GitHub. P1 would ch
 | F44 | low | A 1-2 s timing margin can fail a correct guard's install gate on a slow or busy machine. | I |
 | F45 | low | The install gate checks the exit code only, not the expected number of checks. | I |
 | F46 | low | Self-test gap: denied() accepts any deny, the fail-closed internal-error deny included, so a case can pass for the wrong reason. | G, last |
-| P1 | likely, unconfirmed | A project's own .claude/settings.json can switch off every code-guard hook. | question for the owner |
 
 ## Plans
 
