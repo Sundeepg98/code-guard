@@ -226,6 +226,19 @@ rules as Bash. Claude Code's declarations list only the block form for that even
 `"decision":"block"` with a `"reason"`), so a denial prints that and the `permissionDecision` form in one JSON
 object. Neither form has been seen to stop a skill's shell command live.
 
+MCP tools (any server, those in `local_mcp` too) are read the same way. A one-line string in the
+call's input that names a settings file, the guard folder or the .claude folder that holds settings
+is refused as above: for a tool whose name says it writes, moves or deletes (write, edit, create,
+move, rename, delete, remove and the like), as a Write to that path (a file the guard reads in the
+projects folder counts too, and for a move or delete a folder that holds one); for any other tool,
+as a program that isn't a known reader (below), so reading a settings file through an MCP tool
+needs the same approval (Read, cat or jq need none). A command in the input (a key named command,
+cmd, script, shell and the like, with its args list and its cwd) gets the three checks below, and
+code (a key named code, source_code, program or snippet, or what a process or terminal tool sends
+to a running program) is judged as python3 -c code. Text fields (content, text, body, the old and
+new strings of an edit and the like) are not read as paths. Not seen: other key names, a file name
+and its folder given in separate fields, and programs the server runs from a file.
+
 Bash and Monitor commands get three checks:
 1. **Writers.** A redirection, tee, cp, mv, ln, rm, chmod, sed -i, or inline python, perl or
    node code that writes to a protected path; a run of code-guard's install.sh, uninstall.sh or

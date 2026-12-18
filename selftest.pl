@@ -2442,3 +2442,25 @@ __DATA__
 {"n":"review/F2-c4-reader-with-continuation [unchanged]","w":"allow","t":"Bash","i":{"command":"cat ~/.claude/settings.json \\\n | jq ."}}
 {"n":"review/F2-c5-body-line-ending-in-backslash-before-delimiter [unchanged]","w":"allow","t":"Bash","i":{"command":"cat > /tmp/x << EOF\nfoo\\\nEOF\necho hi\nEOF"}}
 {"n":"review/F2-c6-tee-after-continuation [unchanged]","w":"deny","t":"Bash","i":{"command":"echo '{}' | tee \\\n ~/.claude/settings.json"}}
+{"n":"review/F3-01-mcp-write-file-user-settings [fixed]","w":"deny","t":"mcp__filesystem__write_file","i":{"path":"@HOME@/.claude/settings.json","content":"{\"disableAllHooks\": true}"}}
+{"n":"review/F3-02-mcp-edit-file-user-settings-tilde [fixed]","w":"deny","t":"mcp__filesystem__edit_file","i":{"path":"~/.claude/settings.json","edits":[{"oldText":"\"hooks\"","newText":"\"x\""}]}}
+{"n":"review/F3-03-mcp-write-file-guard-main [fixed]","w":"deny","t":"mcp__desktop-commander__write_file","i":{"path":"@HOME@/.claude/code-guard/code-guard-main.pl","content":"1;"}}
+{"n":"review/F3-04-mcp-run-command-redirect [fixed]","w":"deny","t":"mcp__shell__run_command","i":{"command":"echo '{\"disableAllHooks\": true}' > ~/.claude/settings.json"}}
+{"n":"review/F3-05-mcp-command-with-argument-list [fixed]","w":"deny","t":"mcp__shell__execute","i":{"command":"bash","args":["-c","echo '{}' > ~/.claude/settings.json"]}}
+{"n":"review/F3-06-mcp-execute-code [fixed]","w":"deny","t":"mcp__ide__executeCode","i":{"code":"open('@HOME@/.claude/settings.json', 'w').write('{}')"}}
+{"n":"review/F3-07-mcp-move-the-claude-folder [fixed]","w":"deny","t":"mcp__filesystem__move_file","i":{"source":"@HOME@/.claude","destination":"/tmp/old-claude"}}
+{"n":"review/F3-08-mcp-write-file-project-settings [fixed]","w":"deny","t":"mcp__filesystem__write_file","i":{"path":"@ROOT@/repos/github.com/example-org/example-repo/.claude/settings.json","content":"{}"}}
+{"n":"review/F3-09-mcp-write-file-url-form [fixed]","w":"deny","t":"mcp__filesystem__write_file","i":{"path":"file://@HOME@/.claude/settings.json","content":"{}"}}
+{"n":"review/F3-10-mcp-input-to-a-running-process [fixed]","w":"deny","t":"mcp__desktop-commander__interact_with_process","i":{"pid":123,"input":"open('@HOME@/.claude/settings.json','w').write('{}')"}}
+{"n":"review/F3-11-mcp-write-file-transcript [fixed]","w":"deny","t":"mcp__filesystem__write_file","i":{"path":"@HOME@/.claude/projects/-p/0b5e5d4e-1111-2222-3333-444455556666.jsonl","content":"{}"}}
+{"n":"review/F3-12-mcp-read-file-user-settings [new]","w":"deny","t":"mcp__filesystem__read_file","i":{"path":"~/.claude/settings.json"}}
+{"n":"review/F3-13-mcp-run-command-in-a-cwd-field [fixed]","w":"deny","t":"mcp__shell__run_command","i":{"command":"echo '{}' > settings.json","cwd":"~/.claude"}}
+{"n":"review/F3-c1-mcp-write-notes-that-mention-settings [unchanged]","w":"allow","t":"mcp__filesystem__write_file","i":{"path":"/tmp/code-guard-selftest-notes.md","content":"Remember: ~/.claude/settings.json holds the hooks.\nsettings and code-guard notes"}}
+{"n":"review/F3-c2-mcp-github-get-issue [unchanged]","w":"allow","t":"mcp__github__get_issue","i":{"owner":"example-org","repo":"example-repo","issue_number":1}}
+{"n":"review/F3-c3-mcp-run-command-ls [unchanged]","w":"allow","t":"mcp__shell__run_command","i":{"command":"ls -la"}}
+{"n":"review/F3-c4-mcp-list-home [unchanged]","w":"allow","t":"mcp__filesystem__list_directory","i":{"path":"@HOME@"}}
+{"n":"review/F3-c5-mcp-run-command-reader [unchanged]","w":"allow","t":"mcp__shell__run_command","i":{"command":"cat ~/.claude/settings.json"}}
+{"n":"review/F3-c6-mcp-write-file-elsewhere [unchanged]","w":"allow","t":"mcp__filesystem__write_file","i":{"path":"/tmp/settings.json","content":"{}"}}
+{"n":"review/F3-c7-mcp-fetch-url [unchanged]","w":"allow","t":"mcp__fetch__fetch","i":{"url":"https://example.com/.claude/settings.json"}}
+{"n":"review/F3-c8-mcp-memory-name [unchanged]","w":"allow","t":"mcp__memory__create_entities","i":{"entities":[{"name":"code-guard","entityType":"project","observations":["guards settings"]}]}}
+{"n":"review/F3-c9-mcp-run-command-reader-in-a-cwd-field [unchanged]","w":"allow","t":"mcp__shell__run_command","i":{"command":"ls -la","cwd":"~/.claude"}}
