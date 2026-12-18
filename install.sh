@@ -16,6 +16,14 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # On Windows (Git Bash, or another bash for Windows) Claude Code's ~ is %USERPROFILE%: its settings are %USERPROFILE%\.claude\settings.json
 win=""; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) win=1 ;; esac
+# Claude Code on Windows runs the hook commands in Git Bash, the bash of Git for Windows, and in PowerShell when it finds none. There these
+# commands fail, and a pre-tool hook that fails blocks its call: every tool call the guard gates would be blocked. So on Windows install only
+# from Git Bash (Git for Windows keeps its git.exe in /cmd there), or with CLAUDE_CODE_GIT_BASH_PATH naming the bash.exe Claude Code is to use
+if [ -n "$win" ] && [ ! -f /cmd/git.exe ]; then
+  gb="${CLAUDE_CODE_GIT_BASH_PATH:-}"; gbn="${gb//\\//}"
+  case "${gbn##*/}" in bash.exe|sh.exe|bash|sh) [ -f "$(cygpath -u "$gb")" ] || gb="" ;; *) gb="" ;; esac
+  [ -n "$gb" ] || { echo "code-guard needs Git for Windows on Windows: Claude Code runs the hook commands in its Git Bash, and without it in PowerShell, where they fail, and a pre-tool hook that fails blocks its call, so every tool call the guard gates would be blocked. Install Git for Windows and run install.sh from Git Bash (or set CLAUDE_CODE_GIT_BASH_PATH to the bash.exe Claude Code is to use). Nothing was copied and no settings file was changed." >&2; exit 1; }
+fi
 home="$HOME"; if [ -n "$win" ] && [ -n "${USERPROFILE:-}" ]; then home="$(cygpath -u "$USERPROFILE")"; fi
 # CLAUDE_CONFIG_DIR, when it is set, is the folder Claude Code reads its settings from instead of ~/.claude: the hooks go into its settings.json
 cfg="${CLAUDE_CONFIG_DIR:-}"; if [ -n "$cfg" ] && [ -n "$win" ]; then cfg="$(cygpath -u "$cfg")"; fi

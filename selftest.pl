@@ -2691,8 +2691,8 @@ EOD
       my $s = $slurp->("$p/install.sh") // ''; my $ok = 1;
       while (my ($from, $to) = splice(@ed, 0, 2)) { my $i = index($s, $from); if ($i < 0) { $ok = 0 } else { substr($s, $i, length $from) = $to } }
       open(my $fh, '>', "$p/install.sh") or die; print $fh $s; close $fh; return ($p, $ok) };
-    my $runi = sub {   # bash SCRIPT ARGS with the throwaway home (HOME, and on Windows USERPROFILE), no CLAUDE_CONFIG_DIR, and the environment ENV
-      my ($script, $env, @args) = @_; my %e = (HOME => $ih, ($onwin ? (USERPROFILE => $wform->($ih)) : ()), %$env); delete local $ENV{CLAUDE_CONFIG_DIR}; local @ENV{keys %e} = values %e;
+    my $runi = sub {   # bash SCRIPT ARGS with the throwaway home (HOME, and on Windows USERPROFILE), no CLAUDE_CONFIG_DIR or CLAUDE_CODE_GIT_BASH_PATH, and the environment ENV
+      my ($script, $env, @args) = @_; my %e = (HOME => $ih, ($onwin ? (USERPROFILE => $wform->($ih)) : ()), %$env); delete local $ENV{CLAUDE_CONFIG_DIR}; delete local $ENV{CLAUDE_CODE_GIT_BASH_PATH}; local @ENV{keys %e} = values %e;
       my $c = join(' ', map { quotemeta } '/bin/bash', $script, @args) . ' 2>&1'; my $x = qx($c); return ($x, $? >> 8) };
     my $cmdsof = sub { my $s = eval { $J->decode($slurp->($_[0]) // '') }; return () unless ref $s eq 'HASH' && ref $s->{hooks} eq 'HASH'; return grep { /code-guard\.pl/ } map { $_->{command} // '' } map { @{ref $_ eq 'HASH' && ref $_->{hooks} eq 'ARRAY' ? $_->{hooks} : []} } map { @{ref $_ eq 'ARRAY' ? $_ : []} } values %{$s->{hooks}} };
     my $realperl = $^X =~ m{^/} ? $^X : '/usr/bin/perl';
@@ -2707,6 +2707,20 @@ EOD
     my ($pkn, $nok) = $pkcopy->('inst-pkg-noperl', 'perl=/usr/bin/perl', 'perl=/nonexistent/cg-selftest/perl', 'command -v perl', 'command -v cg-selftest-no-perl');
     my ($npo, $nprc) = $runi->("$pkn/install.sh", {}, '--settings', $nset, '--dest', "$ih/guard-noperl", '--root', $ir1);
     check('installer: with no /usr/bin/perl and no perl on PATH, install.sh stops before it copies anything, and says why', $nok && $nprc != 0 && !-e "$ih/guard-noperl" && ($slurp->($nset) // '') eq '{"theme":"dark"}' && $npo =~ /no perl to run the guard/, ($nok ? '' : 'install.sh has no perl=/usr/bin/perl line or no command -v perl; ') . "rc=$nprc $npo");
+    # Windows without Git Bash (X3): Claude Code runs the hook commands in PowerShell there, where they fail, and a pre-tool hook that fails blocks its call,
+    # so install.sh refuses. A copy of install.sh that sees a Windows system name and no git.exe of Git for Windows stands for that system, with
+    # CLAUDE_CODE_GIT_BASH_PATH unset, naming a bash.exe that is not there, and naming a file that is no bash
+    my ($pkw, $wok) = $pkcopy->('inst-pkg-nogitbash', '"$(uname -s)"', '"MINGW64_NT-cg-selftest"', '/cmd/git.exe', '/cmd/cg-selftest-no-git.exe');
+    my $xset = "$ih/settings-nogitbash.json"; open(my $xsh, '>', $xset) or die; print $xsh '{"theme":"dark"}'; close $xsh; my @xbad;
+    for my $gbp (undef, '/nonexistent/cg-selftest/bash.exe', '/usr/bin/env') {
+      my ($o, $rc) = $runi->("$pkw/install.sh", {defined $gbp ? (CLAUDE_CODE_GIT_BASH_PATH => $gbp) : ()}, '--settings', $xset, '--dest', "$ih/guard-nogitbash", '--root', $ir1);
+      push @xbad, (defined $gbp ? "CLAUDE_CODE_GIT_BASH_PATH=$gbp: " : '') . "rc=$rc $o" unless $rc != 0 && $o =~ /needs Git for Windows/ && $o =~ /PowerShell/ && $o =~ /Nothing was copied/ }
+    check('installer: on Windows without Git Bash (no git.exe of Git for Windows, and no CLAUDE_CODE_GIT_BASH_PATH naming a bash that is there) install.sh refuses, says why, and copies and changes nothing', $wok && !@xbad && !-e "$ih/guard-nogitbash" && ($slurp->($xset) // '') eq '{"theme":"dark"}', ($wok ? '' : 'install.sh has no "$(uname -s)" or no /cmd/git.exe; ') . join(' | ', @xbad));
+    if ($onwin) {   # the way out the refusal names: CLAUDE_CODE_GIT_BASH_PATH naming this Git Bash's bash.exe
+      my $gbx = $wform->('/usr/bin/bash.exe') =~ s{/}{\\}gr;
+      my ($go2, $grc2) = $runi->("$pkw/install.sh", {CLAUDE_CODE_GIT_BASH_PATH => $gbx}, '--settings', $xset, '--dest', "$ih/guard-gitbashpath", '--root', $ir1);
+      check('installer, Windows: ... and installs when CLAUDE_CODE_GIT_BASH_PATH names a bash.exe that is there', $wok && $grc2 == 0 && -e "$ih/guard-gitbashpath/code-guard.pl" && $cmdsof->($xset) == $ncmd, "CLAUDE_CODE_GIT_BASH_PATH=$gbx rc=$grc2 $go2");
+    }
     # Windows (W8): under Git Bash, install.sh gives Python (a Windows program there) the guard folder and the root as C:/x. The hook commands then hold
     # the guard folder as Git Bash writes it (/c/x: the hooks run in Git Bash, and its perl opens the launcher) and the root as Claude Code sends it, with
     # / for each backslash (D:/x); the check that runs when the launcher is missing also takes the root's Windows spellings, in any letter case.

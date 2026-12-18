@@ -30,7 +30,9 @@ Requirements: macOS only (README.md, "Platform"); /usr/bin/perl, or else a perl 
 uninstall, and /usr/bin/git for rule 1's look into a clone; Claude Code 2.1.332 or later (`onFailure: "block"` needs 2.1.295;
 the PreSkillShellCommand group of the snippet needs 2.1.332: on an older version a skill's shell commands run unguarded, and
 2.1.331 opens each session with a warning dialog about the unknown event). To keep an older version from starting, set the
-managed setting `requiredMinimumVersion` to "2.1.332".
+managed setting `requiredMinimumVersion` to "2.1.332". On Windows, Git for
+Windows: Claude Code runs the hook commands in its Git Bash, and without it in PowerShell, where they fail and block every call they gate,
+so install.sh refuses to install from anywhere but Git Bash (or with CLAUDE_CODE_GIT_BASH_PATH naming the bash.exe Claude Code is to use).
 The hooks run perl without PERL5LIB, PERLLIB, PERL5OPT, PERL_UNICODE and PERLIO: when the environment Claude Code starts
 a hook with sets any of them, the launcher runs itself again without them.
 A lone surrogate escape (one that is not half of a pair) in the hook input is read as U+FFFD instead of stopping the hook.
