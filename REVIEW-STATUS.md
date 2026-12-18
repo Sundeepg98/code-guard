@@ -6,7 +6,7 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 
 ## How far it has been tested
 
-- Each fix adds self-test cases that fail at d0f8371649d0 and pass after the fix.
+- Each fix adds self-test cases that fail before the fix (at d0f8371649d0, and from F7 on also at the commit before the fix) and pass after it.
 - Full self-test runs, on Windows 11 with the perl that ships with Git for Windows (5.38.2), used a modified copy of selftest.pl: git pointed at Git for Windows' git, the symlink setup step prints instead of dying, and the installer block removed. They ran at F1, F1b, F2, F3, F4 and at 7ebf80362a2f, which holds F6 and the work under "Other work on this branch": 947 to 1031 checks passed, and the same 9 checks failed at every commit, the same 9 that fail at d0f8371649d0 on that machine.
 - At 7ebf80362a2f, 3 of the checks it adds failed on that machine as well, from the machine rather than the code: one needs a real symbolic link, and perl's symlink() there makes a copy; two look for the script's path in a summary cut to 120 characters, and that run's temporary folder made it 133 (with a shorter temporary folder both pass).
 - On macOS, 1056 checks passed at 7ebf80362a2f, on top of a7a330aab51f, as reported with that commit.
@@ -22,7 +22,7 @@ perl selftest.pl .
 
 Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check that passes there and fails here is a regression. Each commit message says what it fixes and why.
 
-## Fixed on this branch (5 findings, plus 1 found while fixing)
+## Fixed on this branch (6 findings, plus 1 found while fixing)
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
@@ -32,18 +32,18 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | F3 | critical | MCP tool calls could write the settings and guard files without the settings and guard-file checks. | a3675b6bc27c |
 | F4 | medium | The guard died on some hook input it should accept, and failed closed. | 74c7554af8e7 |
 | F6 | medium | A declined Workflow launch held the one-at-a-time slot for 180 s. Fixed for Workflow launches; its other two parts wait on the open question below. | 202494553440 |
+| F7 | medium | Rule 1's look into a partial clone could fetch missing objects from the network. | this commit |
 
 ## Other work on this branch
 
 - 7ebf80362a2f, external calls: a script listed in an optional `external-tools` file in the guard folder counts as an external call when it runs (a ledger entry, a line the External calls check asks for, the repeat hint), told apart by its kind, its words, the content of the input files and the values of the variables the list names for it. Without the file nothing changes. With or without it, `dig` and `nslookup` run from a script leave a possible-call note, and `perl -e 'alarm shift; exec @ARGV' SECONDS` is read like `timeout`, so the command it starts is the one judged. It adds 27 self-test checks.
 
-## Pending in this round (19)
+## Pending in this round (18)
 
 Code fixes, one commit each, each with self-test cases that fail before the fix and pass after it:
 
 | Item | Severity | What is wrong |
 |---|---|---|
-| F7 | medium | Rule 1's look into a partial clone can fetch missing objects from the network. Its new self-test case is written and kept locally until the fix is ready. |
 | F8 | medium | The 7-day clean-up dates a session folder by one file, not by activity, so it can delete a live session's folder mid-turn. |
 | F11 | medium | Approval and stop words match anywhere in a message, so a negated or unrelated mention counts. |
 | F12 | medium | git commands that rewrite the working tree (checkout, reset --hard, stash, merge and others) can replace a tracked .claude/settings.json without the settings rule seeing it. |
@@ -110,7 +110,7 @@ Also in this round, one commit each:
 
 ## Plans
 
-1. **Finish this round.** It resumed on top of 7ebf80362a2f; the next item is F7.
+1. **Finish this round.** It resumed on top of 7ebf80362a2f; the next item is F8.
 2. **Cross-platform port.** code-guard should work on any machine Claude Code runs on: macOS, Linux, and Windows with Git for Windows. Nothing that works on macOS today may change. The work:
    - Paths: one normalisation for every path the guard compares (drive letters, backslashes, `/c/` forms, case on case-insensitive file systems), so the scope check (F5) and the settings and guard-folder protection hold for every spelling.
    - Process start times without the macOS-only `ps -o lstart` (`/proc` on Linux, a Windows equivalent).
@@ -125,10 +125,6 @@ Also in this round, one commit each:
    - CI on macos-latest, ubuntu-latest and windows-latest.
    - README and INSTALL.md: install steps for each OS and the known differences.
 3. **Before anything merges to main:** an independent check of every fix, then the owner's decision.
-
-## Not on this branch
-
-- F7's new self-test case: written, and kept locally until its fix is ready.
 
 ## Open question for the owner
 

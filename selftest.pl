@@ -642,6 +642,22 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
       ($o, $rc) = $run->('fam-cl1', 'Bash', "git clone git${AT}github.com:example-org/fam-repo.git $t/fam-cl1", 'fam-cl1-a'); $m = $reason->($o);
       check('clone hint: ... and a clone whose branch is where origin/BRANCH is gets no such sentence (the control)', denied($o) && $m =~ /is already cloned at/ && index($m, 'Its working tree') < 0, $m);
     }
+    {   # a partial (blobless) clone: the look into it reads only what the clone holds, and a blob it lacks is not fetched from its promisor remote (here a file:// path: nothing goes on the network)
+      local @ENV{qw(GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM)} = ('/dev/null', '/dev/null');
+      my $pc = "$org/partial-repo"; my $or = "$t/partial-origin.git";
+      system($gitbin, 'clone', '-q', '--bare', $cl, $or) == 0 or die "git clone --bare\n";
+      system($gitbin, '-C', $or, 'config', 'uploadpack.allowFilter', 'true') == 0 or die "git config\n";
+      system($gitbin, 'clone', '-q', '--filter=blob:none', '--no-checkout', "file://$or", $pc) == 0 or die "git clone --filter\n";
+      my $miss = sub { my $n = () = qx(\Q$gitbin\E -C \Q$pc\E rev-list --objects --all --missing=print) =~ /^\?/mg; return $n };
+      my $m0 = $miss->();
+      ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'fam-partial', tool_name => 'Bash', tool_input => {command => "$gh 'repos/example-org/partial-repo/contents/a.txt?ref=main'"}, tool_use_id => 'fam-partial-a'});
+      my $m1 = $miss->();
+      check("rule 1 partial clone: a read of a file whose blob the clone lacks fetches nothing into it, and the hint says the clone lacks it (objects missing: $m0 before, $m1 after)", $m0 > 0 && $m1 == $m0 && $o =~ /is not in the clone yet/ && $o !~ /already has it/, $o);
+      my ($bl) = qx(\Q$gitbin\E -C \Q$pc\E rev-list --objects --all --missing=print) =~ /^\?([0-9a-f]{40})$/m;
+      ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'fam-partial2', tool_name => 'Bash', tool_input => {command => "$gh repos/example-org/partial-repo/git/blobs/" . ($bl // 'none')}, tool_use_id => 'fam-partial-b'});
+      my $m2 = $miss->();
+      check("rule 1 partial clone: a read of a blob at a SHA the clone lacks (the batch look) fetches nothing either, and is not blocked as a pinned read the clone holds (objects missing: $m1 before, $m2 after)", defined $bl && $m2 == $m1 && $o !~ /never changes/, $o);
+    }
   }
 }
 # ---- Four softer rules: the possible-call notes, the report line, the repeat hint, the approval ----

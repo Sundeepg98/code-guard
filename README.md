@@ -37,7 +37,7 @@ Everything is under `~/.claude/code-guard/state` (folders 0700, files 0600): a l
 
 - macOS (see "Platform" below).
 - Claude Code 2.1.295 or later (the hooks use `onFailure: "block"`). Tested on 2.1.351.
-- `/usr/bin/perl`, the system Perl, with core modules only (tested: 5.34.1); `/bin/bash`; `python3` for install and uninstall (tested: 3.9.6); `/usr/bin/git` for the look into a clone that rule 1 makes (tested: Apple Git 2.50.1).
+- `/usr/bin/perl`, the system Perl, with core modules only (tested: 5.34.1); `/bin/bash`; `python3` for install and uninstall (tested: 3.9.6); `/usr/bin/git` for the look into a clone that rule 1 makes (tested: Apple Git 2.50.1). The look never fetches: in a partial clone (`git clone --filter=blob:none`), a file or object the clone has not downloaded reads as not in the clone.
 - A guard folder and a root whose paths use only letters, digits, `.`, `_`, `-` and `/`: the paths go into the hook commands unquoted, and the installer refuses anything else.
 
 ## Install

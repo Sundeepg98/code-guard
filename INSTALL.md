@@ -646,8 +646,10 @@ to leave a session that is already running.
   log/guard-YYYYMMDD.log. A missing tool_input, null, 0, false and "" are read as an empty object, as
   before. PostToolUse, PostToolUseFailure, Stop and SubagentStop ignore the shape: they never deny,
   block or fail because of it.
-- **Rule 1 can't ask the clone** (git is missing, the clone is damaged, git can't read the ref, or
-  git takes longer than probe-secs): a commit, history, blob, tree, comparison, branch-head or
+- **Rule 1 can't ask the clone** (git is missing, the clone is damaged, git can't read the ref,
+  git takes longer than probe-secs, or a git older than 2.44 is asked about an object that a partial clone
+  has not downloaded: the guard's git may not fetch, and only git 2.44 and later can answer "missing"
+  without trying): a commit, history, blob, tree, comparison, branch-head or
   git fetch call is allowed and recorded like any external call, and log/errors.log says why
   ("rule 1: clone check failed for ORG/REPO (commit), the call is allowed" or "rule 1: unparseable
   ref in a ..."). Rule 1 is about waste, not safety, so it never denies when it can't tell. The checks of one

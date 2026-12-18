@@ -3082,10 +3082,13 @@ sub clone_deny {
   return {soft => 1, marker => 'clonehint', key => lc("$org/$repo"), tag => 'clone', given => ' (already cloned; clone hint already given)',   # a hint: the first clone of a repo that is already cloned is denied per repo per session, later ones go through
     msg => "$org/$repo is already cloned at $p (HEAD " . head_sha($p) . ', ' . fetch_age($p) . "). Use that clone.$wt If it needs newer commits, refresh it once with git -C $p fetch origin BRANCH (or git -C $p fetch origin for every branch). This is a hint, shown once per repo per session, so running the same clone again sends it."};
 }
+sub git_child_env {   # the environment of the guard's own git children, which only look into a clone: no optional locks, and no fetch. In a partial clone a missing object is not fetched from the clone's remote (GIT_NO_LAZY_FETCH, git 2.44 and later) and reads as not in the clone; an older git, which ignores that, is refused every transport (GIT_ALLOW_PROTOCOL), so its look fails and the call is allowed, as for any failed look; and git never prompts
+  @ENV{qw(GIT_OPTIONAL_LOCKS GIT_NO_LAZY_FETCH GIT_ALLOW_PROTOCOL GIT_TERMINAL_PROMPT)} = ('0', '1', 'none', '0');
+}
 sub git_has {
   my ($p, $spec) = @_;
   my $pid = open(my $fh, '-|'); return 0 unless defined $pid;
-  if (!$pid) { open STDERR, '>', '/dev/null'; $ENV{GIT_OPTIONAL_LOCKS} = '0'; my $git = -x '/usr/bin/git' ? '/usr/bin/git' : 'git'; exec $git, '-C', $p, 'cat-file', '-e', $spec; exit 127 }
+  if (!$pid) { open STDERR, '>', '/dev/null'; git_child_env(); my $git = -x '/usr/bin/git' ? '/usr/bin/git' : 'git'; exec $git, '-C', $p, 'cat-file', '-e', $spec; exit 127 }
   my @x = <$fh>; close $fh; return $? == 0 ? 1 : 0;
 }
 sub local_spec {   # what a file read at $ref is answered from: (what the command shows, what git reads), or () when the clone lacks it. A branch is read as origin/NAME, where the remote had it at the last fetch (a local branch of that name can be behind it or hold unpushed commits), a tag as refs/tags/NAME, a commit SHA as given, and HEAD as origin/HEAD, or as the clone's HEAD when it has no origin/HEAD
@@ -3169,7 +3172,7 @@ sub clone_probe {   # one answer per spec: {sha, type}, undef (not in the clone)
   my $pid = fork; die "fork: $!\n" unless defined $pid;
   if (!$pid) {
     close $cout; close $rin; open STDIN, '<&', $cin or exit 127; open STDOUT, '>&', $rout or exit 127; open STDERR, '>', '/dev/null';
-    $ENV{GIT_OPTIONAL_LOCKS} = '0'; { no warnings; exec {$git} $git, '-C', $p, 'cat-file', '--batch-check' } exit 127;
+    git_child_env(); { no warnings; exec {$git} $git, '-C', $p, 'cat-file', '--batch-check' } exit 127;
   }
   close $cin; close $rout;
   my $wp = fork; die "fork: $!\n" unless defined $wp;   # a child feeds the specs, so a long list can't block on a full pipe while git waits for us to read

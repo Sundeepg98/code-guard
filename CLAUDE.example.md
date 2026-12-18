@@ -6,7 +6,7 @@ The table at the end says which part of code-guard checks each rule and what Cla
 
 ## Layout the guard assumes
 
-- Clones of your GitHub repos are at `repos/github.com/ORG/REPO/` under the root, full ones: every branch, the whole history. Rule 1 answers a GitHub read from there. A read about a repo that is not cloned there is not held by rule 1, though it still counts as an external call.
+- Clones of your GitHub repos are at `repos/github.com/ORG/REPO/` under the root, full ones: every branch, the whole history. Rule 1 answers a GitHub read from there. A partial clone (`git clone --filter=blob:none`) works, but the guard never downloads into it: a file whose content the clone has not fetched reads as not in the clone. A read about a repo that is not cloned there is not held by rule 1, though it still counts as an external call.
 - Notes, results and anything else that Claude should check before it asks a service live under the root too; the guard doesn't read them, the rule below tells Claude to.
 
 ## Rules for every session and agent
