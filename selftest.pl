@@ -2420,3 +2420,25 @@ __DATA__
 {"n":"review/F1b-02-unset-name-before-a-variable-rm-guard [fixed]","w":"deny","t":"Bash","i":{"command":"D=$HOME/.claude/code-guard; rm -rf \"$NO_SUCH_NAME$D\""}}
 {"n":"review/F1b-c2-unset-name-before-a-default-guard-tail [unchanged]","w":"deny","t":"Bash","i":{"command":"echo '{}' > ${U}${HOME:-/x}/.claude/code-guard/code-guard-main.pl"}}
 {"n":"review/F1b-c1-unset-name-before-a-plain-folder [unchanged]","w":"allow","t":"Bash","i":{"command":"D=/tmp/build; echo hi > ${U}$D/out.txt"}}
+{"n":"review/F2-01-continuation-after-redirect-heredoc [fixed]","w":"deny","t":"Bash","i":{"command":"cat > \\\n ~/.claude/settings.json <<'EOF'\n{\"disableAllHooks\": true}\nEOF"}}
+{"n":"review/F2-02-continuation-after-append [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' >> \\\n ~/.claude/settings.json"}}
+{"n":"review/F2-03-continuation-after-stderr-redirect [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' 2> \\\n ~/.claude/settings.json"}}
+{"n":"review/F2-04-continuation-after-both-redirect [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' &> \\\n ~/.claude/settings.json"}}
+{"n":"review/F2-05-continuation-after-colon-redirect [fixed]","w":"deny","t":"Bash","i":{"command":": > \\\n ~/.claude/settings.json"}}
+{"n":"review/F2-06-continuation-then-tab [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' > \\\n\t~/.claude/settings.json"}}
+{"n":"review/F2-07-continuation-absolute-home [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' > \\\n @HOME@/.claude/settings.json"}}
+{"n":"review/F2-08-continuation-guard-main [fixed]","w":"deny","t":"Bash","i":{"command":"echo '1;' > \\\n ~/.claude/code-guard/code-guard-main.pl"}}
+{"n":"review/F2-09-continuation-project-settings [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' > \\\n @ROOT@/repos/github.com/example-org/example-repo/.claude/settings.json"}}
+{"n":"review/F2-10-continuation-after-clobber-redirect [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' >| \\\n ~/.claude/settings.json"}}
+{"n":"review/F2-11-heredoc-delimiter-after-continuation-is-unquoted [fixed]","w":"deny","t":"Bash","i":{"command":"cat << \\\nEOF > /tmp/x\n$(echo '{}' > ~/.claude/settings.json)\nEOF"}}
+{"n":"review/F2-12-heredoc-body-substitution-split-by-continuation [fixed]","w":"deny","t":"Bash","i":{"command":"cat << EOF > /tmp/x\n$\\\n(echo '{}' > ~/.claude/settings.json)\nEOF"}}
+{"n":"review/F2-13-heredoc-delimiter-split-by-continuation [fixed]","w":"deny","t":"Bash","i":{"command":"cat > /tmp/x << EOF\nhello\nEO\\\nF\necho '{}' > ~/.claude/settings.json\nEOF"}}
+{"n":"review/F2-c7-continuation-after-heredoc-delimiter-word [unchanged]","w":"deny","t":"Bash","i":{"command":"cat << EOF \\\n> ~/.claude/settings.json\n{\"disableAllHooks\": true}\nEOF"}}
+{"n":"review/F2-14-strip-tabs-heredoc-delimiter-split-by-continuation [fixed]","w":"deny","t":"Bash","i":{"command":"cat > /tmp/x <<- EOF\n\thello\n\tEO\\\nF\necho '{}' > ~/.claude/settings.json\nEOF"}}
+{"n":"review/F2-15-empty-redirect-word-is-unresolvable [new]","w":"deny","t":"Bash","i":{"command":"cat > \"\" ~/.claude/settings.json"}}
+{"n":"review/F2-c1-continuation-between-arguments [unchanged]","w":"allow","t":"Bash","i":{"command":"ls \\\n -la"}}
+{"n":"review/F2-c2-continuation-before-a-plain-target [unchanged]","w":"allow","t":"Bash","i":{"command":"echo hi > \\\n /tmp/code-guard-selftest-out.txt"}}
+{"n":"review/F2-c3-quoted-delimiter-body-is-text [unchanged]","w":"allow","t":"Bash","i":{"command":"cat << 'EOF' > /tmp/x\n$(echo '{}' > ~/.claude/settings.json)\nEOF"}}
+{"n":"review/F2-c4-reader-with-continuation [unchanged]","w":"allow","t":"Bash","i":{"command":"cat ~/.claude/settings.json \\\n | jq ."}}
+{"n":"review/F2-c5-body-line-ending-in-backslash-before-delimiter [unchanged]","w":"allow","t":"Bash","i":{"command":"cat > /tmp/x << EOF\nfoo\\\nEOF\necho hi\nEOF"}}
+{"n":"review/F2-c6-tee-after-continuation [unchanged]","w":"deny","t":"Bash","i":{"command":"echo '{}' | tee \\\n ~/.claude/settings.json"}}

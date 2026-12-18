@@ -1495,8 +1495,9 @@ sub cfg_lex {   # a small sh lexer for the settings check: simple commands with 
     my $raw = substr($s, $pos, $next - $pos); $CFG_LIVE{$raw} = 1 if $closed;
     return ($raw, $next);
   };
+  my $skipbl = sub { while ($i < $n) { my $c = substr($s, $i, 1); if ($c eq ' ' || $c eq "\t") { $i++ } elsif ($c eq '\\' && substr($s, $i + 1, 1) eq "\n") { $i += 2 } else { last } } };   # blanks, and a backslash-newline, which joins the lines: sh reads it as nothing
   my $word = sub {
-    $i++ while $i < $n && substr($s, $i, 1) =~ /[ \t]/;
+    $skipbl->();
     my ($t, $any) = ('', 0); $wgl = 0;
     while ($i < $n) {
       my $c = substr($s, $i, 1);
@@ -1531,14 +1532,24 @@ sub cfg_lex {   # a small sh lexer for the settings check: simple commands with 
     my $c = substr($s, $i, 1);
     if ($c eq "\n") { $flush->(); if (defined $hb_nl && $i == $hb_nl) { $i = $hb_next; undef $hb_nl; undef $hb_next; next } $i++; next }
     if ($c eq ' ' || $c eq "\t") { $i++; next }
+    if ($c eq '\\' && substr($s, $i + 1, 1) eq "\n") { $i += 2; next }   # a backslash-newline: a blank
     if ($c eq '#') { my $j = index($s, "\n", $i); $i = $j < 0 ? $n : $j; next }
     if (substr($s, $i, 3) eq '<<<') { $i += 3; my $hs = $word->(); $cur->{hs} .= "$hs\n" if defined $hs; next }
     if (substr($s, $i, 2) eq '<<') {
       $i += 2; my $strip = 0; if (substr($s, $i, 1) eq '-') { $strip = 1; $i++ }
-      $i++ while $i < $n && substr($s, $i, 1) =~ /[ \t]/; my $d0 = $i; my $d = $word->() // ''; my $dq = substr($s, $d0, $i - $d0) =~ /['"\\]/ ? 1 : 0;   # a quoted delimiter makes the body plain text
-      my $nl = defined $hb_nl ? $hb_nl : index($s, "\n", $i); next if $nl < 0;
-      my $p = defined $hb_next ? $hb_next : $nl + 1; my $body = '';
-      while ($p < $n) { my $e = index($s, "\n", $p); $e = $n if $e < 0; my $l = substr($s, $p, $e - $p); $p = $e + 1; my $cmp = $l; $cmp =~ s/^\t+// if $strip; last if $cmp eq $d; $body .= "$l\n" }
+      $skipbl->(); my $d0 = $i; my $d = $word->() // ''; (my $dr = substr($s, $d0, $i - $d0)) =~ s/\\(.)/$1 eq "\n" ? '' : "\\$1"/gse; my $dq = $dr =~ /['"\\]/ ? 1 : 0;   # a quoted delimiter makes the body plain text (a backslash-newline in it quotes nothing: it joins the lines)
+      my $nl = $hb_nl; unless (defined $nl) { $nl = $i - 1; while (($nl = index($s, "\n", $nl + 1)) >= 0) { my $k = $nl; $k-- while $k > $i && substr($s, $k - 1, 1) eq '\\'; last unless ($nl - $k) % 2 } }   # the end of the line that holds the <<, past a backslash-newline
+      next if $nl < 0;
+      my $p = defined $hb_next ? $hb_next : $nl + 1; my $body = ''; my ($acc, $acc0);
+      while ($p < $n) {
+        my $e = index($s, "\n", $p); $e = $n if $e < 0; my $l = substr($s, $p, $e - $p); $p = $e + 1; my $cmp = $l; $cmp =~ s/^\t+// if $strip; last if $cmp eq $d;
+        unless ($dq) {   # an unquoted delimiter: sh joins a line that ends in a backslash to the next one before it compares the line with the delimiter, so EO<backslash-newline>F ends the body (tabs are stripped from the first line only)
+          $acc0 = length $body unless defined $acc; $acc = defined $acc ? $acc . $l : $cmp;
+          if ($acc =~ /(\\+)\z/ && length($1) % 2) { chop $acc } else { if ($acc eq $d) { substr($body, $acc0) = ''; last } undef $acc }
+        }
+        $body .= "$l\n";
+      }
+      $body =~ s/\\(.)/$1 eq "\n" ? '' : "\\$1"/gse unless $dq;   # and the body it hands on has no backslash-newline
       ($hb_nl, $hb_next) = ($nl, $p > $n ? $n : $p); $cur->{here} .= $body;
       unless ($dq) { my @b = cfg_body_subs($body); if (@b) { if (($CFG_FLAG{nsub} += @b) > 300) { cfg_cap('more than 300 command substitutions', 1) } else { push @{$cur->{subs}}, @b } } }
       next;
@@ -2303,6 +2314,10 @@ sub cfg_opaque {   # [why, what, 'opaque', who] for each command that names a pr
     $prev = $i;
     for my $sb (@{$c->{subs}}) { push @hits, cfg_opaque($sb, $cw, $depth + 1) }   # command substitution inside an unquoted here-document: judged on its own
     for my $t (@{$c->{r}}, @{$c->{rw}}) {   # a redirect that writes: whatever the command is
+      if (!length $t) {   # a redirect whose target is the empty word: what it writes can't be told, so the command's words are judged as targets
+        for my $w (@{$c->{w}}) { my $n = cfg_names_word($w, $cw, \%vars, 1, !$c->{gl}{$w}) or next; push @hits, [$n->[0], $n->[1], 'opaque', length $b ? "$b, with a redirect whose target can't be read" : "a redirect whose target can't be read"]; last }
+        next;
+      }
       my $n = cfg_names_word($t, $cw, \%vars, 1, !$c->{gl}{$t}) or next;
       push @hits, [$n->[0], $n->[1], 'opaque', length $b ? "$b, with a redirect that writes to it" : 'a redirect that writes to it'];
     }
