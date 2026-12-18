@@ -3427,6 +3427,10 @@ EOD
   check('clean-up: a decision log dated 8 days ago is removed, and one dated 6 days ago stays', !-e $lg{8} && -e $lg{6}, join(', ', map { "$_ days: " . (-e $lg{$_} ? 'kept' : 'gone') } 8, 6));
   my $eold = 0; if (open my $eh, '<', $el) { while (<$eh>) { $eold = 1 if /selftest error line of 8 days ago/ } close $eh }
   check('clean-up: errors.log last written 8 days ago is removed (its old line is gone; a later error starts a new file)', !$eold, -e $el ? 'its old line is still there' : 'removed');
+  my $eh6; my $e6 = (open($eh6, '>>', $el) && (print {$eh6} "selftest error line of 6 days ago\n") && close($eh6)) ? 1 : 0; my $w6 = time - 6 * 86400; utime($w6, $w6, $el); $age->("$ps/.pruned");   # errors.log again, last written 6 days ago, and the clean-up due again (its marker aged)
+  $say->('pr-own', 'carry on with the next step');   # this message runs the clean-up again
+  my $e6kept = 0; if (open my $eh, '<', $el) { while (<$eh>) { $e6kept = 1 if /selftest error line of 6 days ago/ } close $eh }
+  check('clean-up: ... and errors.log last written 6 days ago stays (its line is still there after the next clean-up)', $e6 && $e6kept, !$e6 ? 'errors.log could not be written' : -e $el ? 'its line is gone' : 'removed');
 }
 # ---- What it stores: tokens, passwords and credentials in URLs are masked in the ledger and in saved outputs, no file under the state folder keeps one in clear, and the folders it makes are 0700 and its records 0600 ----
 {
