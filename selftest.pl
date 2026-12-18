@@ -281,7 +281,7 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   my @g21want = sort((grep { $g21rec{$_} } @g21pre), 'Workflow');
   my %g21tev = map { $_ => 1 } qw(PreToolUse PreSkillShellCommand PostToolUse PostToolUseFailure);   # the events whose groups take a matcher
   my $wiring = sub {   # what is wrong in a hooks object: [events, commands and modes], [timeouts], [onFailure], [gated tools], [post-tool tools], [fields]
-    my ($hk) = @_; $hk = {} unless ref $hk eq 'HASH'; my (@m, @to, @fl, @tl, @po, @fd); my $n = 0;
+    my ($hk) = @_; $hk = {} unless ref $hk eq 'HASH'; my (@m, @to, @fl, @tl, @po, @fd, @op); my $n = 0;
     for my $ev (sort keys %$hk) {
       for my $g (@{ref $hk->{$ev} eq 'ARRAY' ? $hk->{$ev} : []}) {
         if (ref $g eq 'HASH') {
@@ -291,6 +291,8 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
         for my $c (@{ref $g eq 'HASH' && ref $g->{hooks} eq 'ARRAY' ? $g->{hooks} : []}) {
           my $hc = ref $c eq 'HASH' ? $c : {}; $n++; my ($md) = ($hc->{command} // '') =~ /code-guard\.pl"? (\w+) /;
           push @fd, "$ev hook field $_" for grep { !/^(?:type|command|timeout|onFailure)$/ } sort keys %$hc;
+          my ($om, $oo) = ($hc->{command} // '') =~ /exec '\@PERL\@' "\$G\/code-guard\.pl" (\w+)([^;]*);/;
+          push @op, "$ev " . (defined $om ? "runs $om with" . ($oo eq '' ? ' no options' : $oo) : 'starts no guard') unless defined $oo && $oo eq q{ --root '@ROOT@' --state "$G/state"};
           push @fd, "$ev hook type " . ($hc->{type} // 'none') unless ($hc->{type} // '') eq 'command';
           push @m, "$ev runs " . ($md // 'no mode') unless defined $emode{$ev} && ($md // '') eq $emode{$ev};
           push @to, "$ev timeout " . ($hc->{timeout} // 'none') unless ($hc->{timeout} // '') eq '30';
@@ -312,7 +314,7 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
       push @po, "$ev takes @pt" unless "@pt" eq "@g21want";
       push @po, "$ev groups @gm" unless @gm == 2 && (grep { $_ eq 'mcp__.*' } @gm) == 1;
     }
-    return [\@m, \@to, \@fl, \@tl, \@po, \@fd];
+    return [\@m, \@to, \@fl, \@tl, \@po, \@fd, \@op];
   };
   my $broken = sub { my ($cut) = @_; my $c = eval { $J->decode($tmpl)->{hooks} }; eval { $cut->($c) } if ref $c eq 'HASH'; return $wiring->($c) };
   my $real = $wiring->(eval { $J->decode($tmpl)->{hooks} });
@@ -331,6 +333,8 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   my $shelled = $broken->(sub { $_[0]{Stop}[0]{hooks}[0]{shell} = 'powershell' });
   check('snippet: the PostToolUse and PostToolUseFailure matchers name exactly the tools whose calls the guard records in its pre hook (asked of the guard: pre runs once on each gated tool and on an MCP tool, with an input it records) and Workflow, every result of which the post hook reads, and a second group in each takes every MCP tool; a copy with Bash dropped from the PostToolUse matcher is caught (G21-1)', $g21rec{mcp__example__g21} && @g21want > 1 && !@{$real->[4]} && @{$postcut->[4]}, "the guard records @g21want, and MCP calls: " . ($g21rec{mcp__example__g21} ? 'yes' : 'no') . "; @{$real->[4]} | caught: @{$postcut->[4]}");
   check('snippet: each hook group holds only its hooks and, on the tool events, its matcher, and each hook only type "command", command, timeout and onFailure; copies with an "if" filter on a pre-tool hook and a "shell" field on Stop are caught (G21-1)', !@{$real->[5]} && @{$iffed->[5]} && @{$shelled->[5]}, "@{$real->[5]} | caught: @{$iffed->[5]}; @{$shelled->[5]}");
+  my $norooted = $broken->(sub { $_[0]{PreToolUse}[0]{hooks}[0]{command} =~ s/("\$G\/code-guard\.pl" pre) --root '\@ROOT\@'/$1/ });
+  check('snippet: each hook command starts the guard with its mode and the two options the launcher needs, --root \'@ROOT@\' and --state "$G/state", and nothing else; a copy with --root dropped from a pre-tool command, whose fallback text still holds @ROOT@, is caught (G21-2)', !@{$real->[6]} && @{$norooted->[6]}, "@{$real->[6]} | caught: @{$norooted->[6]}");
   my $sh = sub { my ($cmd, $cwd) = @_; my $f = "$t/sh.json"; open my $fh, '>', $f or die; print $fh $J->encode({session_id => 'selftest', cwd => $cwd, hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => 'ls'}}); close $fh;
     my $out = qx(/bin/sh -c @{[quotemeta $cmd]} < @{[quotemeta $f]} 2>&1); return ($out, $? >> 8) };
   ($o, $rc) = $sh->($h->{PreToolUse}[0]{hooks}[0]{command}, "$root/sub");
@@ -341,6 +345,16 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   check('missing launcher: Stop is never blocked', $rc == 0 && $o !~ /\S/, "rc=$rc $o");
   ($o, $rc) = $sh->($h->{PreSkillShellCommand}[0]{hooks}[0]{command}, "$root/sub");
   check('missing launcher: a skill\'s shell command under the root is blocked too, with both forms of the answer', $rc == 0 && denied($o) && $o =~ /"hookEventName":"PreSkillShellCommand"/ && $o =~ /"decision":"block"/ && $o =~ /"reason":"code-guard: its launcher/, "rc=$rc $o");
+  # G21-2: every hook command's fallback runs, the MCP group's too: with the launcher missing, each pre-tool command blocks a call under the root and
+  # lets one elsewhere through, and every other command exits 0 with no output in both places
+  my (@g21f, $g21n);
+  for my $ev (sort keys %$h) { for my $gi (0 .. $#{$h->{$ev}}) { for my $hk (@{$h->{$ev}[$gi]{hooks} // []}) {
+    $g21n++; my $pre = ($emode{$ev} // '') eq 'pre'; my $at = "$ev\[$gi\]" . (defined $h->{$ev}[$gi]{matcher} ? " ($h->{$ev}[$gi]{matcher})" : '');
+    my ($oi, $ri) = $sh->($hk->{command} // '', "$root/sub"); my ($oe, $re) = $sh->($hk->{command} // '', '/');
+    push @g21f, "$at under the root: rc=$ri $oi" unless $ri == 0 && ($pre ? denied($oi) && $oi =~ /missing or unreadable/ : $oi !~ /\S/);
+    push @g21f, "$at elsewhere: rc=$re $oe" unless $re == 0 && $oe !~ /\S/;
+  } } }
+  check('missing launcher: every hook command falls back on its own, the MCP group\'s too: each pre-tool command blocks a call under the root and lets one elsewhere through, and every other command exits 0 with no output (G21-2)', ($g21n // 0) == 10 && !@g21f, ($g21n // 0) . ' commands run; ' . join(' | ', @g21f));
 } else { check('snippet: settings.snippet.json can be read (the hook commands and their wiring are checked from it)', 0, "$dir/settings.snippet.json: $!") }
 }}; part_end();
 # ---- The perl the self-test runs (GX1-1): the guard and every driver run with the perl that runs this self-test, never /usr/bin/perl by name ----
