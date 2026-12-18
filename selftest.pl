@@ -2518,6 +2518,81 @@ eval {{
     check('remote isolation (F39): a Workflow launch whose script sets an isolation key to "remote" in any spelling (a quoted or computed key, an assignment, a template string, a line break) or takes it from a constant, or whose tool_input asks for it, is refused for remote isolation; a script with the words only in other text, or with worktree isolation, launches', !@ibad, join(' | ', @ibad));
   }}; part_end();
 
+  # 5.2d remote isolation, the spellings the text check missed (G39-1 to G39-3): an escape in a string or a name, read as JavaScript reads it; a comment between the key, the bracket and the colon; the key taken from a constant, or both words passed as strings
+  eval {{
+    my @remote = (
+      ['a \u escape in the value', q{return await agent("x", {isolation: 'remot\u0065'})}],
+      ['a \u{...} escape in the value', q{return await agent("x", {isolation: 'remot\u{65}'})}],
+      ['a \x escape in the value', q{return await agent("x", {isolation: "rem\x6fte"})}],
+      ['a legacy octal escape in the value', q{return await agent("x", {isolation: 're\155ote'})}],
+      ['a backslash before a letter that needs none', q{return await agent("x", {isolation: 're\mote'})}],
+      ['a line continuation in the value', qq{return await agent("x", {isolation: 'rem\\\note'})}],
+      ['a \u escape in the key', q{return await agent("x", {isol\u0061tion: 'remote'})}],
+      ['a block comment before the colon', q{return await agent("x", {isolation /* the mode */ : 'remote'})}],
+      ['a line comment before the colon', qq{return await agent("x", {isolation // the mode\n  : 'remote'})}],
+      ['a comment inside a bracketed key', q{const o = {}; o['isolation' /* the mode */] = 'remote'; return await agent("x", o)}],
+      ['the key taken from a constant', q{const k = 'isolation'; const o = {}; o[k] = 'remote'; return await agent("x", o)}],
+      ['both words as strings of a call', q{const o = {}; Reflect.set(o, "isolation", "remote"); return await agent("x", o)}],
+    );
+    my @free = (['the key as a string with worktree isolation', q{const k = 'isolation'; return await agent("x", {[k]: 'worktree'})}], ['an escaped backslash, not an escaped letter', q{return await agent("x", {isolation: 'worktree', note: "rem\\\\ote"})}]);
+    my (@ibad, $k);
+    for my $c (@remote) { ($o, $rc) = $wf->('wf-iso2', 'wf-iso2-r' . ++$k, script => $c->[1]); push @ibad, "$c->[0]: " . (denied($o) ? $reason->($o) : 'allowed') unless denied($o) && $reason->($o) =~ /remote isolation runs workflow agents in the cloud/ }
+    my $af = "$state/workflows/active.json"; my $saved = -e $af ? do { open(my $ah, '<', $af) or die "$af: $!"; local $/; my $x = <$ah>; close $ah; $x } : undef;   # the runs listed so far stay out of the free launches, and come back after them
+    for my $c (@free) { unlink $af; ($o, $rc) = $wf->('wf-iso2', 'wf-iso2-f' . ++$k, script => $c->[1]); push @ibad, "$c->[0]: " . $reason->($o) unless $rc == 0 && !denied($o) }
+    if (defined $saved) { open(my $ah, '>', $af) or die "$af: $!"; print $ah $saved; close $ah } else { unlink $af }
+    check('remote isolation (G39-1 to G39-3): a script that spells it with an escape JavaScript reads (\u, \u{}, \x, a legacy octal, a backslash before a plain letter, a line continuation, \u in the key), with a comment between the key, the bracket and the colon, with the key taken from a constant, or with both words as strings of a call, is refused for remote isolation; the key as a string with worktree isolation, and an escaped backslash, stay free', !@ibad, join(' | ', @ibad));
+  }}; part_end();
+
+  # 5.2e the script a launch runs, read where it is (G39-4): the file scriptPath names (from the session's folder when the path is relative), and the saved workflow a launch names: NAME.js in the .claude/workflows of the session's folder and of each folder above it up to the repository root, and in the personal folder (CLAUDE_CONFIG_DIR/workflows when that is set, else ~/.claude/workflows). A name with no such file (a bundled or plugin workflow) is judged by its name; a scriptPath that can't be read is refused
+  eval {{
+    require File::Path; my $ws = "$root/wfsaved";   # under the root: the guard does not judge a session whose folder is outside it
+    my $remote = q{return await agent("x", {isolation: 'remote'})}; my $wtree = q{return await agent("x", {isolation: 'worktree'})};
+    my $put = sub { my ($f, $text) = @_; (my $d = $f) =~ s{/[^/]+\z}{}; File::Path::make_path($d); open(my $fh, '>', $f) or die "$f: $!"; print $fh $text; close $fh };
+    File::Path::make_path("$ws/repo/.git", "$ws/repo/a/b", "$ws/dir.js", "$ws/rel");
+    $put->("$ws/repo/.claude/workflows/rmt-proj.js", $remote); $put->("$ws/repo/.claude/workflows/free-proj.js", $wtree);
+    $put->("$ws/.claude/workflows/rmt-above.js", $remote);   # above the repository root, where Claude Code does not look
+    $put->("$ws/home/.claude/workflows/rmt-home.js", $remote); $put->("$ws/cfg/workflows/rmt-cfg.js", $remote); $put->("$ws/rel/wf/rmt-rel.js", $remote); $put->("$ws/free.js", $wtree);
+    $put->("$ws/repo/.claude/workflows/other-file.js", "export const meta = {name: 'rmt-meta', description: 'a saved workflow whose file has another name'}\n$remote");   # named by its meta block
+    $put->("$ws/big.js", '// ' . ('x' x 4_000_000) . "\nreturn 1");   # over 4 MB
+    File::Path::make_path("$ws/repo2/.git", "$ws/repo3/.git"); $put->("$ws/repo2/.claude/workflows/rmt-big.js", (' ' x 4_000_001) . $remote); $put->("$ws/repo3/.claude/workflows/rmt-locked.js", $remote);
+    my $lockf = "$ws/repo3/.claude/workflows/rmt-locked.js"; chmod 0, $lockf; my $lkh; my $locked = open($lkh, '<', $lockf) ? do { close $lkh; 0 } : 1;   # where a file set unreadable can still be read (Windows, root), that case is skipped
+    my $onwin = ($^O eq 'msys' || $^O eq 'cygwin') ? 1 : 0;
+    my $wform = sub { my $p = shift; my $x = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $y = qx(cygpath -w \Q$p\E 2>/dev/null) // ''; chomp $y; $y }; return length($x // '') ? $x : $p };   # a path as Claude Code gives it on Windows
+    my $below = "$ws/repo/a/b";
+    my @c = (   # [what, tool_input, the session's folder, CLAUDE_CONFIG_DIR, the answer wanted]
+      ['a saved workflow of the project that sets remote isolation, launched by name from a folder below the repository root', {name => 'rmt-proj'}, $below, undef, 'remote'],
+      ['a personal saved workflow (~/.claude/workflows) that sets it', {name => 'rmt-home'}, $below, undef, 'remote'],
+      ['a saved workflow in CLAUDE_CONFIG_DIR/workflows that sets it', {name => 'rmt-cfg'}, $below, "$ws/cfg", 'remote'],
+      ['a relative scriptPath, read from the session\'s folder, that sets it', {scriptPath => 'wf/rmt-rel.js'}, "$ws/rel", undef, 'remote'],
+      ['a scriptPath with no file there', {scriptPath => "$ws/no-such.js"}, $below, undef, 'unreadable'],
+      ['a scriptPath that names a folder', {scriptPath => "$ws/dir.js"}, $below, undef, 'unreadable'],
+      ['a free saved workflow of the project', {name => 'free-proj'}, $below, undef, 'allowed'],
+      ['a name with no saved file (a bundled workflow)', {name => 'deep-research'}, $below, undef, 'allowed'],
+      ['a saved workflow above the repository root', {name => 'rmt-above'}, $below, undef, 'allowed'],
+      ['a personal saved workflow in ~/.claude/workflows while CLAUDE_CONFIG_DIR names another folder', {name => 'rmt-home'}, $below, "$ws/cfg", 'allowed'],
+      ['a free script file named by an absolute scriptPath', {scriptPath => "$ws/free.js"}, $below, undef, 'allowed'],
+      ['a saved workflow named by the name in its meta block, in a file of another name', {name => 'rmt-meta'}, $below, undef, 'remote'],
+      ['a scriptPath that names a file over 4 MB', {scriptPath => "$ws/big.js"}, $below, undef, 'unreadable'],
+      ['a saved workflow file over 4 MB', {name => 'rmt-big'}, "$ws/repo2", undef, 'saved-unreadable'],
+      ($locked ? (['a saved workflow file that can\'t be opened', {name => 'rmt-locked'}, "$ws/repo3", undef, 'saved-unreadable']) : ()),
+      ($onwin ? (['a saved workflow of the project, the session\'s folder in Windows form', {name => 'rmt-proj'}, $wform->($below), undef, 'remote'],
+                 ['a relative scriptPath with a backslash, read from a session folder in Windows form', {scriptPath => 'wf\\rmt-rel.js'}, $wform->("$ws/rel"), undef, 'remote'],
+                 ['an absolute scriptPath in Windows form', {scriptPath => $wform->("$ws/rel/wf/rmt-rel.js")}, $below, undef, 'remote']) : ()),
+    );
+    my $af = "$state/workflows/active.json"; my $saved = -e $af ? do { open(my $ah, '<', $af) or die "$af: $!"; local $/; my $x = <$ah>; close $ah; $x } : undef;   # the runs listed so far stay out of these launches, and come back after them
+    my (@sbad, $k);
+    for my $c (@c) {
+      unlink $af; local $ENV{HOME} = "$ws/home"; local $ENV{USERPROFILE} = "$ws/home"; delete local $ENV{CLAUDE_CONFIG_DIR}; $ENV{CLAUDE_CONFIG_DIR} = $c->[3] if defined $c->[3];
+      ($o, $rc) = $h4->('pre', 'wf-sv', {hook_event_name => 'PreToolUse', tool_name => 'Workflow', tool_input => $c->[1], tool_use_id => 'wf-sv-' . ++$k, cwd => $c->[2]});
+      my $got = !denied($o) ? ($rc == 0 ? 'allowed' : "exit $rc") : $reason->($o) =~ /remote isolation runs workflow agents in the cloud/ ? 'remote' : $reason->($o) =~ /can't read the workflow script that scriptPath names/ ? 'unreadable' : $reason->($o) =~ /can't read the saved workflow that this launch names/ ? 'saved-unreadable' : 'denied: ' . $reason->($o);
+      push @sbad, "$c->[0]: $got" unless $got eq $c->[4];
+    }
+    if (defined $saved) { open(my $ah, '>', $af) or die "$af: $!"; print $ah $saved; close $ah } else { unlink $af }
+    chmod 0644, $lockf; File::Path::remove_tree($ws);   # the saved workflows and the .git folders made here leave the root as it was
+    check('saved workflows and script files (G39-4): a launch by name of a saved workflow that sets remote isolation is refused, its file read from the .claude/workflows of the session\'s folder or of a folder above it up to the repository root, from ~/.claude/workflows, or from CLAUDE_CONFIG_DIR/workflows when that is set; so is one named by the name in its meta block, in a file of another name, and a relative scriptPath read from the session\'s folder; a scriptPath with no file there, that names a folder or a file over 4 MB, is refused as unreadable, and so is a saved workflow file over 4 MB or one that can\'t be opened; on Windows a session folder and a scriptPath in Windows form are read the same way; a free saved workflow, a name with no saved file (a bundled workflow), a file above the repository root, ~/.claude/workflows while CLAUDE_CONFIG_DIR is set and a free script file stay free', !@sbad, join(' | ', @sbad));
+    skip_section('saved workflows (G39-4): a saved workflow file that can\'t be opened', 'a file set unreadable can still be read here (Windows, or running as root or as an administrator)') unless $locked;
+  }}; part_end();
+
   # 5.2 a git clone of a repo that is already cloned is a hint, once per repo per session; a clone from a local path is untouched
   eval {{
     for my $r ('clone-hint-a', 'clone-hint-b') { system('mkdir', '-p', "$root/repos/github.com/example-org/$r") == 0 or die }
@@ -2943,6 +3018,49 @@ EOD
       if (defined $saved) { open(my $ah, '>', $af) or die "$af: $!"; print $ah $saved; close $ah } else { unlink $af }
       check('W2, windows: a Workflow launched from a claude process that Perl cannot see (a Windows process; CLAUDE_PID is its Windows pid) keeps the next launch out while that process runs, and lets it in once the process has ended', join(' | ', @w2) eq 'first launch allowed | second launch while it runs denied | launch after it ended allowed', join(' | ', @w2));
     } else { skip_section('W2 windows: a claude process that only ps -W lists', 'there is one only on Windows (Git Bash)') }
+    # note a: the start time is read in UTC, so a reading made under one TZ (another session's, or before a daylight-saving change) matches one made under another. The fake ps programs print what their TZ makes of the same start
+    File::Path::make_path("$pb/tz", "$pb/tzw");
+    $mkps->("$pb/tz/ps", 'echo "Sat Jan 15 08:00:00 2028 TZ=$TZ"');
+    $mkps->("$pb/tzw/ps", join("\n", 'case "$TZ" in UTC0) s=10:00:00 ;; EST5EDT) s=05:00:00 ;; *) s=19:00:00 ;; esac', "echo '      PID    PPID    PGID     WINPID   TTY         UID    STIME COMMAND'", 'printf "I %7d %7d %7d %10u %4s %8u %8s %s\n" "$CG_TZ_PID" 1868 "$CG_TZ_PID" 13580 pty0 197609 "$s" /usr/bin/perl'));
+    my $tzd = "$t/tz-driver.pl"; open(my $tzh, '>', $tzd) or die "$tzd: $!";
+    print $tzh <<'EOD'; close $tzh;
+use strict; use warnings; no warnings 'once'; use JSON::PP ();
+my ($dir, $pb) = @ARGV;
+do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
+my %r; local $ENV{CG_TZ_PID} = $$;
+for my $c (['darwin', "$pb/tz/ps"], ['msys', "$pb/tzw/ps"]) {
+  local $CodeGuard::OSNAME = $c->[0]; local $CodeGuard::TOOL_AT{ps} = [$c->[1]];
+  $r{$c->[0]} = [map { local $ENV{TZ} = $_; %CodeGuard::PSW = (); CodeGuard::proc_start($$) } 'EST5EDT', 'JST-9'];
+}
+print JSON::PP->new->canonical->encode(\%r), "\n";
+EOD
+    my $tzo = qx(/usr/bin/perl \Q$tzd\E \Q$gd\E \Q$pb\E 2>&1);
+    my ($tzl) = grep { /\A\{/ } reverse split /\n/, $tzo; my $tzr = defined $tzl ? eval { JSON::PP->new->decode($tzl) } : undef; my @tzbad;
+    if (ref $tzr eq 'HASH') { for my $c (['darwin', 'Sat Jan 15 08:00:00 2028 TZ=UTC0'], ['msys', 'ps-W 10:00:00']) { my $v = $tzr->{$c->[0]}; my @v = ref $v eq 'ARRAY' ? map { $_ // 'undef' } @$v : (); push @tzbad, "$c->[0]: " . join(' then ', @v) unless @v == 2 && $v[0] eq $c->[1] && $v[1] eq $c->[1] } }
+    else { push @tzbad, 'the child that loads the guard gave no answer: ' . substr($tzo, 0, 200) }
+    check('note a: the start time of the claude process is read in UTC whatever TZ the hook runs under: ps -o lstart (macOS, Linux) and ps -W (Windows, forced here) give the same text under two TZ settings, so a run that a session under one TZ recorded is not taken for another process by a session under another TZ, or after a daylight-saving change', !@tzbad, join(' | ', @tzbad));
+    # note b: the git the guard runs when --git names none is /usr/bin/git, else the first git in a PATH folder that starts with / (as for ps, X1), never a bare "git", which exec would also look for through a relative or empty PATH entry, in the working folder (a cloned repository's bin folder, say). The fake gits there write a marker when they run
+    my $gb = "$t/gitpath"; File::Path::make_path("$gb/w1/bin", "$gb/w2");
+    my %gmark = (rel => "$gb/w1/bin/git.ran", empty => "$gb/w2/git.ran");
+    $mkps->("$gb/w1/bin/git", "echo ran > '$gmark{rel}'\nexit 0"); $mkps->("$gb/w2/git", "echo ran > '$gmark{empty}'\nexit 0");
+    my $gdd = "$t/git-driver.pl"; open(my $gdh, '>', $gdd) or die "$gdd: $!";
+    print $gdh <<'EOD'; close $gdh;
+use strict; use warnings; no warnings 'once'; use JSON::PP ();
+my ($dir, $gb) = @ARGV;
+do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
+my %r; local $CodeGuard::TOOL_AT{git} = ["$gb/none/git"];   # no git at the usual path, as on Windows
+for my $c (['rel', "$gb/w1", "bin:$ENV{PATH}"], ['empty', "$gb/w2", ":$ENV{PATH}"]) {
+  chdir $c->[1] or die "chdir $c->[1]: $!"; local $ENV{PATH} = $c->[2];
+  $r{$c->[0]} = CodeGuard::git_has($c->[1], 'HEAD');
+}
+print JSON::PP->new->canonical->encode(\%r), "\n";
+EOD
+    my $gdo = qx(/usr/bin/perl \Q$gdd\E \Q$gd\E \Q$gb\E 2>&1);
+    my ($gdl) = grep { /\A\{/ } reverse split /\n/, $gdo; my $gdr = defined $gdl ? eval { JSON::PP->new->decode($gdl) } : undef;
+    my @gbad = ref $gdr eq 'HASH' ? () : ('the child that loads the guard gave no answer: ' . substr($gdo, 0, 200));
+    push @gbad, 'the git in a relative PATH folder ran' if -e $gmark{rel};
+    push @gbad, 'the git in the working folder (an empty PATH entry) ran' if -e $gmark{empty};
+    check('note b: with no git at /usr/bin/git (as on Windows), the guard runs the first git in a PATH folder that starts with /, never one that exec would find through a relative or empty PATH entry, in the working folder', !@gbad, join(' | ', @gbad));
   }}; part_end();
 
   # 5.6c the tasks folder (W3, P2): Claude Code writes a background task's output file to the session's tasks folder: beside scratchpad_dir (hook input), under CLAUDE_CODE_TMPDIR when it is set, else under the system's temporary folder (/private/tmp on macOS, TMPDIR or /tmp on Linux, TEMP on Windows, there below claude/ and with Windows paths). A TaskStop of a workflow task the guard did not see start is judged by that file; when no tasks folder of the session is found at all, the task counts as running (a stop is never let through unseen). A Workflow result of a shape the guard does not read is named in errors.log. A child loads the guard and forces each system for the folder lookups
@@ -3032,20 +3150,52 @@ EOD
     my $et = $etail->($e0);
     check('W3: a TaskStop of a workflow-shaped task when no tasks folder of the session is found anywhere is denied as maybe running (code-guard cannot tell), and errors.log says where it looked',
       denied($o) && $reason->($o) =~ /may be a running workflow \(code-guard finds no tasks folder of this session/ && $et =~ /workflow TaskStop: no tasks folder of session w3-none was found .*so task wtaskw3no01 counts as a running workflow/, $reason->($o) . " | $et");
+    $sid = 'w3-g27'; $says->($sid, 'self-test turn'); File::Path::make_path("$rd/sp/$sid/scratchpad"); $mkf->("$rd/sp/$sid/tasks/wtaskw3g271.output", '');
+    my %g27in = (in => {scratchpad_dir => $winp->("$rd/sp/$sid/scratchpad")}); my @g27s;
+    my $a27 = "$state/workflows/active.json"; my $s27 = -e $a27 ? do { open(my $ah, '<', $a27) or die "$a27: $!"; local $/; my $x = <$ah>; close $ah; $x } : undef;
+    for my $p ('abc', '0') {   # an entry of the list names the task, with a pid kill can't test
+      open(my $ah, '>', $a27) or die "$a27: $!"; print $ah $J->encode({runs => [{status => 'running', pid => $p, runId => 'wf_w3g27', taskId => 'wtaskw3g271', session_id => $sid, ts => time}]}); close $ah;
+      ($o, $rc) = $ts->($sid, 'w3-g27-' . scalar(@g27s), 'wtaskw3g271', %g27in); push @g27s, "pid $p: " . ((denied($o) && $reason->($o) =~ /is a running workflow/) ? 'denied' : 'allowed: ' . $reason->($o));
+    }
+    if (defined $s27) { open(my $ah, '>', $a27) or die "$a27: $!"; print $ah $s27; close $ah } else { unlink $a27 }
+    check('W3, G27: a TaskStop of a listed workflow task whose entry names no process kill can test (a pid that is no number, or 0) is judged as a task the guard did not see start, by its output file beside scratchpad_dir: denied while that file is empty, as the run goes on', join(' | ', @g27s) eq 'pid abc: denied | pid 0: denied', join(' | ', @g27s));
+    my @g33;   # the shape code-guard reads as a workflow task id (G3-3, kept as it is): w and 8 lower-case letters or digits, as code-guard knows Claude Code's workflow task ids today. With no tasks folder of the session such a task counts as maybe running; a Bash task's id (b), an upper-case W and a shorter id are no workflow's and go through. When Claude Code names its workflow tasks another way, the id here changes with it, and this check fails until the guard reads the new shape
+    $sid = 'w3-g33'; $says->($sid, 'self-test turn');
+    for my $c (['w0k3m9x2q', 'held'], ['b0k3m9x2q', 'free'], ['W0K3M9X2Q', 'free'], ['w0k3m', 'free']) {
+      { local $ENV{CLAUDE_CODE_TMPDIR} = $winp->("$w3/none"); ($o, $rc) = $ts->($sid, 'w3-g33-' . $c->[0], $c->[0]) }
+      my $got = (denied($o) && $reason->($o) =~ /may be a running workflow \(code-guard finds no tasks folder of this session/) ? 'held' : ($rc == 0 && !denied($o)) ? 'free' : 'denied: ' . $reason->($o);
+      push @g33, "$c->[0]: $got" unless $got eq $c->[1];
+    }
+    check('W3, G3-3: the workflow task id shape is pinned: w and 8 lower-case letters or digits, as Claude Code names a workflow\'s task today, counts as maybe running when no tasks folder of the session is found; a Bash task\'s id, an upper-case W and a shorter id are no workflow\'s and go through', !@g33, join(' | ', @g33));
     my $af = "$state/workflows/active.json"; my $saved = -e $af ? do { open(my $ah, '<', $af) or die "$af: $!"; local $/; my $x = <$ah>; close $ah; $x } : undef; unlink $af;   # the earlier runs that look alive stay out of this launch, and come back after it
     $sid = 'w3-p2'; $says->($sid, 'self-test turn'); my @p2;
     ($o, $rc) = $wf->($sid, 'w3-p2-1', script => 'return "p2"'); push @p2, 'launch ' . (($rc == 0 && !denied($o)) ? 'allowed' : 'denied: ' . $reason->($o));
     $e0 = $esize->();
     $h4->('post', $sid, {hook_event_name => 'PostToolUse', tool_name => 'Workflow', tool_input => {script => 'return "p2"'}, tool_response => {status => 'started', run_id => 'wf_p2x', task_id => 'wtaskp2x01'}, tool_use_id => 'w3-p2-1'});
     my $l1 = $etail->($e0);
-    ($o, $rc) = $wf->($sid, 'w3-p2-2', script => 'return "p2, the second"'); push @p2, 'next launch ' . (($rc == 0 && !denied($o)) ? 'allowed' : 'denied: ' . $reason->($o));
+    # G3-1, G3-2: the launch whose result code-guard can't read stays listed, as a run whose end it can't see. While its claude process runs it keeps the next launch out, in this session and in another: for 180 s, then while a journal or agent file of a run in the launching session changes. Meanwhile a TaskStop of a workflow-shaped task of that session with no output file in its tasks folder is refused as maybe that run
+    my $kept = sub { return (denied($o) && $reason->($o) =~ /whose result code-guard could not read/) ? 'denied' : 'allowed: ' . $reason->($o) };
+    my $free = sub { return ($rc == 0 && !denied($o)) ? 'allowed' : 'denied: ' . $reason->($o) };
+    my $aged = sub { my $secs = shift; open(my $ah, '<', $af) or die "$af: $!"; my $st = $J->decode(do { local $/; <$ah> }); close $ah; $_->{ts} -= $secs for grep { ref $_ eq 'HASH' && ($_->{tool_use_id} // '') eq 'w3-p2-1' } @{$st->{runs} || []}; open($ah, '>', $af) or die "$af: $!"; print $ah $J->encode($st); close $ah };   # the kept launch, $secs seconds older
+    File::Path::make_path("$rd/sp/$sid/scratchpad", "$rd/sp/$sid/tasks"); my %p2in = (in => {scratchpad_dir => $winp->("$rd/sp/$sid/scratchpad")}); my @g3;
+    ($o, $rc) = $wf->($sid, 'w3-p2-2', script => 'return "p2, the second"'); push @g3, 'next launch ' . $kept->();
+    ($o, $rc) = $wf->('w3-p2o', 'w3-p2o-1', script => 'return "p2, another session"'); push @g3, 'a launch from another session ' . $kept->();
+    ($o, $rc) = $ts->($sid, 'w3-p2-s1', 'wtaskp2y01', %p2in); push @g3, 'TaskStop ' . ((denied($o) && $reason->($o) =~ /may be a running workflow \(a Workflow launch of this session gave a result code-guard could not read/) ? 'denied' : 'allowed: ' . $reason->($o));
+    $aged->(400);
+    my $jd = "$proj/$sid/subagents/workflows/wf_p2j"; File::Path::make_path($jd); open(my $jh, '>', "$jd/journal.jsonl") or die "journal: $!"; print $jh $J->encode({type => 'started', key => 'k1', label => 'item 1'}), "\n"; close $jh;   # a journal of a run in the launching session, written now
+    ($o, $rc) = $wf->('w3-p2o', 'w3-p2o-2', script => 'return "p2, another session"'); push @g3, '400 s later with a live journal in its session ' . $kept->();
+    utime(time - 400, time - 400, "$jd/journal.jsonl") or die "utime: $!";   # nothing of that session has changed for 400 s
+    ($o, $rc) = $ts->($sid, 'w3-p2-s2', 'wtaskp2y01', %p2in); push @g3, 'then TaskStop ' . $free->();
+    ($o, $rc) = $wf->('w3-p2o', 'w3-p2o-3', script => 'return "p2, another session"'); push @g3, 'then a launch ' . $free->();
     $e0 = $esize->();
-    $h4->('postfail', $sid, {hook_event_name => 'PostToolUseFailure', tool_name => 'Workflow', tool_input => {script => 'return "p2, the second"'}, error => 'failed', tool_use_id => 'w3-p2-2'});
+    $h4->('postfail', 'w3-p2o', {hook_event_name => 'PostToolUseFailure', tool_name => 'Workflow', tool_input => {script => 'return "p2, another session"'}, error => 'failed', tool_use_id => 'w3-p2o-3'});
     my $l2 = $etail->($e0);
     if (defined $saved) { open(my $ah, '>', $af) or die "$af: $!"; print $ah $saved; close $ah } else { unlink $af }
-    check('P2: a Workflow launch whose result has no "launched" status with a runId (a changed shape) puts a line in errors.log naming the result\'s keys and status; a launch that failed (PostToolUseFailure) puts none',
-      join(' | ', @p2) eq 'launch allowed | next launch allowed' && $l1 =~ /workflow list: a Workflow launch went through, but its result has no "launched" status with a runId \(its keys are run_id, status, task_id; status: started\), so the run is not tracked/ && $l2 !~ /\S/,
+    check('P2: a Workflow launch whose result has no "launched" status with a runId (a changed shape) puts a line in errors.log naming the result\'s keys and status, and that code-guard keeps it listed as a run whose end it cannot see (G3-1); a launch that failed (PostToolUseFailure) puts none',
+      join(' | ', @p2) eq 'launch allowed' && $l1 =~ /workflow list: a Workflow launch went through, but its result has no "launched" status with a runId \(its keys are run_id, status, task_id; status: started\), so code-guard keeps it listed as a run whose end it cannot see/ && $l2 !~ /\S/,
       join(' | ', @p2) . " | 1: $l1 | 2: $l2");
+    check('G3-1, G3-2: a launch whose result code-guard can\'t read counts as running while its claude process runs: the next launch is refused in its session and in another, for 180 s and then while a journal of a run in the launching session changes, and a TaskStop of a workflow-shaped task of that session with no output file in its tasks folder is refused as maybe that run; once nothing of that session has changed for 300 s, the stop and the next launch go through',
+      join(' | ', @g3) eq 'next launch denied | a launch from another session denied | TaskStop denied | 400 s later with a live journal in its session denied | then TaskStop allowed | then a launch allowed', join(' | ', @g3));
     if ($iswin) {   # Claude Code names a background call's output file with a Windows path there
       $sid = 'w3-bg'; my $bof = "$rd/bg/bgw3x01.output"; $mkf->($bof, "first line\n"); my $wbof = $winp->($bof); (my $shown = $wbof) =~ tr{\\}{/};
       $call->($sid, $R1, 'w3-bg-a');
@@ -3260,6 +3410,25 @@ EOD
     }
     my $f27bad = grep { !/: ok\z/ } @f27;
     check('workflow list: an entry whose pid is no number (a string, a list: a hand edit or a damaged list) is no process, so it is dropped and the next launch goes through, not every launch denied as an internal error (F27); an entry with a live pid still keeps the launch out', !$f27bad && @f27 == 3, join(' | ', @f27));
+    my @g27;   # a pid that kill reads as a process group or as every process (0, 00, 2^32, 2^32 - 1), no pid at all, or a reservation whose time lies ahead, is damage that would never end: it reads as no live run, as a damaged list does (G27); a reservation made now by a live process is the control
+    for my $bad (['0', 'pid 0'], [undef, 'no pid'], ['00', 'pid 00'], ['4294967296', 'pid 2^32'], ['4294967295', 'pid 2^32 - 1'], [$$, 'a reservation a year ahead', time + 365 * 86400], [$$, 'a reservation made now', time]) {
+      my %e = (status => (defined $bad->[2] ? 'reserved' : 'running'), runId => 'wf_g27', taskId => 'wtaskg2701', session_id => 'wf-g27x', ts => $bad->[2] // time, (defined $bad->[0] ? (pid => $bad->[0]) : ()));
+      open(my $ah, '>', "$state/workflows/active.json") or die "active.json: $!"; print $ah $J->encode({runs => [\%e]}); close $ah;
+      ($o, $rc) = $wfx->('wf-g27', 'wf-g27-' . scalar(@g27)); my $live = $bad->[1] eq 'a reservation made now';
+      push @g27, "$bad->[1]: " . ($live ? ((denied($o) && $reason->($o) =~ /one Workflow at a time/) ? 'ok' : 'not kept out: ' . $reason->($o)) : (($rc == 0 && !denied($o)) ? 'ok' : 'denied: ' . $reason->($o)));
+    }
+    my $g27bad = grep { !/: ok\z/ } @g27;
+    check('workflow list: an entry whose pid kill would read as a process group or as every process (0, 00, 2^32, 2^32 - 1), an entry with no pid and a reservation whose time lies a year ahead are no live run, so the next launch goes through, not every launch kept out until the list is cleared by hand (G27); a reservation made now by a live process still keeps it out', !$g27bad && @g27 == 7, join(' | ', @g27));
+    my @na;   # note a: a start recorded in local time, before starts were read in UTC (an entry without lzone), can't be compared with one read now: the entry counts as the same process while its pid runs, so the launch stays out until the entry ends some other way; a start recorded in UTC that differs is another process (its pid was reused), and the launch goes through
+    my $oldst = ($^O eq 'msys' || $^O eq 'cygwin') ? 'ps-W 00:00:01' : 'Mon Jan  1 00:00:00 2001';
+    for my $c ([{lstart => $oldst}, 'a start in the old local-time form', 'out'], [{lstart => $oldst, lzone => 'UTC'}, 'a start read in UTC that differs', 'in']) {
+      open(my $ah, '>', "$state/workflows/active.json") or die "active.json: $!"; print $ah $J->encode({runs => [{status => 'running', pid => $$, runId => 'wf_na', taskId => 'wtasknaa01', session_id => 'wf-nax', ts => time, %{$c->[0]}}]}); close $ah;
+      ($o, $rc) = $wfx->('wf-na', 'wf-na-' . scalar(@na));
+      my $got = (denied($o) && $reason->($o) =~ /one Workflow at a time/) ? 'out' : ($rc == 0 && !denied($o)) ? 'in' : 'denied: ' . $reason->($o);
+      push @na, "$c->[1]: " . ($got eq $c->[2] ? 'ok' : $got);
+    }
+    my $nabad = grep { !/: ok\z/ } @na;
+    check('workflow list (note a): an entry whose start time was recorded in the old local-time form counts as the same process while its pid runs, so the next launch stays out (that start can\'t be compared with one read in UTC); one recorded in UTC that differs is another process, and the launch goes through', !$nabad && @na == 2, join(' | ', @na));
     unlink "$state/workflows/active.json";
   }}; part_end();
 }}; part_end();

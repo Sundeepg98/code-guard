@@ -27,7 +27,7 @@ The folder you install from (the package folder) stays when the installed copy i
 | external-tools | Not in the package: your own list of scripts to count as external calls, kept in the guard folder (see "Counting your own scripts"); install.sh never replaces it |
 
 Requirements: macOS, Linux, or Windows with Git for Windows (README.md, "Platform"; "Differences by system" below); /usr/bin/perl, or else a perl on PATH when you install (core modules only), /bin/sh, /bin/bash and python3 for install and
-uninstall (on Windows, python3, python or `py -3`, whichever runs Python 3), /usr/bin/git, or else a git on PATH, for rule 1's look into a clone and the settings rule's look at what a git command would rewrite, and /bin/ps, or else a ps on PATH, for the workflow rules; Claude Code 2.1.332 or later (`onFailure: "block"` needs 2.1.295;
+uninstall (on Windows, python3, python or `py -3`, whichever runs Python 3), /usr/bin/git, or else the first git in a PATH folder that starts with /, for rule 1's look into a clone and the settings rule's look at what a git command would rewrite, and /bin/ps, or else a ps on PATH, for the workflow rules; Claude Code 2.1.332 or later (`onFailure: "block"` needs 2.1.295;
 the PreSkillShellCommand group of the snippet needs 2.1.332: on an older version a skill's shell commands run unguarded, and
 2.1.331 opens each session with a warning dialog about the unknown event). To keep an older version from starting, set the
 managed setting `requiredMinimumVersion` to "2.1.332". On Windows, Git for
@@ -112,15 +112,18 @@ the check. GitHub runs it on all three for every push and pull request (a branch
 WSL is recorded).
 
 - **Programs.** The hook commands run `/usr/bin/perl`, or else the first perl on PATH, whichever install.sh found. The
-  guard runs git as `/usr/bin/git`, or else a `git` on PATH, and ps as `/bin/ps`, or else the first `ps` in a PATH folder
-  that starts with `/`. install.sh and uninstall.sh run `python3`; on Windows also `python` or `py -3`, whichever runs
-  Python 3.
+  guard runs git as `/usr/bin/git` and ps as `/bin/ps`, or else the first `git` or `ps` in a PATH folder that starts
+  with `/`, never one that a relative or empty PATH entry would find in the working folder. install.sh and uninstall.sh
+  run `python3`; on Windows also `python` or `py -3`, whichever runs Python 3.
 - **Process start time.** The workflow rules ask whether the `claude` process that started a recorded run still exists,
   with the same start time. macOS: `ps -o lstart=`. Linux: the same, and where that prints nothing (BusyBox's ps has no
   `lstart`) the start field of `/proc/PID/stat`. Windows: the STIME column of `ps -W`, the ps of Git Bash, which lists
   Windows programs too; the process id Claude Code gives there is a Windows id that Perl under Git Bash cannot signal, so
   the row is found by its WINPID column. `ps -W` prints a clock time for a process less than a day old and a date after
-  that, so the start time is coarse: two readings that cannot be told apart count as the same process.
+  that, so the start time is coarse: two readings that cannot be told apart count as the same process. ps runs with
+  TZ=UTC0 on every system, so sessions under different TZ settings, and readings on either side of a daylight-saving
+  change, give the same text. A run recorded by an earlier version, whose start time was read in local time, counts as
+  the same process while that process id runs, until the run ends some other way.
 - **Task output files.** When a call moves to the background and its post hook names no output file, and when a TaskStop
   names a running workflow, the guard looks in the session's tasks folder, in this order: on macOS
   `/private/tmp/claude-*/PROJECT/SESSION/tasks`; the tasks folder beside the hook's `scratchpad_dir`; then `SESSION/tasks`
@@ -251,9 +254,18 @@ why (see "If the guard breaks").
   agents and the unfinished items; the message ends: "This is a hint, shown once for this earlier run in
   this session, so launching the same script and args again sends it." The same launch again goes through.
   A run that started 12 hours ago or more doesn't count, and neither does a run whose own summary says it completed, however large the summary is. `resumeFromRunId` is always denied, and so are a
-  second workflow while one runs and a launch with isolation "remote" (the script is read as text: an isolation key, bare, quoted or
-  bracketed, set or assigned to a "remote" string, or such a key with a "remote" string elsewhere in the script; a value the
-  script builds is not seen); those are not hints. From the third launch
+  second workflow while one runs and a launch with isolation "remote" (the script is read as text, as written and with its
+  escapes read as JavaScript reads them: an isolation key, bare, quoted or bracketed, set or assigned to a "remote" string,
+  with spaces or comments between the parts, or such a key or the string "isolation" with a "remote" string elsewhere in
+  the script; a value the script builds is not seen. The script is the one the launch runs: `script`; the file
+  `scriptPath` names, read from the session's folder when the path is relative (a `scriptPath` that names no file, a
+  folder or a file over 4 MB is refused, as its script can't be read); for a launch by `name`, the saved workflow files
+  in the `.claude/workflows` folder of the session's folder and of each folder above it up to the repository root, and
+  in `~/.claude/workflows` (`CLAUDE_CONFIG_DIR/workflows` when that is set): NAME.js, and every other file there whose
+  text holds the name as a string, since a saved workflow may be named by its file or by the name in its meta block
+  and code-guard reads both (such a file over 4 MB, or a file there that can't be opened, is refused, as its script
+  can't be read). A name with no such file is judged by its name alone: a bundled workflow, and a plugin workflow,
+  whose files code-guard does not look for); those are not hints. From the third launch
   in a session within 12 hours the launch note says which number it is (`wf-many`).
 
 Two decisions stay yours, through your own messages:
@@ -668,7 +680,7 @@ session id.
 | pending/* | A call between its pre and post hooks | after 24 hours |
 | workflows/active.json, history.jsonl | Workflow launches and their state | kept |
 | log/guard-YYYYMMDD.log | One line per decision, where the decision is `allow` or `deny`, or `allow+note` (an external call that went through with a note), `recorded` (the post-hook row of such a call, or a workflow launch), `block` (the Stop hook refused a report) or `violation-logged` (a Stop row that only logs the missing line); a call or stop by an agent ends its line with agent_id=ID (the first 64 characters). Before a hook's own line come lines for what it settled on its way, with "verdict" (a message's verdict voids its flags) or "bg-end" (a call that ran in the background ended, and how) where the decision goes and "-" where the milliseconds go | after 7 days, by the date in the name |
-| log/errors.log | Internal errors, ignored state files, every time a waste rule let a call through because the guard's own lock, ledger or state failed, an option in the hook commands that code-guard doesn't know (once a day; the marker is log/unknown-options), a line of external-tools that can't be used (once a day for the same lines; the marker is log/external-tools-errors), a Workflow launch whose result has no "launched" status with a runId (the run is then not tracked), and a TaskStop of a workflow task judged with no tasks folder of the session found | 7 days after its last write |
+| log/errors.log | Internal errors, ignored state files, every time a waste rule let a call through because the guard's own lock, ledger or state failed, an option in the hook commands that code-guard doesn't know (once a day; the marker is log/unknown-options), a line of external-tools that can't be used (once a day for the same lines; the marker is log/external-tools-errors), a Workflow launch whose result has no "launched" status with a runId (the launch then stays listed as running while the claude process that launched it runs: 3 minutes, then while a journal or agent file of its session changes), and a TaskStop of a workflow task judged with no tasks folder of the session found | 7 days after its last write |
 | .pruned | Time of the last clean-up | kept |
 
 Clean-up runs at most once an hour, when a prompt is submitted, and removes only session
@@ -859,12 +871,18 @@ to leave a session that is already running.
   with their own reason): the settings and guard gate, the tool_input check, one workflow at a time (its lock
   included), the resume deny, the TaskStop gate and the launcher. A crash in the code of one of these also
   blocks the call. The list of runs is the one exception: a workflow list (state/workflows/active.json) that
-  is missing, empty or damaged reads as "no runs". A launch is then still denied while a journal or agent file
+  is missing, empty or damaged reads as "no runs", and so does an entry that names no process the guard can test (no
+  pid, 0, or a number past 2^31 - 1, which kill would read as a process group or as every process) or a reservation
+  dated more than a minute ahead. A launch is then still denied while a journal or agent file
   of this session was written in the last 300 s (this session only), and TaskStop of a running workflow task
   is still denied while its output file in the session's tasks folder (as above: /private/tmp/claude-*/.../tasks/
   on macOS, and "Differences by system" has the other systems) is empty, and when no tasks folder of the session can be found at all (errors.log says so). A write of the list that
   fails (a full disk) never replaces it with an empty file, and the old list stays: the launch is denied, as one
-  at a time when a run is listed as busy, otherwise with the internal-error message. Still open: a list
+  at a time when a run is listed as busy, otherwise with the internal-error message. A launch whose result has no
+  "launched" status with a runId (Claude Code may have changed that result; errors.log names its keys) stays listed as
+  running while the claude process that launched it runs: for 3 minutes, then while a journal or agent file of a run in
+  its session was written in the last 300 s, and it holds the next launch in every session. Meanwhile a TaskStop of a
+  workflow-shaped task of that session with no output file in its tasks folder is denied as maybe that run. Still open: a list
   emptied or removed by anything other than a failed write, or a lost post hook, when no journal or agent
   file of this session was written in the last 300 s (about 0.5% of real run time), and another session's
   launch while the list is lost.

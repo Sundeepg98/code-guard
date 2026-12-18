@@ -1072,18 +1072,20 @@ sub latest_user_intent {
 }
 
 # ---------- workflows ----------
-our %TOOL_AT = (ps => ['/bin/ps']);   # where the guard looks first for each program it runs; nothing changes it but a test
+our %TOOL_AT = (ps => ['/bin/ps'], git => ['/usr/bin/git']);   # where the guard looks first for each program it runs; nothing changes it but a test
 sub cg_tool {   # the program to run for $name: the first of its usual paths that is an executable file, else the first executable $name in a PATH folder that starts with / (a Mac with only Homebrew's tools, NixOS, Git Bash), else undef (X1)
   my $name = shift; return undef unless defined $name && $name =~ /\A[\w.-]+\z/;
   for my $p (@{$TOOL_AT{$name} || []}) { return $p if defined $p && -f $p && -x _ }
   for my $d (split /:/, $ENV{PATH} // '') { next unless $d =~ m{\A/}; my $p = "$d/$name"; return $p if -f $p && -x _ }
   return undef;
 }
-sub cpid { my $p = $ENV{CLAUDE_PID}; return ($p && $p =~ /^\d+$/) ? $p : getppid() }
+sub git_prog { return cg_tool('git') // '/usr/bin/git' }   # the git the guard runs when --git names none: /usr/bin/git, else the first git in a PATH folder that starts with /, never a bare "git", which exec would also look for in an empty or relative PATH entry, that is in the working folder (note b). With none, /usr/bin/git fails to start, as a missing git did before
+sub pid_ok { my $p = shift; return (defined $p && !ref $p && $p =~ /\A[1-9]\d{0,9}\z/ && $p < 2147483648) ? 1 : 0 }   # a pid that kill can test: 1 to 2^31 - 1, in digits. kill takes a 32-bit number, so 0 (also 00) is the guard's own process group, 2^32 is 0 again and 2^32 - 1 is -1, every process: each of those would read as a live process (G27)
+sub cpid { my $p = $ENV{CLAUDE_PID}; return pid_ok($p) ? $p : getppid() }
 sub proc_start {   # the start time of process $pid as text, '' when it can't be read; start_same compares two readings (W2). darwin: ps -o lstart=, as always; linux: the same, else "proc N" from /proc/PID/stat (BusyBox ps has no lstart); windows: "ps-W T" from the STIME column of ps -W
-  my $pid = shift; return '' unless $pid && $pid =~ /^\d+$/; my $os = cg_os();
+  my $pid = shift; return '' unless pid_ok($pid); my $os = cg_os();
   if ($os eq 'windows') { my $r = psw_row($pid); return $r ? "ps-W $r->{stime}" : '' }
-  my $ps = cg_tool('ps'); my $s = defined $ps ? qx(\Q$ps\E -o lstart= -p $pid 2>/dev/null) : ''; $s //= ''; $s =~ s/^\s+|\s+$//g;
+  my $ps = cg_tool('ps'); my $s = defined $ps ? do { local $ENV{TZ} = 'UTC0'; qx(\Q$ps\E -o lstart= -p $pid 2>/dev/null) } : ''; $s //= ''; $s =~ s/^\s+|\s+$//g;   # read in UTC, as the STIME of ps -W below: the text is a clock time, and the list is shared by sessions that may run under other TZ settings (note a); wf_alive compares it with a start recorded in UTC only
   return $s if length $s || $os eq 'darwin';
   my $n = proc_stat_start(slurp("/proc/$pid/stat", 4096)); return defined $n ? "proc $n" : '';
 }
@@ -1102,13 +1104,13 @@ sub psw_parse {   # the rows of a ps -W listing (the ps of Git Bash, which lists
 }
 sub psw_row {   # windows: the ps -W row of process $pid: by its PID column when Perl can see the process (kill 0: one of Git Bash's own), else by its WINPID column (CLAUDE_PID is the Windows pid of claude.exe, which Perl cannot see); undef when no row has it
   my $pid = shift; return undef unless defined $pid && !ref $pid && $pid =~ /\A\d+\z/;
-  if (!$PSW{read}) { $PSW{read} = 1; my $ps = cg_tool('ps'); my $t = defined $ps ? qx(\Q$ps\E -W 2>/dev/null) : ''; $PSW{rows} = psw_parse($t) }
+  if (!$PSW{read}) { $PSW{read} = 1; my $ps = cg_tool('ps'); my $t = defined $ps ? do { local $ENV{TZ} = 'UTC0'; qx(\Q$ps\E -W 2>/dev/null) } : ''; $PSW{rows} = psw_parse($t) }   # STIME in UTC (note a)
   my $col = kill(0, $pid) ? 'pid' : 'winpid';
   for my $r (@{$PSW{rows} || []}) { return $r if $r->{$col} == $pid }
   return undef;
 }
-sub proc_alive {   # 1 while process $pid exists: kill 0, and on windows also a Windows process that only ps -W lists (W2). A pid that is no number (a hand edit, a damaged list) is no process: kill would die on it, and every launch with it (F27)
-  my $pid = shift; return 0 unless defined $pid && !ref $pid && $pid =~ /\A\d+\z/;
+sub proc_alive {   # 1 while process $pid exists: kill 0, and on windows also a Windows process that only ps -W lists (W2). A pid that is no number (a hand edit, a damaged list) is no process: kill would die on it, and every launch with it (F27); nor is 0, 00 or a pid past 2^31 - 1, which kill reads as a process group or every process (G27)
+  my $pid = shift; return 0 unless pid_ok($pid);
   return 1 if kill(0, $pid);
   return (cg_os() eq 'windows' && psw_row($pid)) ? 1 : 0;
 }
@@ -1136,14 +1138,17 @@ sub journal_info {
   return {started => scalar(@order), finished => scalar(grep { $done{$_} } @order), unfinished => [map { $lab{$_} } @unf]};
 }
 sub first40 { my $l = shift; my @x = @$l; my $more = @x > 40 ? ', ...' : ''; splice(@x, 40) if @x > 40; return @x ? join(', ', map { '"' . $_ . '"' } @x) . $more : 'none' }
-sub wf_alive {
+sub wf_alive {   # (1, '') while the run an entry of the list (or a row of history.jsonl) names may still run, else (0, why). An entry that names no process kill can test (no pid, 0, 00, one past 2^31 - 1), or a reservation whose time is no number or lies ahead, is damage that would never end: it is not alive, as a damaged list reads as no runs (G27)
   my $r = shift;
   return (0, 'summary file written') if $r->{summary} && -e $r->{summary};
   if ($r->{output} && -s $r->{output}) { my $t = slurp($r->{output}, 65536) // ''; return (0, 'task output written') if $t =~ /"(?:result|error|killed)"/ }
-  return (0, 'reservation expired') if ($r->{status} // '') eq 'reserved' && now() - ($r->{ts} // 0) > 180;
-  if ($r->{pid}) {
-    return (0, 'claude process gone') unless proc_alive($r->{pid});
-    return (0, 'claude process replaced') if $r->{lstart} && !start_same($r->{lstart}, proc_start($r->{pid}));
+  my $ts = (defined $r->{ts} && !ref $r->{ts} && $r->{ts} =~ /\A\d+(?:\.\d+)?\z/) ? $r->{ts} : undef;   # read for a reservation and a kept launch only (a row of history.jsonl keeps its ts as text)
+  return (0, 'reservation expired') if ($r->{status} // '') eq 'reserved' && !(defined $ts && now() - $ts <= 180 && $ts - now() <= 60);
+  return (0, 'no claude process named') unless pid_ok($r->{pid});
+  return (0, 'claude process gone') unless proc_alive($r->{pid});
+  return (0, 'claude process replaced') if $r->{lstart} && (($r->{lzone} // '') eq 'UTC' || $r->{lstart} =~ /\Aproc /) && !start_same($r->{lstart}, proc_start($r->{pid}));   # a start read in UTC, or one counted from boot. One recorded in local time, before starts were read in UTC, can't be compared with one read now: it counts as the same process until the entry ends some other way (note a)
+  if ($r->{unseen}) {   # a launch whose result code-guard could not read (G3-1): there is no summary or output file to watch, so after its first 180 s it runs only while a journal or agent file of a run in its own session changes (300 s), found from the entry's transcript_path, so every session sees it
+    return (0, 'no run of its session is live') unless (defined $ts && now() - $ts <= 180 && $ts - now() <= 60) || untracked_running({transcript_path => $r->{transcript_path}, session_id => $r->{session_id}}, {});
   }
   return (1, '');
 }
@@ -1157,13 +1162,67 @@ sub untracked_running {
   }
   return @r;
 }
-sub wf_script_text {
-  my $ti = shift;
-  return $ti->{script} if defined $ti->{script};
-  return (slurp($ti->{scriptPath}, 4_000_000) // '') if defined $ti->{scriptPath} && -f $ti->{scriptPath};
-  return 'name:' . ($ti->{name} // '');
+sub wf_file {   # the text of the script file a Workflow launch names with scriptPath, read from the session's folder when the path is relative: (text), or (undef, why code-guard can't read it whole)
+  my ($p, $cwd) = @_;
+  return (undef, 'it is not a path') if !defined $p || ref $p || !length $p;
+  my $w = cg_path_walk($p) // $p;
+  if (!length(cg_path_root($w) // '')) {
+    my $c = (defined $cwd && !ref $cwd && length $cwd) ? (cg_path_walk($cwd) // $cwd) : '';
+    return (undef, 'it is relative, and the hook input names no folder to read it from') unless length(cg_path_root($c) // '');
+    $w = ($c =~ m{/\z} ? $c : "$c/") . $w;
+  }
+  my $b = $w; utf8::encode($b);
+  return (undef, 'there is no file there') unless -e $b;
+  return (undef, 'it is not a plain file') unless -f _;
+  return (undef, 'it is over 4 MB') if (-s _ || 0) > 4_000_000;
+  my $t = slurp($b, 4_000_000); return defined $t ? ($t) : (undef, "it can't be opened");
 }
-sub wf_sig { my $ti = shift; return sha1_hex(wf_script_text($ti) . "\0" . canon($ti->{args})) }
+our %WFS;   # wf_saved's answers in this hook run
+sub wf_saved {   # the saved workflow NAME, read where Claude Code loads saved workflows (G39-4): the .claude/workflows of the session's folder and of each folder above it up to the repository root (the closest one runs; all are read), and the personal folder (CLAUDE_CONFIG_DIR/workflows when that is set, else ~/.claude/workflows). No doc settles whether a saved workflow is named by its file or by the name in its meta block, so both are read: every .js file there that is NAME.js, in any letter case, or whose text holds NAME as a string. ([texts], why): why says that such a file is over 4 MB, that a .js file there can't be opened (it may be the one), or that a folder holds more than 500 .js files, and the launch is then refused. A bundled or plugin workflow has no file there: ([])
+  my ($name, $cwd) = @_;
+  return ([]) unless defined $name && !ref $name && length $name;
+  my $ck = join("\0", $name, (defined $cwd && !ref $cwd ? $cwd : ''), map { $_ // '' } @ENV{qw(CLAUDE_CONFIG_DIR HOME USERPROFILE)});
+  return @{$WFS{$ck}} if $WFS{$ck};
+  my $c = (defined $cwd && !ref $cwd && length $cwd) ? (cg_path_walk($cwd) // $cwd) : ''; my $rt = cg_path_root($c) // ''; my @d;
+  if (length $rt) {
+    (my $x = $c) =~ s{/+\z}{}; $x = $rt if length($x) < length($rt);
+    for (1 .. 100) {
+      my $dir = $x =~ m{/\z} ? $x : "$x/"; push @d, "${dir}.claude/workflows";
+      my $g = "${dir}.git"; utf8::encode($g); last if -e $g || length($x) <= length($rt);   # the repository root, or the top
+      $x =~ s{/[^/]*\z}{}; $x = $rt if length($x) < length($rt);
+    }
+  }
+  my $cd = $ENV{CLAUDE_CONFIG_DIR};
+  for my $h ((defined $cd && length $cd) ? ([$cd, '/workflows']) : map { [$_, '/.claude/workflows'] } grep { defined && length } $ENV{HOME}, (cg_os() eq 'windows' ? $ENV{USERPROFILE} : ())) { (my $y = cg_path_walk($h->[0]) // $h->[0]) =~ s{/+\z}{}; push @d, $y . $h->[1] }
+  my $nb = $name; utf8::encode($nb); my $own = lc("$nb.js");   # the name as a file's bytes spell it
+  my @named = (qr/(['"\x60])\Q$nb\E\1/, qr/(['"\x60])\Q$name\E\1/);
+  my (%seen, @t, $why);
+  DIR: for my $dir (@d) {
+    my $db = $dir; utf8::encode($db); opendir(my $dh, $db) or next;
+    my @f = sort grep { /\.js\z/i } readdir $dh; closedir $dh;
+    if (@f > 500) { $why = "$dir holds more than 500 .js files"; last }
+    for my $fn (@f) {
+      my $b = "$db/$fn"; next if $seen{cg_path_key("$dir/$fn") // "$dir/$fn"}++; next unless -f $b;
+      my $big = (-s _ || 0) > 4_000_000; my $x = slurp($b, 4_000_000);
+      if (!defined $x) { $why = "$dir/$fn can't be opened"; last DIR }
+      my $hit = lc($fn) eq $own ? 1 : 0;
+      for my $v ($hit ? () : ($x, wf_js_text($x))) { if (grep { $v =~ $_ } @named) { $hit = 1; last } }
+      next unless $hit;
+      if ($big) { $why = "$dir/$fn is over 4 MB"; last DIR }
+      push @t, $x;
+    }
+  }
+  $WFS{$ck} = [\@t, $why];
+  return (\@t, $why);
+}
+sub wf_script_text {   # what a Workflow launch runs, as text: its script, the file its scriptPath names and the saved workflow its name names (G39-4). A name with no saved file (a bundled or plugin workflow) is judged by its name alone, "name:NAME"
+  my ($ti, $cwd) = @_; my @t;
+  push @t, $ti->{script} if defined $ti->{script} && !ref $ti->{script};
+  if (defined $ti->{scriptPath}) { my ($x) = wf_file($ti->{scriptPath}, $cwd); push @t, $x if defined $x }
+  if (defined $ti->{name}) { my ($s) = wf_saved($ti->{name}, $cwd); push @t, @$s }
+  return @t ? join("\n", @t) : 'name:' . ($ti->{name} // '');
+}
+sub wf_sig { my ($ti, $cwd) = @_; return sha1_hex(wf_script_text($ti, $cwd) . "\0" . canon($ti->{args})) }
 sub busy_msg {
   my $b = shift; my @l; my $res = 0;
   for my $r (@$b) {
@@ -1172,6 +1231,7 @@ sub busy_msg {
       push @l, 'a workflow launch reserved at ' . iso($ts) . ($r->{session_id} ? ' in session ' . substr($r->{session_id}, 0, 8) : '') . ' that has not started. If its permission dialog was declined or cancelled, no task notification will come: the reservation ends at ' . iso($ts + 180) . ", or at that session's next message or stop";
       next;
     }
+    if ($r->{unseen}) { my $ts = ($r->{ts} // '') =~ /^\d+(?:\.\d+)?$/ ? $r->{ts} : now(); push @l, 'a workflow launched at ' . iso($ts) . ($r->{session_id} ? ' in session ' . substr($r->{session_id}, 0, 8) : '') . ' whose result code-guard could not read, so it counts as running while the claude process that launched it runs: for 3 minutes, then while a workflow journal or agent file of that session changes'; next }
     my $ji = journal_info($r->{journal});
     push @l, 'workflow ' . ($r->{workflowName} ? "\"$r->{workflowName}\" " : '') . ($r->{runId} ? "run $r->{runId}" : 'launch in progress') . ($r->{taskId} ? " (task $r->{taskId})" : '')
       . ' started ' . iso($r->{ts}) . ($r->{session_id} ? ' in session ' . substr($r->{session_id}, 0, 8) : '')
@@ -1209,13 +1269,22 @@ sub relaunch_hint {   # the identical relaunch of an earlier run that stopped wi
   return {deny => "this is the same script and args as run $h->{runId}, which stopped with $ji->{finished} of $ji->{started} agents finished (journal $h->{journal}). Relaunching it would redo finished work. Launch a new run whose args cover only the unfinished items: "
     . first40($ji->{unfinished}) . ". This is a hint, shown once for this earlier run in this session, so launching the same script and args again sends it.", why => 'identical-relaunch hint'};
 }
-sub wf_remote {   # 1 when a Workflow launch may ask for remote isolation (F39): tool_input isolation "remote", or a script whose text sets an isolation key (bare, quoted or bracketed, after : or =) to a "remote" string, or holds such a key and a "remote" string anywhere else (a value taken from a constant). The script is read as text, not run, so a value it builds is not seen; one that has the words only in other text (a prompt) stays free
+sub wf_js_text {   # a script's text with its escapes read once, as JavaScript reads them in strings and names (G39-1): \u{X...}, \uXXXX, \xHH, a legacy octal escape, \b \f \n \r \t \v, a backslash before a line break (both go) and before any other character (that character: 're\mote' is remote). A name can hold \u escapes too (isol\u0061tion)
+  my $s = shift; my %c = (b => "\x08", f => "\x0c", n => "\n", r => "\r", t => "\t", v => "\x0b");
+  no warnings;
+  $s =~ s{\\(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([0-3][0-7]{0,2}|[4-7][0-7]?)|(\r\n|[\r\n\x{2028}\x{2029}])|(.))}{defined $1 ? (hex($1) <= 0x10FFFF ? chr(hex $1) : '') : defined $2 ? chr(hex $2) : defined $3 ? chr(hex $3) : defined $4 ? chr(oct $4) : defined $5 ? '' : ($c{$6} // $6)}gse;
+  return $s;
+}
+sub wf_remote {   # 1 when a Workflow launch may ask for remote isolation (F39): tool_input isolation "remote", or a script whose text sets an isolation key (bare, quoted or bracketed, after : or =) to a "remote" string, or holds such a key, or "isolation" as a string of its own (a key taken from a constant, G39-3), and a "remote" string anywhere else (a value taken from a constant). The text is read as it is and with its escapes read as JavaScript reads them (G39-1), and spaces and comments may stand between the parts (G39-2). The script is read as text, not run, so a value it builds is not seen; one that has the words only in other text (a prompt) stays free
   my ($ti, $txt) = @_;
   return 1 if defined $ti->{isolation} && !ref $ti->{isolation} && lc($ti->{isolation}) eq 'remote';
   $txt = '' unless defined $txt && !ref $txt;
-  my $key = qr/\bisolation['"\x60]?\s*\]?\s*[:=]/i;
-  return 1 if $txt =~ /$key\s*['"\x60]\s*remote\s*['"\x60]/i;
-  return 1 if $txt =~ $key && $txt =~ /(['"\x60])\s*remote\s*\1/i;
+  my $gap = qr{(?:\s|/\*.*?\*/|//[^\n]*)*}s;   # spaces and comments, which JavaScript allows between the parts
+  my $key = qr/\bisolation['"\x60]?$gap\]?$gap[:=]/i;
+  for my $v ($txt, wf_js_text($txt)) {
+    return 1 if $v =~ /$key$gap['"\x60]\s*remote\s*['"\x60]/i;
+    return 1 if ($v =~ $key || $v =~ /(['"\x60])\s*isolation\s*\1/i) && $v =~ /(['"\x60])\s*remote\s*\1/i;
+  }
   return 0;
 }
 sub workflow_pre {
@@ -1226,10 +1295,18 @@ sub workflow_pre {
     my $list = $ji ? "$ji->{finished} of $ji->{started} agents finished (their results are the \"result\" records in $j). Unfinished: " . first40($ji->{unfinished}) . '.' : "no journal found at $j.";
     return {deny => "resumeFromRunId is not allowed; continue a stopped workflow by relaunching only its unfinished items. Run $rid: $list Start a new run (no resumeFromRunId) whose script or args cover only the unfinished items, and reuse the finished results from the journal.", why => 'resume'};
   }
-  my $txt = wf_script_text($ti);
-  return {deny => 'remote isolation runs workflow agents in the cloud, outside the local hooks that enforce the external-call and workflow rules. Launch it without isolation "remote" (code-guard reads the script as text: an isolation key set to "remote" in any spelling, or an isolation key with a "remote" string elsewhere in the script, counts).', why => 'workflow-remote'}
+  if (defined $ti->{scriptPath}) {   # a script file code-guard can't read can't be judged, so the launch is refused (G39-4)
+    my (undef, $why) = wf_file($ti->{scriptPath}, $in->{cwd});
+    return {deny => "code-guard can't read the workflow script that scriptPath names (" . (ref $ti->{scriptPath} ? 'not a path' : clip($ti->{scriptPath}, 200)) . ": $why), so it can't tell whether the script asks for remote isolation. Pass the script inline with script, or name a file under 4 MB that can be read.", why => 'workflow-unreadable'} if defined $why;
+  }
+  if (defined $ti->{name}) {   # a saved workflow file that can't be read whole can't be judged either, so the launch is refused (G39-4)
+    my (undef, $why) = wf_saved($ti->{name}, $in->{cwd});
+    return {deny => "code-guard can't read the saved workflow that this launch names (" . (ref $ti->{name} ? 'not a name' : clip($ti->{name}, 200)) . ": $why), so it can't tell whether its script asks for remote isolation. Make that file readable and smaller than 4 MB, or pass the script inline with script.", why => 'workflow-unreadable'} if defined $why;
+  }
+  my $txt = wf_script_text($ti, $in->{cwd});
+  return {deny => 'remote isolation runs workflow agents in the cloud, outside the local hooks that enforce the external-call and workflow rules. Launch it without isolation "remote" (code-guard reads the script as text, its escapes as JavaScript reads them: an isolation key set to "remote" in any spelling, or an isolation key or the string "isolation" with a "remote" string elsewhere in the script, counts, and so do the saved workflow files a launch by name may run).', why => 'workflow-remote'}
     if wf_remote($ti, $txt);
-  my $sig = wf_sig($ti);
+  my $sig = wf_sig($ti, $in->{cwd});
   my ($res) = with_lock(wfd() . '/.lock', sub {
     my $st = wf_state(wfd() . '/active.json');
     my (@keep, @busy, %known);
@@ -1239,7 +1316,7 @@ sub workflow_pre {
     my $rl; my $rok = eval { $rl = relaunch_hint($sig); 1 };   # a hint, not a wall: a failure in it (the history, a marker) is logged and the launch goes on; the checks above and the reservation below stay fail-closed
     if (!$rok) { waste_fail('workflow relaunch hint', $@); $rl = undef }
     return $rl if $rl;
-    push @keep, {status => 'reserved', tool_use_id => $in->{tool_use_id}, session_id => $in->{session_id}, pid => cpid(), lstart => proc_start(cpid()), ts => now(), sig => $sig,
+    push @keep, {status => 'reserved', tool_use_id => $in->{tool_use_id}, session_id => $in->{session_id}, pid => cpid(), lstart => proc_start(cpid()), lzone => 'UTC', ts => now(), sig => $sig,
                  transcript_path => $in->{transcript_path}};
     $st->{runs} = \@keep; write_json_keep(wfd() . '/active.json', $st);
     return undef;
@@ -1263,23 +1340,25 @@ sub workflow_post {
     my $st = wf_state(wfd() . '/active.json');
     my ($r) = grep { ($_->{tool_use_id} // '') eq ($in->{tool_use_id} // '') } @{$st->{runs}};
     if ($MODE eq 'post' && ref $resp eq 'HASH' && ($resp->{status} // '') =~ /launched/ && $resp->{runId}) {
-      unless ($r) { $r = {tool_use_id => $in->{tool_use_id}, session_id => $in->{session_id}, pid => cpid(), lstart => proc_start(cpid()), ts => now()}; push @{$st->{runs}}, $r }
+      unless ($r) { $r = {tool_use_id => $in->{tool_use_id}, session_id => $in->{session_id}, pid => cpid(), lstart => proc_start(cpid()), lzone => 'UTC', ts => now(), transcript_path => $in->{transcript_path}}; push @{$st->{runs}}, $r }
       my $rid = $resp->{runId};
       my ($tasks) = task_dirs($in);
       %$r = (%$r, status => 'running', runId => $rid, taskId => $resp->{taskId}, workflowName => $resp->{workflowName},
              summary => "$sd/workflows/$rid.json", journal => (($resp->{transcriptDir} // "$sd/subagents/workflows/$rid") . '/journal.jsonl'),
              output => ($tasks && $resp->{taskId} ? "$tasks/$resp->{taskId}.output" : undef));
       open my $hf, '>>', wfd() . '/history.jsonl'; chmod 0600, wfd() . '/history.jsonl';
-      print $hf $J->encode({runId => $rid, taskId => $resp->{taskId}, sig => ($r->{sig} // wf_sig(tin($in))), session_id => $in->{session_id}, summary => $r->{summary}, journal => $r->{journal},
-                            pid => $r->{pid}, lstart => $r->{lstart}, epoch => now(), ts => iso(now())}), "\n";
+      print $hf $J->encode({runId => $rid, taskId => $resp->{taskId}, sig => ($r->{sig} // wf_sig(tin($in), $in->{cwd})), session_id => $in->{session_id}, summary => $r->{summary}, journal => $r->{journal},
+                            pid => $r->{pid}, lstart => $r->{lstart}, lzone => $r->{lzone}, epoch => now(), ts => iso(now())}), "\n";
       close $hf;
       $LOG{decision} = 'recorded'; $LOG{why} = "workflow $rid running";
+    } elsif ($MODE eq 'post') {   # the launch went through, but its result is not the shape read above, so errors.log names the result's keys (P2). The entry stays, as a run whose end code-guard can't see (unseen), so one Workflow at a time still holds in every session: while its claude process runs, for 180 s, then while a journal or agent file of a run in the launching session changes (G3-1, wf_alive)
+      my $shape = ref $resp eq 'HASH' ? (%$resp ? 'its keys are ' . join(', ', sort keys %$resp) : 'it has no keys') . ((defined $resp->{status} && !ref $resp->{status}) ? "; status: $resp->{status}" : '')   # "its keys are", not "keys:": clip masks the word after a name such as keys and a colon, as it would a secret's value
+        : ref $resp ? 'a JSON value that is no object' : defined $resp ? 'text that is no JSON object' : 'none';
+      note_error('workflow list: a Workflow launch went through, but its result has no "launched" status with a runId (' . clip($shape, 200) . '), so code-guard keeps it listed as a run whose end it cannot see: Claude Code may have changed that result');
+      unless ($r) { $r = {tool_use_id => $in->{tool_use_id}, session_id => $in->{session_id}, pid => cpid(), lstart => proc_start(cpid()), lzone => 'UTC', ts => now()}; push @{$st->{runs}}, $r }
+      %$r = (%$r, status => 'running', unseen => 1, transcript_path => $r->{transcript_path} // $in->{transcript_path});
+      $LOG{decision} = 'recorded'; $LOG{why} = 'workflow launched with a result code-guard cannot read; kept as running';
     } else {
-      if ($MODE eq 'post') {   # the launch went through, but its result is not the shape read above: the run goes untracked, and one Workflow at a time then rests on the 300 s journal check alone, so errors.log names the result's keys (P2)
-        my $shape = ref $resp eq 'HASH' ? (%$resp ? 'its keys are ' . join(', ', sort keys %$resp) : 'it has no keys') . ((defined $resp->{status} && !ref $resp->{status}) ? "; status: $resp->{status}" : '')   # "its keys are", not "keys:": clip masks the word after a name such as keys and a colon, as it would a secret's value
-          : ref $resp ? 'a JSON value that is no object' : defined $resp ? 'text that is no JSON object' : 'none';
-        note_error('workflow list: a Workflow launch went through, but its result has no "launched" status with a runId (' . clip($shape, 200) . '), so the run is not tracked: Claude Code may have changed that result');
-      }
       $st->{runs} = [grep { ($_->{tool_use_id} // '') ne ($in->{tool_use_id} // '') } @{$st->{runs}}];
       $LOG{decision} = 'recorded'; $LOG{why} = 'workflow launch failed; reservation released';
     }
@@ -1313,7 +1392,7 @@ sub summary_for_task {   # the summary file of a finished run whose taskId is $i
 sub find_workflow_task {
   my ($in, $id) = @_;
   my $st = wf_state("$O{state}/workflows/active.json");
-  for my $r (@{$st->{runs}}) { return {%$r, tracked => 1} if ($r->{taskId} // '') eq $id }
+  for my $r (@{$st->{runs}}) { return {%$r, tracked => 1} if ($r->{taskId} // '') eq $id && pid_ok($r->{pid}) }   # an entry that names no process kill can test is damage: its task is judged below, as one the guard did not see start (G27)
   return undef unless $id =~ /^w[a-z0-9]{6,}$/;
   my $sd = sess_dir($in);
   return {taskId => $id, running => 0, summary => summary_for_task($sd, $id)} if summary_for_task($sd, $id);   # finished, even if untracked (E3)
@@ -1325,6 +1404,8 @@ sub find_workflow_task {
     note_error('workflow TaskStop: no tasks folder of session ' . substr($in->{session_id} // '', 0, 8) . " was found (beside scratchpad_dir, under CLAUDE_CODE_TMPDIR or the system's temporary folder), so task $id counts as a running workflow");
     return {taskId => $id, running => 1, unknown => 1};
   }
+  my ($k) = grep { $_->{unseen} && ($_->{session_id} // '') eq ($in->{session_id} // '') && (wf_alive($_))[0] } @{$st->{runs}};   # while a launch of this session whose result code-guard could not read still counts as running (G3-1), a workflow-shaped task with no output file where code-guard looks may be that run (G3-2)
+  return {taskId => $id, running => 1, unknown => 2} if $k;
   return undef;
 }
 sub taskstop_pre {
@@ -1339,7 +1420,7 @@ sub taskstop_pre {
   my $ji = journal_info($wf->{journal});
   my $agent = (defined $in->{agent_id} && length $in->{agent_id}) ? 1 : 0;   # an agent can't reply to the user
   my $vo = $src eq 'none' ? approval_void($in, 'stop_approved') : undef;   # a go-ahead after the stop line that the transcript does not show the user typed: the refusal says so, not that the message is no go-ahead (F26)
-  return {deny => "task $id " . ($wf->{unknown} ? 'may be a running workflow (code-guard finds no tasks folder of this session, so it cannot tell)' : 'is a running workflow') . ($wf->{runId} ? " (run $wf->{runId})" : '')
+  return {deny => "task $id " . ($wf->{unknown} ? 'may be a running workflow (' . ($wf->{unknown} == 2 ? 'a Workflow launch of this session gave a result code-guard could not read, and this task has no output file where code-guard looks' : 'code-guard finds no tasks folder of this session') . ', so it cannot tell)' : 'is a running workflow') . ($wf->{runId} ? " (run $wf->{runId})" : '')
     . (defined $vo ? ', and the latest message would count, but ' . void_why($vo) . ', so it allows no stop' . (!$agent && $vo ne 'other' ? ' (if the user did type it, ask again with the stop line: that message used it up)' : '') . '.'
                    : ", and the user's latest message " . ($u->{ts} ? "(at $u->{ts})" : '(none recorded)') . ' is not a plain go-ahead right after the stop line.')
     . " Rule: never stop a running workflow unless the user approves it with a plain go-ahead right after the stop line; a stop word in a message does not count. Let it run"
@@ -2276,7 +2357,7 @@ sub cfg_git_rel {   # true when a repository at this folder can hold a protected
 }
 sub cfg_git_q {   # (exit code, output) of one question to git, asked in $dir with the command's own repository options; dies when git can't start, takes too long or says too much
   my ($dir, $sel, $ge, $userps, @q) = @_; require POSIX;
-  my $git = $O{git} // (-x '/usr/bin/git' ? '/usr/bin/git' : 'git');
+  my $git = $O{git} // git_prog();
   my $now = Time::HiRes::time(); $CFG_GITEND //= $now + 8;
   my $secs = $CFG_GITEND - $now; $secs = 3 if $secs > 3; die "git took too long for this command line\n" if $secs <= 0;
   my @argv = map { my $x = $_; utf8::encode($x); $x } ($git, '-C', $dir, @$sel, '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.quotePath=false', '-c', 'log.showSignature=false', @q);
@@ -4303,7 +4384,7 @@ sub git_child_env {   # the environment of the guard's own git children, which o
 sub git_has {
   my ($p, $spec) = @_;
   my $pid = open(my $fh, '-|'); return 0 unless defined $pid;
-  if (!$pid) { open STDERR, '>', '/dev/null'; git_child_env(); my $git = -x '/usr/bin/git' ? '/usr/bin/git' : 'git'; exec $git, '-C', $p, 'cat-file', '-e', $spec; exit 127 }
+  if (!$pid) { open STDERR, '>', '/dev/null'; git_child_env(); my $git = git_prog(); exec $git, '-C', $p, 'cat-file', '-e', $spec; exit 127 }
   my @x = <$fh>; close $fh; return $? == 0 ? 1 : 0;
 }
 sub local_spec {   # what a file read at $ref is answered from: (what the command shows, what git reads), or () when the clone lacks it. A branch is read as origin/NAME, where the remote had it at the last fetch (a local branch of that name can be behind it or hold unpushed commits), a tag as refs/tags/NAME, a commit SHA as given, and HEAD as origin/HEAD, or as the clone's HEAD when it has no origin/HEAD
@@ -4383,7 +4464,7 @@ our $PROBE_HOOK;   # replay only: sub ($clone, $epoch, @specs) that answers as t
 sub clone_probe {   # one answer per spec: {sha, type}, undef (not in the clone) or 'ambiguous'; dies when git fails or is too slow
   my ($p, @specs) = @_;
   if ($REPLAY && $PROBE_HOOK) { my @r = $PROBE_HOOK->($p, now(), @specs); return @r if @r }
-  my $git = $O{git} // (-x '/usr/bin/git' ? '/usr/bin/git' : 'git'); my $secs = $O{probe_secs} // 5;
+  my $git = $O{git} // git_prog(); my $secs = $O{probe_secs} // 5;
   pipe(my $cin, my $cout) or die "pipe: $!\n"; pipe(my $rin, my $rout) or die "pipe: $!\n";
   my $pid = fork; die "fork: $!\n" unless defined $pid;
   if (!$pid) {
