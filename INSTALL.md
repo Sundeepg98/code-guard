@@ -392,13 +392,16 @@ Bash and Monitor commands get three checks:
    --hard, stash, merge, rebase, cherry-pick, revert, am, apply, clean, read-tree -u, worktree add, rm;
    also gh pr checkout) where it would change a protected file. Before the command runs, code-guard asks
    git in that repository which files differ between HEAD and the commit the command goes to, what a
-   stash, patch or picked commit carries, and what a clean or an rm removes. A pull, a rebase -i, an
-   alias or git-NAME program it does not know, a word the line can't resolve, or a rewrite that follows
-   another git command on the same line that moves refs or the index counts as changing every protected
-   file the repository tracks; a git command in a folder the line can't resolve (a cd to a command
-   substitution) is refused. Its git asks with no optional locks and no network, for at most 3 s a
-   question and 8 s a command line; when git can't answer about a repository that could hold a
-   protected file, the command is refused. Plain reads (status, log, diff, show) are not asked about.
+   stash, patch or picked commit carries, and what a clean or an rm removes. What a pull, a rebase -i,
+   an alias or git-NAME program it does not know, a word the line can't resolve, or a rewrite that
+   follows another git command on the same line that moves refs or the index brings can't be told
+   beforehand: in a repository that could hold a protected file it is refused, whether or not the
+   repository tracks one (the refusal names those it tracks); a git command in a folder the line can't
+   resolve (a cd to a command substitution) is refused. Its git asks with no optional locks and no
+   network, for at most 3 s a question and 8 s a command line; when git can't answer about a
+   repository that could hold a protected file (git can't start, refuses the repository, or a partial
+   clone lacks what the command brings), the command is refused. Plain reads (status, log, diff, show)
+   are not asked about.
 2. **Known readers.** A command that names a protected path (or the folder that holds it) passes
    only if every command that names it is a known reader and nothing writes to it. "Names"
    covers arguments, inline code (`-c`, `-e`, also attached as `-c'code'`), here-document and

@@ -447,7 +447,7 @@ EOD
   my $gitbin = -x '/usr/bin/git' ? '/usr/bin/git' : (system('git --version >/dev/null 2>&1') == 0 ? 'git' : '');   # the guard's own choice: /usr/bin/git when there is one, else the git on the PATH
   if (!$gitbin) { skip_section('git rewrites', 'no git at /usr/bin/git or on the PATH') }
   else {
-    my ($gt, $gm, $gn, $gx, $gd) = ("$root/gt", "$root/gm", "$root/gn", "$t/outside/gx", "$t/dothome");
+    my ($gt, $gm, $gn, $gx, $gd, $gtl, $gbad) = ("$root/gt", "$root/gm", "$root/gn", "$t/outside/gx", "$t/dothome", "$root/gtl", "$root/gbad");
     my $made = eval {
       local @ENV{qw(GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL)} = ('/dev/null', '/dev/null', 't', "t${AT}example.org", 't', "t${AT}example.org");
       my $g = sub { my $d = shift; open(my $ph, '-|', $gitbin, '-C', $d, @_) or die "git: $!\n"; my $out = do { local $/; <$ph> }; close $ph or die "git @_ failed\n"; return $out // '' };
@@ -471,6 +471,8 @@ EOD
       $init->($gn, 'README' => "one\n");
       $g->($gn, 'checkout', '-q', '-b', 'adds'); $w->($gn, '.claude/settings.json', $off); $c->($gn, 'adds settings'); $g->($gn, 'checkout', '-q', 'main');
       for my $d ($gx, $gd) { $init->($d, '.claude/settings.json' => $on, 'notes.txt' => "x\n"); $g->($d, 'checkout', '-q', '-b', 'other'); $w->($d, '.claude/settings.json', $off); $c->($d, 'settings'); $g->($d, 'checkout', '-q', 'main') }
+      $g->($gn, 'config', 'uploadpack.allowFilter', 'true'); system($gitbin, 'clone', '-q', '--filter=tree:0', "file://$gn", $gtl) == 0 or die "git clone --filter=tree:0\n";   # gtl: a treeless clone of gn, which lacks the trees of the commits it has not checked out
+      system('mkdir', '-p', $gbad) == 0 or die "mkdir $gbad\n"; $put->("$gbad/.git", "gitdir: $t/gbad-no-such-gitdir\n");   # gbad: a .git that git will not read
       1;
     };
     check('git rewrites: the fixture repositories are made', $made ? 1 : 0, $@);
@@ -517,6 +519,11 @@ EOD
         [deny => $gn, 'git checkout adds', 'a checkout of a branch that adds a settings file'],
         [deny => $gn, 'git merge adds', 'a merge of that branch'],
         [deny => $root, "git -C $gd checkout other", 'a checkout in a repository at the home folder', $gd],
+        [deny => $gn, 'git pull', 'pull in a repository that tracks no settings file (what a pull brings can add one)'],
+        [deny => $gn, 'git fetch -q && git merge adds', 'a merge after a fetch on the same line, in a repository that tracks no settings file'],
+        [deny => $gn, 'git lfs pull', 'a git-NAME program code-guard does not know, in a repository that tracks no settings file'],
+        [deny => $gtl, 'git checkout adds', 'a checkout in a treeless clone of a branch that adds a settings file, where git cannot answer without fetching'],
+        [deny => $gbad, 'git checkout main', 'a checkout in a repository git will not answer code-guard about'],
         [allow => $gt, 'git checkout same', 'a checkout of a branch that changes only a README'],
         [allow => $gt, 'git switch same', 'a switch to that branch'],
         [allow => $gt, 'git checkout -b feature', 'a new branch at HEAD'],
@@ -545,6 +552,7 @@ EOD
         [allow => $gt, 'git branch -a', 'git branch -a'],
         [allow => $gt, 'git stash list', 'git stash list'],
         [allow => $root, "git -C $gx checkout other", 'a checkout in a repository outside the root'],
+        [allow => $root, "git -C $gx pull", 'pull in a repository outside the root'],
         [allow => $gm, 'git restore --staged .', 'restore --staged leaves the changed file'],
         [allow => $gm, 'git checkout same', 'a checkout that carries the changed file along'],
         [allow => $gn, 'git worktree add ../gn-wt main', 'worktree add of a branch that has no settings file'],
@@ -555,7 +563,7 @@ EOD
         check("git rewrites: $what is " . ($want eq 'deny' ? 'denied' : 'allowed'), $rc == 0 && ($want eq 'deny' ? (denied($o) && $o =~ $says) : !denied($o)), $o);
       }
     }
-    system('rm', '-rf', $gt, $gm, $gn, "$t/outside", $gd);   # the root is shared with the blocks after this one
+    system('rm', '-rf', $gt, $gm, $gn, "$t/outside", $gd, $gtl, $gbad);   # the root is shared with the blocks after this one
   }
 }
 # ---- The second break round: every attack and false-positive case that was found, with the decision the guard gives now ----

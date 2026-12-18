@@ -2274,7 +2274,10 @@ sub cfg_git_ask {   # the protected files the plan's questions find, asked of gi
   my $Q = sub { my $u = shift; return cfg_git_q($gcwd, [@sel, ($u ? @{$g->{ps}} : ())], $ge, $u, @_) };
   my ($rc, $out);
   if (!eval { ($rc, $out) = $Q->(0, 'rev-parse', '--is-inside-work-tree', '--show-prefix'); 1 }) { die $@ if cfg_git_rel($T0 // $gcwd); return () }
-  return () if $rc;   # not a repository git can use here: the command stops too
+  if ($rc) {   # git refused the first question (a repository it calls of dubious ownership, or a broken one): the command itself can make git answer, so where a protected file can be, it is refused (G12-4)
+    my $d = $T0 // $gcwd; return () unless cfg_git_rel($d);
+    return (['a settings or guard path', "$d, which $name could rewrite (git would not answer code-guard's questions about this repository, so code-guard cannot tell what it changes)", 'change']);
+  }
   my ($in, $pre) = split /\n/, $out, -1; my $T;
   if (($in // '') eq 'true') { my $n = () = ($pre // '') =~ m{[^/]+}g; $T = real_path(join('/', $gcwd, ('..') x $n), '/') }
   else { my ($rc2, $top) = $Q->(0, 'rev-parse', '--show-toplevel'); return () if $rc2; $top =~ s/\n\z//; utf8::decode($top); $T = real_path($top, $gcwd) }
@@ -2307,13 +2310,17 @@ sub cfg_git_ask {   # the protected files the plan's questions find, asked of gi
   my @ps = (cfg_inside_root($T) || protected_target("$T/x")) ? () : (':(top,glob,icase)**/settings*.json', ':(top,glob,icase)**/managed-settings*.json', ':(top,glob,icase)**/managed-settings.d/**', ':(top,glob,icase)**/managed-mcp.json', ':(top,glob,icase)**/com.anthropic.claudecode*');
   my $names = sub { my $u = shift; my ($rc3, $o) = $Q->($u, @_); return undef if $rc3; return [grep { length } map { my $y = $_; utf8::decode($y); $y =~ s/^\n+|\n+\z//g; $y } split /\0/, $o] };   # undef when git refuses the question
   my $judge = sub { my ($base, $how, $list) = @_; (my $b2 = $base) =~ s{/+\z}{}; for my $p (@$list) { my $abs = "$b2/$p"; my $why = protected_target($abs) // gi_hit($abs, 0) // next; push @hits, [$why, "$abs, which $name $how", 'change']; return if @hits >= 3 } };
-  my $all = sub {
+  my $all = sub {   # what the command changes can't be told beforehand: the protected files the repository tracks are named, and the command is refused even when it tracks none, since what it adds is in no list (G7-2); $where: the folder named then (the repository's top)
+    my ($where, $why) = @_; $why //= $hint;
+    my $how = 'could rewrite (' . ($why eq 'pull' ? 'code-guard cannot tell beforehand what a pull brings: run git fetch on its own first, then git merge or git rebase, which it checks against what was fetched'
+      : $why eq 'moved' ? 'a git command before it on the line moves refs or the index, so code-guard cannot tell beforehand what this one changes: run it on its own line'
+      : $why eq 'ask' ? "git could not answer code-guard's question about it, as in a partial clone that lacks what the command brings, which code-guard does not fetch: a git show or git diff of that commit fetches it, then run the command again"
+      : 'code-guard cannot tell beforehand what it changes') . ')';
     my $l = $names->(0, 'ls-files', '-z', '--full-name', '--', @ps) // die "git ls-files failed\n";
-    $judge->($T, 'could rewrite (' . ($hint eq 'pull' ? 'code-guard cannot tell beforehand what a pull brings: run git fetch on its own first, then git merge or git rebase, which it checks against what was fetched'
-      : $hint eq 'moved' ? 'a git command before it on the line moves refs or the index, so code-guard cannot tell beforehand what this one changes: run it on its own line'
-      : 'code-guard cannot tell beforehand what it changes') . ')', $l);
+    my $n = @hits; $judge->($T, $how, $l);
+    push @hits, ['a settings or guard path', ($where // $T) . ", which $name $how", 'change'] if @hits == $n;
   };
-  my $diff = sub { my $l = $names->(@_); if ($l) { $judge->($T, 'would rewrite', $l) } else { $all->() } };
+  my $diff = sub { my $l = $names->(@_); if ($l) { $judge->($T, 'would rewrite', $l) } else { $all->(undef, 'ask') } };   # undef when git refused the question
   for my $q (@Q) {
     my ($k, @y) = @$q;
     next if !$rel && $k ne 'wt' && $k ne 'shell';
@@ -2333,7 +2340,7 @@ sub cfg_git_ask {   # the protected files the plan's questions find, asked of gi
       my ($m, $u) = $k eq 'others' ? @y : ('', $y[0]); my @u = @$u;
       my @e = $k eq 'tracked' ? () : $m eq 'ignored' ? ('--others', '-i', '--exclude-standard') : $m eq 'std' ? ('--others', '--exclude-standard') : ('--others');
       my $l = $names->(@u ? 1 : 0, 'ls-files', '-z', '--full-name', @e, '--', @u ? @u : @ps);
-      if ($l) { $judge->($T, 'would remove', $l) } else { $all->() }
+      if ($l) { $judge->($T, 'would remove', $l) } else { $all->(undef, 'ask') }
     }
     elsif ($k eq 'stash') {   # the stash's changes to tracked files, its index and the untracked files it saved; stash branch also checks out the commit it was made on
       my ($s, $br) = @y; my $S = $rev->($s); next unless defined $S;
@@ -2342,7 +2349,7 @@ sub cfg_git_ask {   # the protected files the plan's questions find, asked of gi
       my @pairs = ([$P, $S]); push @pairs, [$P, $I] if defined $I; push @pairs, [$head->(), $P] if $br;
       my (@l, $bad); for my $pr (@pairs) { my $z = $names->(0, 'diff-tree', '-r', '--name-only', '-z', '--no-renames', @$pr, '--', @ps); if (!$z) { $bad = 1; last } push @l, @$z }
       if (!$bad && defined $U) { my $z = $names->(0, 'ls-tree', '-r', '--name-only', '--full-tree', '-z', $U); if ($z) { push @l, @$z } else { $bad = 1 } }
-      if ($bad) { $all->() } else { $judge->($T, 'would rewrite', \@l) }
+      if ($bad) { $all->(undef, 'ask') } else { $judge->($T, 'would rewrite', \@l) }
     }
     elsif ($k eq 'co1') {   # checkout X: a commit, else files the index has under that name, else a branch only one remote has
       my ($X, $force, $sw) = @y; my $C = $rev->($X);
@@ -2366,7 +2373,7 @@ sub cfg_git_ask {   # the protected files the plan's questions find, asked of gi
       if (!defined $commit && !$newb) { my $bn = basename1($path); $commit = (length $bn && defined $rev->("refs/heads/$bn")) ? "refs/heads/$bn" : 'HEAD' }
       my $C = $rev->($commit // 'HEAD') // $dwim->($commit); next unless defined $C;   # an unknown commit: git stops
       my $l = $names->(0, 'diff-tree', '-r', '--name-only', '-z', '--no-renames', $head->(), $C, '--', @ps);
-      if ($l) { $judge->($np, 'would write', $l) } else { $all->() }
+      if ($l) { $judge->($np, 'would write', $l) } else { $all->($np, 'ask') }
     }
     else { $all->() }
     last if @hits >= 3;
