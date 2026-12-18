@@ -34,6 +34,11 @@ sub now { defined $NOW ? $NOW : time }
 sub iso { strftime('%Y-%m-%dT%H:%M:%SZ', gmtime(int($_[0] // now()))) }
 sub uniq { my %s; grep { !$s{$_}++ } @_ }
 
+sub fix_surrogates {   # a \uD800-\uDFFF escape that is not half of a high-low pair becomes \uFFFD: JSON::PP dies on it, and Claude Code passes such text on as typed (an escaped backslash before u is left as it is)
+  my $s = shift; return $s unless defined $s && $s =~ /\\u[dD][89a-fA-F]/;
+  $s =~ s/(\\\\)|\\u([dD][89abAB][0-9a-fA-F]{2})(\\u[dD][c-fC-F][0-9a-fA-F]{2})?|\\u[dD][c-fC-F][0-9a-fA-F]{2}/defined $1 ? $1 : (defined $2 && defined $3) ? "\\u$2$3" : '\\ufffd'/ge;
+  return $s;
+}
 sub run {
   ($MODE, $RAW, my $opt) = @_;
   %O = (ttl_hours => 24, state_minutes => 10, allow_refresh => 0, local_mcp => 'easel,computer-use', main_stop => 'when-ledger',
@@ -41,6 +46,7 @@ sub run {
   $O{clones} //= "$O{root}/repos/github.com";
   eval { opt_check($opt) };   # a misspelt option is reported, never fatal
   $J = JSON::PP->new->utf8->canonical->allow_nonref;
+  $RAW = fix_surrogates($RAW);
   $T0 = Time::HiRes::time(); @LOGX = ();
   return batch_classify() if $MODE eq 'classify';
   return batch_replay() if $MODE eq 'replay';

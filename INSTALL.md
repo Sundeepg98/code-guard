@@ -27,6 +27,8 @@ The folder you install from (the package folder) stays when the installed copy i
 
 Requirements: macOS only (README.md, "Platform"); /usr/bin/perl (core modules only), /bin/sh, /bin/bash and python3 for install and
 uninstall, and /usr/bin/git for rule 1's look into a clone; Claude Code 2.1.295 or later (for `onFailure: "block"`).
+The hooks run perl without PERL5LIB, PERLLIB, PERL5OPT, PERL_UNICODE and PERLIO: when the environment Claude Code starts
+a hook with sets any of them, the launcher runs itself again without them.
 The self-test of this version passes on macOS 26.7 (arm64) with Claude Code 2.1.351 installed, perl 5.34.1, python3 3.9.6 and Apple
 git 2.50.1 (it does not start Claude Code). Earlier builds of these files were tested live on Claude Code 2.1.337 to 2.1.340, and the unchanged rules also ran live
 on 2.1.351, in a session of several hours with no internal error logged. The later changes (those made for sharing, for the known limits and for the follow-ups) were partly tried live on 2.1.351 as well. The

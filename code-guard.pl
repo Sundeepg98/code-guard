@@ -6,6 +6,10 @@
 #    DENIED (fail closed); Stop/SubagentStop/UserPromptSubmit/PostToolUse let the action through and log.
 #  - It never exits 2, which Stop would treat as "keep working": the END block turns a 2 into a 1.
 # Usage: code-guard.pl <pre|post|postfail|prompt|stop|substop|classify|replay> [--root DIR] [--state DIR] [...]
+BEGIN {   # a hook inherits the user's environment: PERL5LIB and PERLLIB can put other builds of core modules first, and PERL5OPT (-C), PERL_UNICODE and PERLIO change how the input is read. Run again without them, before any module loads
+  my @v = grep { defined $ENV{$_} } qw(PERL5LIB PERLLIB PERL5OPT PERL_UNICODE PERLIO);
+  if (@v) { delete @ENV{@v}; exec { $^X } $^X, $0, @ARGV; binmode STDIN; binmode STDOUT; binmode STDERR }   # only if the exec fails: at least read and write bytes
+}
 use strict; use warnings;
 END { $? = 1 if $? == 2 }
 my $mode = shift @ARGV // '';

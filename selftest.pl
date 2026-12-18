@@ -18,7 +18,8 @@ sub hook {
   my %h = (session_id => 'selftest', transcript_path => "$t/t.jsonl", cwd => $root, permission_mode => 'default', %$in);
   prompt_row(\%h, $o{row}) if $mode eq 'prompt';
   my $f = "$t/in.json"; open my $fh, '>', $f or die "$f: $!";
-  print $fh $J->encode(\%h); close $fh;
+  print $fh ($o{utf8} ? JSON::PP->new->canonical->utf8 : $J)->encode(\%h); close $fh;   # utf8: non-ASCII text goes as UTF-8 bytes, as Claude Code sends it, not as \u escapes
+  my %env = %{$o{env} || {}}; local @ENV{keys %env} = values %env;   # env: variables the hook inherits from the user's shell
   my $cmd = join(' ', map { quotemeta } '/usr/bin/perl', $o{guard} // $guard, $mode, '--root', $root, '--state', $state, @{$o{args} // []}) . ' < ' . quotemeta($f) . ' 2>&1';
   $cmd = '/bin/sh -c ' . quotemeta('trap "" XFSZ; ulimit -f 0; exec ' . $cmd) if $o{nofile};   # a full disk: every write that grows a file fails, and the signal that would stop the process is ignored so the write returns an error
   my $out = qx($cmd); return ($out, $? >> 8);
@@ -279,6 +280,32 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   check("tool_input that is not an object (string, array, number, true): $runs PostToolUse, PostToolUseFailure, Stop and SubagentStop runs exit 0 with no output", $runs && !@bad, join(' | ', @bad[0 .. ($#bad < 2 ? $#bad : 2)]));
   check('those runs wrote nothing to errors.log', (-s $elog || 0) == $e0, 'errors.log grew');
   check('the Workflow launches among them were recorded in history.jsonl (the path that reads tool_input ran)', (-s $hist || 0) > $h0, 'history.jsonl did not grow');
+}
+# ---- Hook input as Claude Code sends it, in the environment it runs in: a lone surrogate escape (JSON::PP can't decode it), UTF-8 text under a perl environment the user exported, a PERL5LIB that shadows a core module. The guard reads each one and fails closed on none ----
+{
+  local $ENV{HOME} = "$t/home"; mkdir $ENV{HOME}; mkdir "$ENV{HOME}/.claude";
+  my $sur = chr(0xD800);   # sent as \ud800 with no low half
+  ($o, $rc) = hook('prompt', {hook_event_name => 'UserPromptSubmit', session_id => 'f4-sur', prompt => "please update the hook settings $sur"});
+  check('input: a lone surrogate escape in the prompt hook\'s own input: the hook exits 0', $rc == 0, $o);
+  ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'f4-sur', tool_name => 'Write', tool_input => {file_path => "$ENV{HOME}/.claude/settings.json", content => '{}'}, tool_use_id => 'f4-1'});
+  check('input: ... and that message is recorded: its approval of a settings change counts', $rc == 0 && !denied($o), $o);
+  ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'f4-sur', tool_name => 'Bash', tool_input => {command => "echo 'carry on $sur' > $t/f4-out.txt"}, tool_use_id => 'f4-2'});
+  check('input: a lone surrogate escape in a PreToolUse input is read, not denied as an internal error', $rc == 0 && !denied($o), $o);
+  my $wide = "an em dash \x{2014} and a face \x{1F600}"; my @bad;
+  for my $e (['PERL_UNICODE', 'SDA'], ['PERL_UNICODE', 'S'], ['PERL5OPT', '-CSDA'], ['PERLIO', ':utf8']) {
+    ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'f4-env', tool_name => 'Write', tool_input => {file_path => "$t/f4-notes.md", content => $wide}, tool_use_id => "f4-w-$e->[0]-$e->[1]"}, utf8 => 1, env => {$e->[0] => $e->[1]});
+    push @bad, "$e->[0]=$e->[1]: rc=$rc " . substr($o, 0, 160) unless $rc == 0 && !denied($o);
+    ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'f4-env', tool_name => 'Write', tool_input => {file_path => "$ENV{HOME}/.claude/settings.json", content => $wide}, tool_use_id => "f4-s-$e->[0]-$e->[1]"}, utf8 => 1, env => {$e->[0] => $e->[1]});
+    push @bad, "$e->[0]=$e->[1] (settings): rc=$rc " . substr($o, 0, 160) unless $rc == 0 && denied($o) && $o =~ /your user settings file/;
+  }
+  check('input: UTF-8 text under PERL_UNICODE=SDA, PERL_UNICODE=S, PERL5OPT=-CSDA and PERLIO=:utf8: a Write elsewhere is allowed and a settings Write is denied by the settings rule, not as an internal error', !@bad, join(' | ', @bad[0 .. ($#bad < 2 ? $#bad : 2)]));
+  ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'f4-env', tool_name => 'Write', tool_input => {file_path => "$t/f4-notes.md", content => $wide}, tool_use_id => 'f4-w-clean'}, utf8 => 1);
+  check('input: ... and the same Write with no such variable is allowed', $rc == 0 && !denied($o), $o);
+  my $lib = "$t/f4lib"; mkdir $lib; mkdir "$lib/JSON"; open my $fh, '>', "$lib/JSON/PP.pm" or die; print $fh "die qq(a stand-in module that does not load\\n);\n1;\n"; close $fh;
+  ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'f4-lib', tool_name => 'Bash', tool_input => {command => 'ls -la'}, tool_use_id => 'f4-l1'}, env => {PERL5LIB => $lib, PERLLIB => $lib});
+  check('input: a PERL5LIB or PERLLIB that shadows a core module does not reach the guard: ls is allowed', $rc == 0 && !denied($o), $o);
+  ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'f4-lib', tool_name => 'Write', tool_input => {file_path => "$ENV{HOME}/.claude/settings.json", content => '{}'}, tool_use_id => 'f4-l2'}, env => {PERL5LIB => $lib});
+  check('input: ... and a settings Write is still denied by the settings rule', denied($o) && $o =~ /your user settings file/, $o);
 }
 # ---- Rule 1 for commits, history, blobs, trees, comparisons, branch heads and file content: the answers a clone holds are not fetched from GitHub ----
 # The fixture clone is made here with git alone (no network): refs under refs/remotes/origin are set the way a fetch leaves them. Each row runs in a
