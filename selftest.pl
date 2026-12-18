@@ -179,6 +179,41 @@ eval {{
     push @bad, "$what ($cwd" . (defined $rt ? ", root $rt" : '') . '): wanted ' . ($in ? 'the guard to run (a deny)' : 'no output') . ', got ' . substr($o, 0, 80) unless $got == $in;
   }
   check("root check (F5): the session's cwd is compared with the root by key on $fam: " . join('; ', map { $_->[0] . ($_->[2] ? ' is in scope' : ' is out of scope') } @rows), !@bad, join(' | ', @bad));
+  # links (GW8-1): install.sh writes the root resolved and Claude Code sends the cwd as the session opened it, so when the keys differ the launcher compares on disk (the same device and inode as the root, at the cwd or a folder above it); a link that does not resolve counts as under the root (fail closed)
+  my $wp = sub { my $p = shift; return $p unless $fam eq 'windows'; $p =~ s{\A/([A-Za-z])(?=/|\z)}{uc($1) . ':'}e; $p =~ tr{/}{\\}; return $p };   # the path as Claude Code sends it on windows: /d/x is D:\x
+  my $dirlink = sub {   # a link at $at to the folder $to: a junction on windows (mklink /J needs no right; the Git Bash symlink() makes a copy), else a symbolic link. '' when made, else why not
+    my ($to, $at, $dangling) = @_;
+    if ($fam eq 'windows') { local $ENV{MSYS2_ARG_CONV_EXCL} = '*'; my $mo = qx(cmd.exe /c mklink /J @{[quotemeta $wp->($at)]} @{[quotemeta $wp->($to)]} 2>&1); return "cmd.exe could not make a junction ($mo)" unless -l $at || -d $at }
+    else { symlink($to, $at) or return "no symbolic link to a folder can be made here ($!)" }
+    return ($dangling ? -l $at && !-e $at : -d $at && join(',', (stat $at)[0, 1]) eq join(',', (stat $to)[0, 1])) ? '' : 'a link made here does not ' . ($dangling ? 'stay unresolved' : 'lead to its folder');
+  };
+  my ($lk, $lb) = ("$t/gw8", "$t/gw8-beside"); mkdir $lk; mkdir $lb; mkdir "$root/gw8-in";
+  my $lwhy = $dirlink->($root, "$lk/to-root") || $dirlink->("$root/gw8-in", "$lk/to-in") || $dirlink->($lb, "$lk/to-beside");
+  if (length $lwhy) { skip_section("root check (GW8-1): a cwd through a link to the root", $lwhy) }
+  else {
+    my @lrows = (['a cwd through a link to the root', $wp->("$lk/to-root/gw8-in"), 1], ['a cwd through a link to a folder in the root', $wp->("$lk/to-in"), 1],
+      ['the root given through a link, with the cwd in the root', $wp->("$root/gw8-in"), 1, "$lk/to-root"], ['$CLAUDE_PROJECT_DIR through a link to the root, with the cwd outside it', '/', 1, undef, {CLAUDE_PROJECT_DIR => $wp->("$lk/to-root")}],
+      ['a cwd through a link to a folder beside the root', $wp->("$lk/to-beside"), 0]);
+    my $dwhy = $dirlink->("$t/gw8-none", "$lk/dangle", 1);
+    if (length $dwhy) { skip_section("root check (GW8-1): a cwd under a link that does not resolve", $dwhy) } else { push @lrows, ['a cwd under a link that does not resolve (fail closed)', $wp->("$lk/dangle/sub"), 1] }
+    my $sd;   # a subst drive for the root (windows): the first free letter from Z down
+    if ($fam eq 'windows') {
+      ($sd) = grep { !-e "$_:/" } reverse('M' .. 'Z');
+      if (defined $sd) { local $ENV{MSYS2_ARG_CONV_EXCL} = '*'; my $so = qx(subst.exe $sd: @{[quotemeta $wp->($root)]} 2>&1); $sd = undef unless -d "$sd:/gw8-in" }
+      if (defined $sd) { push @lrows, ["a cwd on a subst drive for the root, $sd:\\gw8-in", "$sd:\\gw8-in", 1] } else { skip_section('root check (GW8-1): a cwd on a subst drive for the root', 'subst.exe could not map a free drive letter here') }
+    }
+    my @lbad;
+    for my $r (@lrows) {
+      my ($what, $cwd, $in, $rt, $env) = @$r;
+      ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'gw8-scope', tool_name => 'Write', tool_input => {file_path => "$root/.claude/settings.local.json", content => '{}'}, tool_use_id => 'gw8-' . ++$k, cwd => $cwd}, defined $rt ? (root => $rt) : (), $env ? (env => $env) : ());
+      my $got = denied($o) ? 1 : ($rc == 0 && $o !~ /\S/) ? 0 : -1;
+      push @lbad, "$what ($cwd" . (defined $rt ? ", root $rt" : '') . '): wanted ' . ($in ? 'the guard to run (a deny)' : 'no output') . ', got ' . substr($o, 0, 80) unless $got == $in;
+    }
+    if (defined $sd) { local $ENV{MSYS2_ARG_CONV_EXCL} = '*'; my $su = qx(subst.exe $sd: /D 2>&1) }
+    for my $l (map { "$lk/$_" } qw(to-root to-in to-beside dangle)) { unlink $l or rmdir $l if -l $l || -d $l }   # the links go (a junction goes by rmdir), not what they lead to
+    rmdir "$root/gw8-in";
+    check("root check (GW8-1): when the keys differ the root is compared on disk, on $fam: " . join('; ', map { $_->[0] . ($_->[2] ? ' is in scope' : ' is out of scope') } @lrows), !@lbad, join(' | ', @lbad));
+  }
 }}; part_end();
 my $cd = "$t/crash";   # the crashing copy of the guard: the skill shell commands below use it too
 eval {{
