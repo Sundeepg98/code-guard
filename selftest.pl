@@ -2639,6 +2639,22 @@ EOD
     my ($idest2, $iset2) = ("$ih/guard-bad", "$ih/settings-bad.json"); open(my $s2h, '>', $iset2) or die; print $s2h '{"theme":"dark"}'; close $s2h;
     my ($io, $irc) = do { local $ENV{HOME} = $ih; my $c = join(' ', map { quotemeta } '/bin/bash', "$pk2/install.sh", '--settings', $iset2, '--dest', $idest2, '--root', $ir1) . ' 2>&1'; my $x = qx($c); ($x, $? >> 8) };
     check('options: install.sh with such a snippet stops before it copies anything: no guard folder is made and the settings file is unchanged', $irc != 0 && !-e $idest2 && $slurp->($iset2) eq '{"theme":"dark"}' && $io =~ /--held-minuts/ && $io =~ /nothing was copied/, "rc=$irc $io");
+    # a settings file is read with or without a UTF-8 byte-order mark, which Windows editors write, and one that can't be read as JSON stops install.sh before it compiles, tests or copies anything (F30)
+    my $sfile = sub { my ($name, $body) = @_; my $f = "$ih/$name"; open(my $fh, '>:raw', $f) or die "$f: $!"; print $fh $body; close $fh; return $f };
+    my $instf = sub { my ($set, $dst) = @_; local $ENV{HOME} = $ih; my $c = join(' ', map { quotemeta } '/bin/bash', "$pk/install.sh", '--settings', $set, '--dest', $dst, '--root', $ir1) . ' 2>&1'; my $x = qx($c); return ($x, $? >> 8) };
+    my $bomset = $sfile->('settings-bom.json', "\xEF\xBB\xBF" . '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]}]}}');
+    my ($bmo, $bmrc) = $instf->($bomset, "$ih/guard-bom"); my $bmtext = $slurp->($bomset) // ''; my $bms = eval { $J->decode($bmtext) } // {};
+    check('installer: a settings file that starts with a UTF-8 byte-order mark gets the hooks and keeps what it held', $bmrc == 0 && ($bms->{theme} // '') eq 'dark' && $bmtext =~ /echo mine/ && $bmtext =~ /code-guard\.pl/, "rc=$bmrc $bmo");
+    my $brk = '{"theme": "dark",'; my $brkset = $sfile->('settings-broken.json', $brk);
+    my ($bko, $bkrc) = $instf->($brkset, "$ih/guard-broken");
+    check('installer: a settings file that is not JSON stops install.sh before it compiles, tests or copies anything: no guard folder is made, the file is unchanged, and the output names the file', $bkrc != 0 && !-e "$ih/guard-broken" && ($slurp->($brkset) // '') eq $brk && $bko =~ /settings-broken\.json/ && $bko =~ /nothing was copied/, "rc=$bkrc $bko");
+    # INSTALL.md's one-line removal, for when the guard folder is gone, on a settings file that gained a byte-order mark after the install
+    my ($oneline) = ($slurp->("$dir/INSTALL.md") // '') =~ /^\s*(python3 -c 'import json,os,sys,shutil;.+)$/m;
+    my $oh = "$ih/oneline-home"; mkdir $oh; mkdir "$oh/.claude"; my $oset = "$oh/.claude/settings.json";
+    open(my $ofh, '>:raw', $oset) or die; print $ofh "\xEF\xBB\xBF" . '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]},{"hooks":[{"type":"command","command":"G=/x; exec /usr/bin/perl \"$G/code-guard.pl\" stop"}]}]}}'; close $ofh;
+    my ($olo, $olrc) = defined $oneline ? do { local $ENV{HOME} = $oh; my $x = qx(/bin/bash -c @{[quotemeta $oneline]} 2>&1); ($x, $? >> 8) } : ('INSTALL.md has no one-line removal command', -1);
+    my $oltext = $slurp->($oset) // ''; my $ols = eval { $J->decode($oltext) } // {};
+    check('installer: INSTALL.md\'s one-line removal works on a settings file that starts with a byte-order mark: the code-guard hook goes, the rest stays, and a copy of the old file is kept', $olrc == 0 && ($ols->{theme} // '') eq 'dark' && $oltext =~ /echo mine/ && $oltext !~ /code-guard\.pl/ && -e "$oset.before-code-guard-removal", "rc=$olrc $olo");
   }
 }
 finish();

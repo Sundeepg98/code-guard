@@ -23,8 +23,10 @@ while [ $# -gt 0 ]; do
 done
 files="code-guard.pl code-guard-main.pl settings.snippet.json merge-settings.py selftest.pl install.sh uninstall.sh README.md INSTALL.md CLAUDE.example.md"
 for f in $files; do [ -f "$here/$f" ] || { echo "missing $here/$f" >&2; exit 1; }; done
-# the hook commands are made and checked first (the folders, and every option in them a name code-guard knows), so a problem stops the install before anything is copied
-python3 -I "$here/merge-settings.py" render "$here/settings.snippet.json" "$dest" --root "$root" >/dev/null || { echo "settings.snippet.json can't be installed as it is (see above); nothing was copied to $dest and $settings was not changed" >&2; exit 1; }
+# First the hooks are merged into the settings file in memory, writing nothing: the hook commands are made and checked (the folders, and every
+# option in them a name code-guard knows) and the settings file is read (with or without a UTF-8 byte-order mark), so that a problem with
+# either stops the install before anything is compiled, tested or copied
+python3 -I "$here/merge-settings.py" install "$settings" "$here/settings.snippet.json" "$dest" --root "$root" --dry-run >/dev/null || { echo "nothing was copied to $dest and $settings was not changed (see above)" >&2; exit 1; }
 for f in code-guard.pl code-guard-main.pl selftest.pl; do
   /usr/bin/perl -c "$here/$f" >/dev/null 2>&1 || { echo "$f does not compile with /usr/bin/perl" >&2; exit 1; }
 done

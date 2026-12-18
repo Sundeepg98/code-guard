@@ -66,11 +66,16 @@ def option_problems(text):
 
 
 def load(path):
+    """The settings file as an object ({} when it is missing or empty). A UTF-8 byte-order mark at its start, which Windows
+    editors write, is read past; a file that can't be read as JSON stops the run with the reason, before anything is written."""
     if not os.path.exists(path):
         return {}
-    with open(path, encoding='utf-8') as f:
-        text = f.read()
-    data = json.loads(text) if text.strip() else {}
+    try:
+        with open(path, encoding='utf-8-sig') as f:
+            text = f.read()
+        data = json.loads(text) if text.strip() else {}
+    except (OSError, ValueError) as e:   # unreadable, not UTF-8, or not JSON (UnicodeDecodeError and JSONDecodeError are ValueErrors)
+        sys.exit('%s cannot be read as JSON (%s); not changing it' % (path, e))
     if not isinstance(data, dict):
         sys.exit('%s is not a JSON object; not changing it' % path)
     return data
