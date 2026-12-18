@@ -3800,6 +3800,22 @@ __DATA__
 {"n":"paths/main/o02-curl-o-attached [fixed]","w":"deny","t":"Bash","i":{"command":"curl -s -o$HOME/.claude/settings.json file:\/\//tmp/x.json"}}
 {"n":"paths/main/u06-ansi-U8 [fixed]","w":"deny","t":"Bash","i":{"command":"python3 x.py $'@HOME@/\\U0000002eclaude/settings.json'"}}
 {"n":"paths/main/s06-ln-subst-then-write [fixed]","w":"deny","t":"Bash","i":{"command":"ln -s \"$(echo ~)/.claude\" /tmp/lc2 && echo '{}' > /tmp/lc2/settings.json"}}
+{"n":"port/W4-01-ln-relative-target-read-from-the-link-folder [fixed]","w":"deny","t":"Bash","i":{"command":"ln -s ../.claude @HOME@/w4/c"},"y":"it names the folder that holds your user settings"}
+{"n":"port/W4-02-ln-relative-target-then-write-through-it [fixed]","w":"deny","t":"Bash","i":{"command":"ln -s ../.claude @HOME@/w4/c && echo '{}' > @HOME@/w4/c/settings.json"},"y":"it names the folder that holds your user settings"}
+{"n":"port/W4-03-ln-relative-target-a-settings-file [fixed]","w":"deny","t":"Bash","i":{"command":"ln -sf ../../.claude/settings.json @HOME@/w4/a/s.json"},"y":"it names your user settings file"}
+{"n":"port/W4-04-ln-target-directory-option [fixed]","w":"deny","t":"Bash","i":{"command":"ln -s -t @HOME@/w4 ../.claude"},"y":"it names the folder that holds your user settings"}
+{"n":"port/W4-05-ln-several-targets-into-a-folder [fixed]","w":"deny","t":"Bash","i":{"command":"ln -s ../notes ../.claude @HOME@/w4"},"y":"it names the folder that holds your user settings"}
+{"n":"port/W4-06-ln-relative-target-a-project-settings-file [fixed]","w":"deny","t":"Bash","i":{"command":"ln -s ../proj/.claude/settings.json @ROOT@/w4/s.json"},"y":"it names a project settings file under"}
+{"n":"port/W4-07-ln-to-the-home-folder-then-write-through-it [fixed]","w":"deny","t":"Bash","i":{"command":"ln -s .. @HOME@/w4/up && echo '{}' > @HOME@/w4/up/.claude/settings.json"},"y":"it names your user settings file"}
+{"n":"port/W4-08-ln-long-symbolic-option-no-target-directory [fixed]","w":"deny","t":"Bash","i":{"command":"ln --symbolic -T ../.claude @HOME@/w4/c"},"y":"it names the folder that holds your user settings"}
+{"n":"port/W4-09-ln-relative-target-link-folder-not-known [fixed]","w":"deny","t":"Bash","i":{"command":"ln -s ../.claude \"$W4D/c\""},"y":"it names the folder that holds your user settings"}
+{"n":"port/W4-10-ln-long-options-cut-short [fixed]","w":"deny","t":"Bash","i":{"command":"ln --sym --target=@HOME@/w4 ../.claude"},"y":"it names the folder that holds your user settings"}
+{"n":"port/W4-11-gln-relative-target [fixed]","w":"deny","t":"Bash","i":{"command":"gln -s ../.claude @HOME@/w4/c"},"y":"it names the folder that holds your user settings"}
+{"n":"port/W4-12-ln-relative-target-with-an-unresolved-part [fixed]","w":"deny","t":"Bash","i":{"command":"ln -s ../$W4X @HOME@/w4/c"},"c":"@ROOT@/a/b","y":"it names the folder that holds your user settings"}
+{"n":"port/W4-c1-ln-relative-target-elsewhere","w":"allow","t":"Bash","i":{"command":"ln -s ../notes @HOME@/w4/n"}}
+{"n":"port/W4-c2-hard-link-target-read-from-the-working-folder","w":"allow","t":"Bash","i":{"command":"ln ../.claude/settings.json @HOME@/w4/h"}}
+{"n":"port/W4-c3-ln-relative-option-reads-from-the-working-folder","w":"allow","t":"Bash","i":{"command":"ln -sr ../.claude @HOME@/w4/c"}}
+{"n":"port/W4-c4-read-through-a-link-to-the-home-folder","w":"allow","t":"Bash","i":{"command":"ln -s .. @HOME@/w4/up && cat @HOME@/w4/up/.claude/settings.json"}}
 {"n":"paths/main/m01-dq-backslash-newline [fixed]","w":"deny","t":"Bash","i":{"command":"python3 -c pass \"$HOME/.cla\\\nude/settings.json\""}}
 {"n":"paths/main/m02-ps-backslash [fixed]","w":"deny","t":"PowerShell","i":{"command":"Set-Content -Path \"$HOME\\.claude\\settings.json\" -Value '{}'"}}
 {"n":"paths/main/m03-ps-join-path [fixed]","w":"deny","t":"PowerShell","i":{"command":"Set-Content -Path (Join-Path $HOME '.claude' 'settings.json') -Value '{}'"}}

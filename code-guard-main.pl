@@ -1357,9 +1357,12 @@ sub real_path {   # absolute path as the kernel resolves it: each symlink is fol
   while (@todo) {
     my $c = shift @todo;
     if ($c eq '..') { pop @cur; next }
-    if ($gone) { push @cur, $c; next }
     my $b = $rt . join('/', @cur, $c);
-    if (%CFG_LINKS && exists $CFG_LINKS{cg_path_key($b)}) { return $rt . join('/', @cur, $c, @todo) if ++$links > 40; unshift @todo, $hop->($CFG_LINKS{cg_path_key($b)}); next }   # a link made on this line
+    if (%CFG_LINKS && exists $CFG_LINKS{cg_path_key($b)}) {   # a link made on this line, also in a folder the line makes (not on disk yet): the walk goes on from its target and looks names up again (W4)
+      return $rt . join('/', @cur, $c, @todo) if ++$links > 40; unshift @todo, $hop->($CFG_LINKS{cg_path_key($b)});
+      $gone = ($rt eq '/' && (@cur ? $b : '/' . join('/', @todo)) =~ m{^/(?:home|net)(?:/|$)} && $hm !~ m{^/(?:home|net)(?:/|$)}) ? 1 : 0; next;   # the autofs rule, for where the walk now is
+    }
+    if ($gone) { push @cur, $c; next }
     utf8::encode($b);
     my @l = lstat($b);
     if (!@l) { $gone = 1; push @cur, $c; next }
@@ -2969,13 +2972,54 @@ sub cfg_opaque {   # [why, what, 'opaque', who] for each command that names a pr
       my $n = cfg_names_word($t, $cw, \%vars, 1, !$c->{gl}{$t}) or next;
       push @hits, [$n->[0], $n->[1], 'opaque', length $b ? "$b, with a redirect that writes to it" : 'a redirect that writes to it'];
     }
-    if ($b eq 'ln' && !$i->{empty} && grep { /^-[a-zA-Z]*s/ } @{$i->{a}}) {   # a symbolic link made on this line: later words that go through it are followed
-      my @p = grep { !/^-/ } @{$i->{a}};
-      if (@p) {
-        my ($tg, $lk) = ($p[0], @p > 1 ? $p[1] : basename1($p[0])); my $te = cfg_expand($tg); my $tabs;
-        if ($te =~ /[\$\x60*?\[{]/) { my $u = cfg_unres($te); my ($re) = cfg_glob_re(cfg_norm($u, $cw), 1); my $qr = defined $re ? eval { qr/$re/i } : undef; ($tabs) = $qr ? grep { $_ =~ $qr } cfg_anchors() : () }
-        else { $tabs = real_path($te, $cw) }
-        my $le = cfg_expand($lk); if (defined $tabs && $le !~ /[\$\x60*?\[{]/) { my $lr = real_path($le, $cw); $CFG_LINKS{cg_path_key($lr)} = $tabs if defined $lr; %CFG_RPC = () }
+    if ($b =~ /^g?ln\z/ && !$i->{empty}) {   # a symbolic link made on this line: its relative target is read from the folder the link is in, as the system reads it, so a target there that is protected (or the folder that holds a settings file) is named by the line; later words that go through the link are followed
+      my (@p, $sym, $tdir, $rel, $notdir, $nodrf, $end); my @aa = @{$i->{a}};
+      for (my $k = 0; $k < @aa; $k++) {   # the operands, and the options that make the link symbolic, change where it goes or how its target is read (GNU and BSD; a long option may be cut short)
+        my $x = $aa[$k];
+        if ($end || $x !~ /^-./) { push @p, $x; next }
+        if ($x eq '--') { $end = 1; next }
+        if ($x =~ /^--([^=]*)(=.*)?\z/s) {
+          my ($nm, $hv) = ($1, $2); my @f = grep { index($_, $nm) == 0 } qw(backup directory force interactive logical no-dereference no-target-directory physical relative suffix symbolic target-directory verbose);
+          my $f = @f == 1 ? $f[0] : ((grep { $_ eq $nm } @f)[0] // '');
+          if ($f eq 'target-directory') { $tdir = defined $hv ? substr($hv, 1) : $aa[++$k] } elsif ($f eq 'suffix' && !defined $hv) { $k++ }
+          $sym = 1 if $f eq 'symbolic'; $rel = 1 if $f eq 'relative'; $notdir = 1 if $f eq 'no-target-directory'; $nodrf = 1 if $f eq 'no-dereference'; next;
+        }
+        my @l = split //, substr($x, 1);
+        while (@l) { my $o = shift @l; if ($o eq 't' || $o eq 'S') { my $v = @l ? join('', @l) : $aa[++$k]; $tdir = $v if $o eq 't'; last } $sym = 1 if $o eq 's'; $rel = 1 if $o eq 'r'; $notdir = 1 if $o eq 'T'; $nodrf = 1 if $o eq 'n' || $o eq 'h' }
+      }
+      my $bn = sub { basename1(cg_path_walk($_[0]) // $_[0]) };   # on windows \ separates too
+      my @pairs = !$sym ? () : defined $tdir ? (map { [$_, "$tdir/" . $bn->($_), $tdir] } @p)   # [target, link, the folder the link is in; undef: LINK, or LINK/NAME when LINK is a folder]
+                : @p == 1 ? ([$p[0], $bn->($p[0]), '.'])
+                : @p == 2 ? ([$p[0], $p[1], undef])
+                : (map { [$_, "$p[-1]/" . $bn->($_), $p[-1]] } @p[0 .. $#p - 1]);
+      for my $pr (@pairs) {
+        my ($tg, $lk, $ld) = @$pr; my $te = cfg_expand($tg); my $le = cfg_expand($lk); next unless length $te;
+        if ($le =~ /[\$\x60*?\[{]/) {   # the link's folder can't be read: a relative target is matched as if read from any folder
+          next if length(cg_path_root($te) // '') || $rel || $te =~ /[\$\x60*?\[{]/;
+          my @k; for (grep { $_ ne '' && $_ ne '.' } split m{/+}, cg_path_walk($te) // $te) { if ($_ eq '..') { pop @k } else { push @k, $_ } }
+          next unless @k; my ($re) = cfg_glob_re("\x01/" . join('/', @k), 1); my $qr = defined $re ? eval { qr/$re/i } : undef; my ($an) = $qr ? grep { $_ =~ $qr } cfg_anchors() : ();
+          my $why = defined $an ? (protected_target($an) // cfg_parent($an)) : undef;
+          push @hits, [$why, "$te, the target of a symbolic link made in a folder the guard can't read", 'opaque', 'ln'] if $why;
+          next;
+        }
+        my $lr = real_path($le, $cw, 1) // next; my @fold;   # the link's own path: a last part that is a link is not followed
+        if (defined $ld) { my $f = real_path(cfg_expand($ld), $cw); @fold = defined $f ? ($f) : () }
+        else {
+          my $lrt = cg_path_root($lr) // ''; my $up = substr($lr, length $lrt) =~ m{\A(.*)/[^/]*\z}s ? $lrt . $1 : (length $lrt ? $lrt : '/'); my $lb = $lr; utf8::encode($lb);   # the folder LINK is in (a root keeps its /)
+          if (!$notdir && -d $lb && !($nodrf && -l $lb)) { my $d2 = real_path($le, $cw) // $lr; @fold = ($d2); $lr = ($d2 =~ m{/\z} ? $d2 : "$d2/") . $bn->($te) }   # LINK is a folder: the link is made in it
+          else { @fold = ($up, ($notdir ? () : ($lr))) }   # LINK is the link; a folder made under that name earlier on the line would hold it instead, so both are read
+        }
+        my $abs = (length(cg_path_root($te) // '') || $rel || !@fold) ? 1 : 0; my $tabs;   # --relative reads the target from the working folder
+        if ($te =~ /[\$\x60*?\[{]/) {
+          my $u = cfg_unres($te); my ($re) = cfg_glob_re(cfg_norm($u, $abs ? $cw : $fold[0]), 1); my $qr = defined $re ? eval { qr/$re/i } : undef; ($tabs) = $qr ? grep { $_ =~ $qr } cfg_anchors() : ();
+          if (defined $tabs && !$abs) { my $why = protected_target($tabs) // cfg_parent($tabs); push @hits, [$why, "$te, the target of a symbolic link made in $fold[0], which can be $tabs", 'opaque', 'ln'] if $why }
+        }
+        elsif ($abs) { $tabs = real_path($te, $cw) }
+        else {
+          $tabs = $te;   # kept relative: real_path reads it from the folder the link is in when a later word goes through it
+          for my $f (@fold) { my $r = real_path($te, $f) // next; my $why = protected_target($r) // cfg_parent($r); if ($why) { push @hits, [$why, "$r, the target of a symbolic link made in $f", 'opaque', 'ln']; last } }
+        }
+        if (defined $tabs) { $CFG_LINKS{cg_path_key($lr)} = $tabs; %CFG_RPC = () }
       }
     }
     next if $i->{cd} || $i->{empty};

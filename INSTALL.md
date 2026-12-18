@@ -283,7 +283,7 @@ line, or the call is an agent's that holds an approval (below). Paths are compar
 letter case on macOS and Windows, whose disks ignore it (on Linux, where a name in another case is
 another file, case counts), and on Windows `D:\x`, `D:/x` and Git Bash's `/d/x` are one path, after ~,
 $HOME, ${HOME}, relative paths, earlier `cd`
-commands, symlinks and hard links are resolved. In Claude Code's projects folder (~/.claude/projects,
+commands, symlinks (one made earlier on the same line too) and hard links are resolved. In Claude Code's projects folder (~/.claude/projects,
 $CLAUDE_CONFIG_DIR/projects and the one the session's transcript is in) only the files the guard reads are
 protected, and only from clear writes (see "What the held approval and the prompt records can't see" below).
 
@@ -331,8 +331,9 @@ Bash and Monitor commands get three checks:
    only if every command that names it is a known reader and nothing writes to it. "Names"
    covers arguments, inline code (`-c`, `-e`, also attached as `-c'code'`), here-document and
    here-string bodies, redirect targets, `$(...)`, backticks and process substitution, wildcards
-   and `{a,b}` that can match a protected path, and a path reached through a variable set earlier
-   on the line. Text handed on to a program counts as naming it, including text in single quotes
+   and `{a,b}` that can match a protected path, a path reached through a variable set earlier
+   on the line, and the target of a symbolic link the line makes (`ln -s`), a relative one read from
+   the folder the link is in, as the system reads it. Text handed on to a program counts as naming it, including text in single quotes
    (`printf '...' | sh`); a `$(...)` inside single quotes is only text, not a command. Known readers:
    cat tac head tail less more grep egrep fgrep rg jq wc shasum sha1sum sha224sum sha256sum
    sha384sum sha512sum md5 md5sum cksum stat ls file diff cmp comm test [ [[ readlink realpath
