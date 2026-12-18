@@ -4284,6 +4284,7 @@ sub net_cmd {
   return if grep { /^(?:--version|-V|--help|-h|--manual|-M)$/ } @a;
   return if !@a && $b !~ /^(?:telnet|ftp|nc|ncat|socat)$/;
   my @urls = grep { m{^[a-z][a-z0-9+.-]*://}i || m{^(?:[^/\s\@]+\@)?[\w-]+(?:\.[\w-]+)+\.?(?::\d+)?(?:/|$)} } @a;   # with a scheme, or a host with a dot (a user before it, a dot after it)
+  push @urls, url_list_file($b, \@a, $ctx) if $b eq 'wget' || $b eq 'aria2c';
   return if @urls && !grep { !url_local($_) } @urls;
   if ($b eq 'curl') { my (undef, $q) = curl_query(\@a); @urls = map { (my $x = $_) =~ s/#.*\z//s; $x . (index($x, '?') >= 0 ? '&' : '?') . $q } @urls if length $q }   # -G sends the -d fields, and --url-query adds its own, as the query string of the read (review G13-1)
   my $wr = net_writes($b, \@a) ? {skip => 1} : undef;
@@ -4292,6 +4293,25 @@ sub net_cmd {
   my ($deny) = ((grep { !ref $_ || $_->{hard} } @dn), @dn);   # a block (a pinned commit) wins over a hint when one command reads both
   add_item($ctx, {kind => $b, key => join(' ', $b, @a), summary => head(join(' ', $b, @a)), local_deny => $deny,
     save => ((@urls && !grep { !github_url($_) } @urls) ? 1 : 0), state => ((grep { url_state($_) } @urls) ? 1 : 0), secret => may_print_secret($b, @a)});
+}
+sub url_list_file {   # the URLs wget or aria2c reads from a list file (-i FILE, --input-file FILE or =FILE, also at the end of a group of short options) when the guard can read it: one URL a line; a line that starts with a space (aria2c's options) is not one (review G14-4)
+  my ($b, $a, $ctx) = @_; my (@f, @u);
+  my $val = $b eq 'wget' ? 'oaeiBtOTwQPUlARDIX' : 'i';   # the short options that take a value
+  for (my $i = 0; $i < @$a; $i++) {
+    my $x = $a->[$i];
+    if ($x eq '--input-file') { push @f, $a->[++$i] }
+    elsif ($x =~ /\A--input-file=(.*)\z/s) { push @f, $1 }
+    elsif ($x =~ /\A-([A-Za-z][^=]*)\z/s) {
+      my @ch = split //, $1;
+      for my $j (0 .. $#ch) { next if index($val, $ch[$j]) < 0; my $rest = join('', @ch[$j + 1 .. $#ch]); my $v = length $rest ? $rest : $a->[++$i]; push @f, $v if $ch[$j] eq 'i'; last }
+    }
+  }
+  for my $f (@f) {
+    next unless defined $f && length $f && $f ne '-';
+    my $t = readable_text(abspath($f, $ctx->{cwd})) // next;
+    push @u, grep { m{\A[A-Za-z][A-Za-z0-9+.-]*://\S+\z} } map { (my $l = $_) =~ s/\s+\z//; $l } grep { !/\A\s/ } split /\n/, $t;
+  }
+  return @u;
 }
 sub ps_param {   # the parameter that -NAME stands for (PowerShell takes any prefix that names only one; $exact: the whole name only), or undef
   my ($n, $exact) = @_; $n = lc $n;

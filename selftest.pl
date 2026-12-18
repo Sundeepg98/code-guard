@@ -1146,6 +1146,7 @@ eval {{
       system($gitbin, '-C', "$org/fam-repo4", 'update-ref', 'refs/remotes/origin/release', $id{c3}) == 0 or die "update-ref fam-repo4\n";   # a clone whose working tree is on a local branch that the remote's branch has moved past
       system('mkdir', '-p', "$root/fam-work/.git") == 0 or die "mkdir fam-work\n"; open(my $fw, '>', "$root/fam-work/.git/config") or die "fam-work: $!\n"; print $fw "[remote \"origin\"]\n\turl = https://github.com/example-org/fam-repo.git\n"; close $fw;   # a working folder whose origin is the cloned repo: gh api's {owner} and {repo} name it
       system('cp', '-R', $cl, "$org/fam-repo5") == 0 or die "cp fam-repo5\n"; system($gitbin, '-C', "$org/fam-repo5", 'config', 'remote.origin.promisor', 'true') == 0 or die "config fam-repo5\n";   # a partial clone: it can hold a commit without the content of its files
+      open(my $fu, '>', "$root/fam-urls.txt") or die "fam-urls: $!\n"; print $fu "https://raw.githubusercontent.com/example-org/fam-repo/$id{c3}/a.txt\n"; close $fu;   # a URL list for wget -i
     }
     my $gh = 'gh api'; my $R = 'repos/example-org/fam-repo'; my $W = 'https://github.com/example-org/fam-repo'; my $A = 'https://api.github.com/' . $R; my $RAW = 'https://raw.githubusercontent.com/example-org/fam-repo';
     my @rows = (
@@ -1350,6 +1351,11 @@ eval {{
       ['file at a branch, an encoded slash in a contents API path (G14-2)', 'Bash', "$gh '$R/contents/src%2Fb.txt?ref=release'", 'hint', 'CL show origin/release:src/b.txt'],
       ['file at a full SHA, the raw.github.com host (G14-3)', 'Bash', "curl -sL https://raw.github.com/example-org/fam-repo/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a branch, the raw.github.com host (G14-3)', 'Bash', "wget -qO- https://raw.github.com/example-org/fam-repo/release/a.txt", 'hint', 'CL show origin/release:a.txt'],
+      ['file at a full SHA, a URL list read by wget -i (G14-4)', 'Bash', "wget -q -i $root/fam-urls.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
+      ['file at a full SHA, a URL list read by wget -qi (G14-4)', 'Bash', "wget -qi $root/fam-urls.txt", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, a URL list read by wget --input-file= (G14-4)', 'Bash', "wget -q --input-file=$root/fam-urls.txt", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, a URL list read by aria2c -i (G14-4)', 'Bash', "aria2c -i $root/fam-urls.txt", 'deny', 'CL show @c3@:a.txt'],
+      ['wget -i of a list the guard cannot read is only recorded (G14-4 control)', 'Bash', "wget -q -i $root/no-such-urls.txt", 'allow'],
       ['file at a full SHA, raw URL with no scheme', 'Bash', "curl -sL raw.githubusercontent.com/example-org/fam-repo/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a full SHA, raw URL with a user and token before the host', 'Bash', "curl -s https://x-access-token:abc${AT}raw.githubusercontent.com/example-org/fam-repo/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['commit page at a SHA, a user before the host', 'Bash', "curl -s https://tok${AT}github.com/example-org/fam-repo/commit/\@c3\@", 'deny', 'CL show --stat @c3@.'],

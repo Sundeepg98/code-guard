@@ -169,7 +169,9 @@ depends on the ref:
   so a file it can't find there gets the missing-object hint instead. The ref counts where the
   client puts it: curl's `-G` with `-d`, and `--url-query`, send it in the query string, and so does
   a GET's `-Body` table in PowerShell. A URL's path counts as GitHub reads it: its `%XX` escapes
-  decoded, and its `.` and `..` parts resolved, as curl resolves them before it sends.
+  decoded, and its `.` and `..` parts resolved, as curl resolves them before it sends. A URL list
+  that `wget` or `aria2c` reads with `-i FILE` counts as the reads in it, when the guard can read
+  the file.
 - **A branch, a tag, HEAD or the default branch** (any ref that is not a SHA) is a hint. The first
   such read per repo per session is denied with the local command, the clone's last fetch time (and,
   for reads other than a file, its HEAD and branch), and the one `git fetch origin BRANCH` that
