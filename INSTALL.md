@@ -53,7 +53,7 @@ The script:
 1. reads the settings file and merges the hooks into it in memory, writing nothing, so that a settings file it can't read as
    JSON (a UTF-8 byte-order mark at its start is fine) or a snippet it can't install stops it here with nothing changed; then
    it checks that the Perl files compile;
-2. runs selftest.pl on the folder it is in (about 5 minutes on macOS and Linux, up to 9 on a busy Mac, and 13 to 15 on a GitHub Windows runner, so run it from a terminal), and stops, with nothing copied and settings.json untouched, if any check fails: the self-test must exit 0, and its last line must show 0 failed and at least the passed checks given under "Check it" (a skipped check never counts as passed);
+2. runs selftest.pl on the folder it is in (about 5 minutes on macOS and Linux, up to 9 on a busy Mac, and 13 to 15 on a GitHub Windows runner, so run it from a terminal), and stops, with nothing copied and settings.json untouched, if any check fails: the self-test must exit 0, and its last line must show 0 failed and at least the passed checks given under "Check it" less the checks of the parts it skipped (a skipped check never counts as passed). A part may be skipped only for a reason that is by design on this system (see "Check it"); any other skip stops the install too;
 3. copies everything to ~/.claude/code-guard (mode 0700) and creates ~/.claude/code-guard/state; each file is
    copied into a hidden staging folder inside the guard folder first. Before any file is replaced, a copy of each one that is
    about to be goes into ~/.claude/code-guard/backup-before-install-YYYYmmdd-HHMMSS (with -2, -3 and so on when that
@@ -697,8 +697,15 @@ asks for them too ("please reinstall code-guard"; the installer rule lets a `--d
 otherwise run them from a terminal.
 
 Where this system cannot do something a part of the self-test needs (for example making a folder read-only while running as
-root, or a symbolic link on Windows), that part is skipped: a `skip NAME: reason` line says why, the last line ends with the
-count (`N passed, 0 failed, K skipped`), and a skipped part is never counted as passed. "Differences by system" lists the usual causes.
+root, or a symbolic link on Windows), that part is skipped: a `skip NAME: reason [CLASS, N checks]` line says why, the class of
+that reason and how many checks the part holds; the last line ends with the count (`N passed, 0 failed, K skipped`), and a skipped
+part is never counted as passed. The line above the last gives the checks of the skipped parts and the full count (the passed and
+failed checks and those of the skipped parts), which is the same on every system. install.sh takes a skip only of a class that is
+by design on its system: `symlinks` (no symbolic links, or links that are copies: Git Bash), `root` (a file mode that is not
+enforced: running as root or as an administrator, or a file system that ignores the mode) and `no-git` on any system; `windows-only`
+(a part about Windows) on macOS and Linux; `full-disk` (a write that still goes through under `ulimit -f 0`) on Windows; and
+`no-proc` (no /proc/PID/stat) on macOS and Windows. Any other skip stops it, and the passed checks it needs are the count above less
+the checks of the parts skipped. "Differences by system" lists the usual causes.
 
 ### Live check of the held approval (once, in a ~/Code session, after the install)
 

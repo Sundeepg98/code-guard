@@ -15,7 +15,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # On Windows (Git Bash, or another bash for Windows) Claude Code's ~ is %USERPROFILE%: its settings are %USERPROFILE%\.claude\settings.json
-win=""; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) win=1 ;; esac
+win=""; sys=linux; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) win=1; sys=windows ;; Darwin) sys=darwin ;; esac
 # Claude Code on Windows runs the hook commands in Git Bash, the bash of Git for Windows, and in PowerShell when it finds none. There these
 # commands fail, and a pre-tool hook that fails blocks its call: every tool call the guard gates would be blocked. So on Windows install only
 # from Git Bash (Git for Windows keeps its git.exe in /cmd there), or with CLAUDE_CODE_GIT_BASH_PATH naming the bash.exe Claude Code is to use
@@ -66,18 +66,40 @@ pyrun "$(topy "$here/merge-settings.py")" install "$(topy "$settings")" "$(topy 
 for f in code-guard.pl code-guard-main.pl selftest.pl; do
   "$perl" -c "$here/$f" >/dev/null 2>&1 || { echo "$f does not compile with $perl" >&2; exit 1; }
 done
-# The self-test gates the install: it must exit 0, and its last line (N passed, M failed, with K skipped on some systems) must show no
-# failed check and at least the passed checks INSTALL.md gives under "Check it"; a skipped check never counts as passed
+# The self-test gates the install: it must exit 0, and its last line (N passed, M failed, K skipped) must show no failed check. K must be the number of
+# its skip lines ("skip NAME: WHY [CLASS, N checks]"), each skip must be of a class that is by design on this system, and N must reach the passed
+# checks INSTALL.md gives under "Check it" less the checks of the skipped sections: a skipped check never counts as passed. By design (selftest.pl,
+# skip_section): on every system no symbolic links (symlinks), a file mode that is not enforced (root) and no git (no-git); on macOS and Linux the
+# sections about Windows (windows-only); on Windows a write that goes through under ulimit -f 0 (full-disk); on macOS and Windows no /proc (no-proc)
+case "$sys" in
+  windows) design="symlinks root no-git full-disk no-proc" ;;
+  darwin) design="symlinks root no-git windows-only no-proc" ;;
+  *) design="symlinks root no-git windows-only" ;;
+esac
 want="$(sed -n 's/^The last line should read "\([0-9][0-9]*\) passed, 0 failed.*/\1/p' "$here/INSTALL.md" | head -n 1 || true)"
 [ -n "$want" ] || { echo "INSTALL.md gives no count of passed checks (The last line should read ...); nothing was copied to $dest and $settings was not changed" >&2; exit 1; }
 tlog="$(mktemp "${TMPDIR:-/tmp}/code-guard-selftest.XXXXXX")"; trap 'rm -f "$tlog"' EXIT
 "$perl" "$here/selftest.pl" "$here" | tee "$tlog" || { rm -f "$tlog"; echo "self-test failed; nothing was copied to $dest and $settings was not changed" >&2; exit 1; }
-last="$(grep -v '^[[:space:]]*$' "$tlog" | tail -n 1 || true)"; rm -f "$tlog"
+last="$(grep -v '^[[:space:]]*$' "$tlog" | tail -n 1 | tr -d '\r' || true)"
 passed="$(printf '%s\n' "$last" | sed -n 's/^\([0-9][0-9]*\) passed, \([0-9][0-9]*\) failed.*/\1/p')"
 failed="$(printf '%s\n' "$last" | sed -n 's/^\([0-9][0-9]*\) passed, \([0-9][0-9]*\) failed.*/\2/p')"
-if [ -z "$passed" ] || [ "$failed" != 0 ] || [ "$passed" -lt "$want" ]; then
-  echo "self-test failed: its last line reads \"${last:-nothing}\", and an install needs 0 failed and at least $want passed (INSTALL.md, Check it); nothing was copied to $dest and $settings was not changed" >&2; exit 1
+nskip="$(printf '%s\n' "$last" | sed -n 's/^[0-9][0-9]* passed, [0-9][0-9]* failed, \([0-9][0-9]*\) skipped$/\1/p')"
+less=0; nlines=0; other=""
+while IFS= read -r line; do
+  line="${line%$'\r'}"; nlines=$((nlines + 1))
+  cls="$(printf '%s\n' "$line" | sed -n 's/^skip .* \[\([a-z-]*\), \([0-9]\{1,6\}\) checks\{0,1\}\]$/\1/p')"
+  num="$(printf '%s\n' "$line" | sed -n 's/^skip .* \[\([a-z-]*\), \([0-9]\{1,6\}\) checks\{0,1\}\]$/\2/p')"
+  case " $design " in *" ${cls:-none} "*) less=$((less + 10#$num)) ;; *) other="${other:+$other; }$line" ;; esac
+done < <(grep '^skip ' "$tlog" || true)
+rm -f "$tlog"
+need=$((want - less)); why=""
+if [ -z "$passed" ]; then why="its last line gives no count of passed and failed checks"
+elif [ "$failed" != 0 ]; then why="$failed of its checks failed"
+elif [ -n "$other" ]; then why="it skipped a section for a reason that is not by design on this system ($sys): $other"
+elif [ "${nskip:-0}" != "$nlines" ]; then why="its last line counts ${nskip:-0} skipped sections, and it printed $nlines skip lines"
+elif [ "$passed" -lt "$need" ]; then why="$passed checks passed, and an install needs $need: the $want INSTALL.md gives under Check it, less the $less checks of the sections skipped by design here"
 fi
+[ -z "$why" ] || { echo "self-test failed: $why. Its last line reads \"${last:-nothing}\"; nothing was copied to $dest and $settings was not changed" >&2; exit 1; }
 mkdir -p "$dest/state"; chmod 700 "$dest" "$dest/state"
 if ! [ "$here" -ef "$dest" ]; then   # the same folder under any spelling of its path (a link, other letter case) is not copied onto itself
   stage="$(mktemp -d "$dest/.stage.XXXXXX")"; trap 'rm -rf "$stage"' EXIT

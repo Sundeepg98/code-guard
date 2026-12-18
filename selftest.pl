@@ -13,7 +13,8 @@ my $t = tempdir('code-guard-selftest.XXXXXX', TMPDIR => 1, CLEANUP => 1);
 my $root = "$t/root"; mkdir $root or die; my $state = "$t/state";
 my $J = JSON::PP->new->canonical->ascii;
 my ($pass, $fail) = (0, 0);
-my $skipped = 0; my @skipped_names; my $finished = 0; my $main_pid = $$;   # skipped: sections this system cannot run, each printed as "skip NAME: WHY", counted here and never counted as passed; finished: set when the totals have been printed; main_pid: the process that runs the sections (the END block below acts only in it)
+my $skipped = 0; my @skipped_names; my $finished = 0; my $main_pid = $$;   # skipped: sections this system cannot run, each printed as "skip NAME: WHY [CLASS, N checks]", counted here and never counted as passed; finished: set when the totals have been printed; main_pid: the process that runs the sections (the END block below acts only in it)
+my $skipped_checks = 0; my @skip_lines; my @miscounted; my %section_open;   # the checks the skipped sections hold, their skip lines as printed, each section whose checks are not what its skip line counts, and the sections running now (see section below)
 my $AT = '@';   # addresses below are spelled with it, so that the source holds no text shaped like an e-mail address; the strings the guard sees are the same
 sub hook {
   my ($mode, $in, %o) = @_;
@@ -48,8 +49,38 @@ sub part_end {   # after each part of the run: a part that died fails one check,
   chomp $err; check('the self-test went on after a part of it stopped (the last check before the stop: ' . (length $last_check ? "'$last_check'" : 'none') . '); the rest of that part gave no verdict', 0, "$err");
 }
 sub denied { return $_[0] =~ /"permissionDecision"\s*:\s*"deny"/ }
-# A section this system cannot run is skipped: the reason is printed as "skip NAME: WHY", the section is counted, and it is never counted as passed.
-sub skip_section { my ($name, $why) = @_; $skipped++; push @skipped_names, $name; print "skip $name: $why\n" }
+# A section this system cannot run is skipped: "skip NAME: WHY [CLASS, N checks]" says why, the class of that reason and the checks the section holds;
+# the section is counted, and it is never counted as passed. install.sh's gate reads these lines: a skip of a class that is by design on its system
+# lowers the passed checks it needs by the checks it counts, and any other skip stops the install. The classes, and where each is by design:
+#   symlinks      no symbolic link can be made, or it is a copy (Git Bash): every system
+#   root          a file mode is not enforced (running as root or as an administrator, or a file system that ignores the mode): every system
+#   no-git        there is no git: every system
+#   full-disk     a write still goes through under ulimit -f 0: Windows
+#   no-proc       there is no /proc/PID/stat: macOS and Windows
+#   windows-only  the section is about Windows: macOS and Linux
+#   package, tools, path  never: the folder lacks a file of the package, there is no /bin/bash or no Python 3, or the throwaway folder's path is one the hook commands cannot carry
+my %SKIP_CLASS = map { $_ => 1 } qw(symlinks root no-git full-disk no-proc windows-only package tools path);
+sub skip_section {
+  my ($name, $why, $n, $class) = @_;
+  my $counted = defined $n && $n =~ /\A[0-9]+\z/ && defined $class && $SKIP_CLASS{$class};
+  push @miscounted, "$name: its skip line has no known reason class or no count" unless $counted;
+  my $line = "skip $name: $why [" . ($class // '?') . ', ' . ($n // '?') . ' check' . (($n // '') eq '1' ? '' : 's') . ']';
+  $skipped++; $skipped_checks += $n if $counted; push @skipped_names, $name; push @skip_lines, $line; print "$line\n";
+}
+# section(NAME, N, CLASS, WHY) runs or skips a section that holds N checks: when WHY is true it skips it (skip_section, with CLASS) and returns nothing;
+# else it returns the section, whose done method ends it: if (my $sec = section(...)) { ...; $sec->done }. The checks run in between, and those of the
+# sections skipped inside it, must come to N, the count its skip line gives on a system that skips it; finish() fails a check naming any that did not
+sub section {
+  my ($name, $n, $class, $why) = @_;
+  if ($why) { skip_section($name, $why, $n, $class); return }
+  $section_open{$name} = 1;
+  return bless {name => $name, n => $n, ran => $pass + $fail, skipped => $skipped_checks}, 'SelftestSection';
+}
+sub SelftestSection::done {
+  my ($s) = @_; delete $section_open{$s->{name}};
+  my ($ran, $sk) = ($pass + $fail - $s->{ran}, $skipped_checks - $s->{skipped});
+  push @miscounted, "$s->{name}: ran $ran check(s)" . ($sk ? " and skipped $sk" : '') . ", where its skip line counts $s->{n}" unless $ran + $sk == $s->{n};
+}
 # What this system can do is found by trying it once, not guessed from the user or the name of the system. A setup that needs something the system
 # cannot do is skipped with the reason found here (skip_section), even where the guard's answer would be the same without the setup: that check
 # would pass without testing what it names. cannot(WHAT) is '' when the system can, and else the reason it cannot.
@@ -91,10 +122,14 @@ sub probe {
   }
   die "no probe for '$what'\n";
 }
-# The last lines of every run: the skipped sections, when there are any, and then the totals: "N passed, M failed, K skipped" (K counts the skip lines above it).
+# The last lines of every run: a check that each section that ran held the checks its skip line counts; the skipped sections, when there are any, with
+# their checks and the full count (the passed and failed checks and those of the skipped sections: the same on every system, the count INSTALL.md gives
+# under "Check it"); and then the totals: "N passed, M failed, K skipped" (K counts the skip lines above it).
 sub finish {
+  push @miscounted, map { "$_: it ran and was never ended (done)" } sort keys %section_open;
+  check('self-test: each section that can be skipped held the checks its skip line counts', !@miscounted, join(' | ', @miscounted));
   $finished = 1;
-  print "\n$skipped section" . ($skipped == 1 ? '' : 's') . " skipped, none of them counted as passed: " . join('; ', @skipped_names) . "\n" if $skipped;
+  print "\n$skipped section" . ($skipped == 1 ? '' : 's') . " skipped ($skipped_checks check" . ($skipped_checks == 1 ? '' : 's') . ', so the full count is ' . ($pass + $fail + $skipped_checks) . '), none of them counted as passed: ' . join('; ', @skipped_names) . "\n" if $skipped;
   print "\n$pass passed, $fail failed, $skipped skipped\n";
 }
 # A die that nothing catches (a setup call this system cannot do) must not end the run without its totals: the stop is counted as a failure, and the exit status is 1.
@@ -458,8 +493,7 @@ eval {{
 eval {{
   local $ENV{HOME} = "$t/home";
   my $gitbin = -x '/usr/bin/git' ? '/usr/bin/git' : (system('git --version >/dev/null 2>&1') == 0 ? 'git' : '');   # the guard's own choice: /usr/bin/git when there is one, else the git on the PATH
-  if (!$gitbin) { skip_section('git rewrites', 'no git at /usr/bin/git or on the PATH') }
-  else {
+  if (my $sec = section('git rewrites', 100, 'no-git', $gitbin ? '' : 'no git at /usr/bin/git or on the PATH')) {   # 100 checks: the fixtures, and a row each
     my ($gt, $gm, $gn, $gx, $gd, $gtl, $gbad) = ("$root/gt", "$root/gm", "$root/gn", "$t/outside/gx", "$t/dothome", "$root/gtl", "$root/gbad");
     my $made = eval {
       local @ENV{qw(GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL)} = ('/dev/null', '/dev/null', 't', "t${AT}example.org", 't', "t${AT}example.org");
@@ -614,6 +648,7 @@ eval {{
       }
     }
     system('rm', '-rf', $gt, $gm, $gn, "$t/outside", $gd, $gtl, $gbad);   # the root is shared with the blocks after this one
+    $sec->done;
   }
 }}; part_end();
 # ---- The second break round: every attack and false-positive case that was found, with the decision the guard gives now ----
@@ -648,7 +683,7 @@ eval {{
       push @badk, "$r->{n}: denied=" . (denied($o) ? 1 : 0) . " message=$in_msg log=$in_log (log line: $last)" unless denied($o) && $in_msg && $in_log;
     }
   }
-  skip_section('findings: the cases that reach the root through ~/Code, a link to it', "$nlink cases are not run: " . cannot('symlinks')) if $nlink;
+  skip_section('findings: the cases that reach the root through ~/Code, a link to it', "$nlink cases are not run: " . cannot('symlinks'), $nlink, 'symlinks') if $nlink;
   $pass += $good; print "ok   findings: $good of $total attack and false-positive cases give the wanted decision\n";
   check("findings: each of the $nk denies for a tool_input that is not an object says what it is, in the message and in the log reason", $nk > 0 && !@badk, join(' | ', @badk[0 .. ($#badk < 2 ? $#badk : 2)]));
   my ($nd, @nor) = (0);   # every PreToolUse deny in the log so far carries a reason
@@ -1059,8 +1094,7 @@ eval {{
   local $ENV{HOME} = "$t/home";
   delete local $ENV{GH_REPO};   # gh api's {owner} and {repo} come from GH_REPO before the clone of the working folder
   my $gitbin = -x '/usr/bin/git' ? '/usr/bin/git' : (system('git --version >/dev/null 2>&1') == 0 ? 'git' : '');   # the guard's own choice: /usr/bin/git when there is one, else the git on the PATH
-  if (!$gitbin) { skip_section('rule 1 families', 'no git at /usr/bin/git or on the PATH') }
-  else {
+  if (my $sec = section('rule 1 families', 224, 'no-git', $gitbin ? '' : 'no git at /usr/bin/git or on the PATH')) {   # 224 checks: a row each, a check per sequence, and 17 more
     my $org = "$root/repos/github.com/example-org"; my $cl = "$org/fam-repo"; my %id;
     system('mkdir', '-p', $org) == 0 or die "mkdir $org\n";
     {
@@ -1469,6 +1503,7 @@ eval {{
       my $m2 = $miss->();
       check("rule 1 partial clone: a read of a blob at a SHA the clone lacks (the batch look) fetches nothing either, and is not blocked as a pinned read the clone holds (objects missing: $m1 before, $m2 after)", defined $bl && $m2 == $m1 && $o !~ /never changes/, $o);
     }
+    $sec->done;
   }
 }}; part_end();
 # ---- Four softer rules: the possible-call notes, the report line, the repeat hint, the approval ----
@@ -1722,7 +1757,7 @@ eval {{
     my @bad;
     push @bad, "$_: " . $flags->($_) for grep { $nitems->($_) != 1 || $key->($_) ne $key->('base') || $it->($_)->{kind} ne 'dns' } grep { !(cannot('symlinks') && $_ eq 'link') } qw(base cd envp bashc time tmo alarm sudo link ahead perlm);
     check('listed scripts: a run of a listed script is one counted call of its kind, whichever way the command spells it (path, cd, env prefix, bash -c, time, timeout, the perl alarm timeout, sudo, a symlink to it, a command ahead) and with the same key', !@bad, join(' | ', @bad));
-    skip_section('listed scripts: a symbolic link to a listed script', cannot('symlinks')) if cannot('symlinks');
+    skip_section('listed scripts: a symbolic link to a listed script', cannot('symlinks'), 0, 'symlinks') if cannot('symlinks');   # no check of its own: one spelling fewer in the check above
     check('listed scripts: a copy of the script is not the script, a listed path that is no file yet counts nothing, and perl running other code is not the timeout idiom', $nitems->('copy') == 0 && $nitems->('later') == 0 && $nitems->('alarmno') == 0, join(' / ', map { $flags->($_) } qw(copy later alarmno)));
     @bad = grep { $nitems->($_) != 0 } qw(help h ver check checkc bashn perlc);
     check('listed scripts: a run that only asks for usage (--help, -h, --version) or only checks the syntax (node --check, node -c, bash -n, perl -c) is not a call', !@bad, join(' ', @bad));
@@ -2203,58 +2238,58 @@ eval {{
     $sid = 'ap-n4o'; $r_human->($sid, $KW); $says->($sid, $KW); $call->($sid, 'ls /tmp', 'ap-n4o-a'); $r_human->('ap-n4o-other', 'carry on with the next step', 10);   # the main thread's call settles the record as the user's (as the Agent launch does in use)
     ($o, $rc) = $awrite->($sid, 'agN4o', 'ap-n4o-w', transcript_path => "$proj/ap-n4o-other/subagents/agent-agN4o.jsonl");
     check('stale approval: ... but a path under another session\'s folder is not read as that session\'s main transcript', $rc == 0 && !denied($o), $o);
-    if (my $why = cannot('readonly folder')) { skip_section('stale approval: a read-only session folder', $why) }
-    else {
+    if (my $sec = section('stale approval: a read-only session folder', 1, 'root', cannot('readonly folder'))) {
       $sid = 'ap-b1g'; $says->($sid, $KW); $launch->($sid, 'toolu_B1g');
       chmod 0500, $sp->($sid); $says->($sid, 'carry on with the next step'); chmod 0700, $sp->($sid);   # the prompt hook of the next message can't write its record
       ($o, $rc) = $swrite->($sid, 'ap-b1g-w'); $launch->($sid, 'toolu_B1h');
       check('stale approval: approve, then a message whose prompt hook fails (the session folder is read-only), then a settings write: denied, and an Agent launch records no grant', denied($o) && -e $gfile->($sid, 'toolu_B1g') && !-e $gfile->($sid, 'toolu_B1h') && !$pj->($sid)->{cfg}, $o . ' | ' . $J->encode($pj->($sid)));
+      $sec->done;
     }
-    if (my $why = cannot('readonly file') || cannot('full disk')) { skip_section('stale approval: a read-only record on a full disk', $why) }
-    else {
+    if (my $sec = section('stale approval: a read-only record on a full disk', 1, (cannot('readonly file') ? 'root' : 'full-disk'), cannot('readonly file') || cannot('full disk'))) {
       $sid = 'ap-b1i'; $says->($sid, $KW); $launch->($sid, 'toolu_B1k');
       chmod 0400, $sp->($sid) . '/prompt.json'; $h4->('prompt', $sid, {hook_event_name => 'UserPromptSubmit', prompt => 'carry on with the next step'}, nofile => 1); chmod 0600, $sp->($sid) . '/prompt.json';   # the old record can't be emptied (it is read-only) and the new one can't be written (the disk is full)
       ($o, $rc) = $swrite->($sid, 'ap-b1i-w'); $launch->($sid, 'toolu_B1l');
       check('stale approval: ... and when the old record can\'t be emptied in place (it is read-only) and the new one can\'t be written, the old record is taken away: the settings write is denied and no grant is recorded', denied($o) && !-e $sp->($sid) . '/prompt.json' && !-e $gfile->($sid, 'toolu_B1l'), $o);
+      $sec->done;
     }
-    if (my $why = cannot('full disk')) { skip_section('stale approval: a full disk', $why) }
-    else {
+    if (my $sec = section('stale approval: a full disk', 1, 'full-disk', cannot('full disk'))) {
       $sid = 'ap-b1h'; $says->($sid, $KW); $launch->($sid, 'toolu_B1i');
       $h4->('prompt', $sid, {hook_event_name => 'UserPromptSubmit', prompt => 'carry on with the next step'}, nofile => 1);   # the disk is full: the new record can't be written
       ($o, $rc) = $swrite->($sid, 'ap-b1h-w'); $launch->($sid, 'toolu_B1j');
       check('stale approval: ... and when the new record can\'t be written because the disk is full, the old record is taken away: the settings write is denied and no grant is recorded', denied($o) && !-e $sp->($sid) . '/prompt.json' && !-e $gfile->($sid, 'toolu_B1j'), $o);
+      $sec->done;
     }
   }}; part_end();
   eval {{
     my ($sid, $ok, $pid, $got);
-    if (my $why = cannot('readonly folder')) { skip_section('held end: a read-only session, grants or agents folder', $why) }
-    else {
+    if (my $sec = section('held end: a read-only session, grants or agents folder', 3, 'root', cannot('readonly folder'))) {
       $sid = 'he-ro'; $ok = $ready->($sid, 'toolu_HE1', 'agHE1'); chmod 0500, $sp->($sid); $says->($sid, 'stop what you are doing'); chmod 0700, $sp->($sid);
       ($o, $rc) = $awrite->($sid, 'agHE1', 'he-ro-w');
       check('held end: a stop message whose record can\'t be written (the session folder is read-only) still ends the grant in place: the agent is denied afterwards', $ok && denied($o), "agent had its grant: $ok; after: $o");
       $sid = 'he-rog'; $ok = $ready->($sid, 'toolu_HE2', 'agHE2'); chmod 0500, "$state/sessions/$sid/grants"; $substop->($sid, 'agHE2', "Done.\nExternal calls: none"); chmod 0700, "$state/sessions/$sid/grants";
       ($o, $rc) = $awrite->($sid, 'agHE2', 'he-rog-w');
       check('held end: an agent that stops while its grants folder is read-only is marked ended (a file by agent id): its next call is denied', $ok && denied($o), "agent had its grant: $ok; after: $o");
-      if (my $why2 = cannot('full disk')) { skip_section('held end: a read-only agents folder on a full disk', $why2) }
-      else {
+      if (my $sec2 = section('held end: a read-only agents folder on a full disk', 1, 'full-disk', cannot('full disk'))) {
         $sid = 'he-roa'; $ok = $ready->($sid, 'toolu_HE6', 'agHE6'); chmod 0500, "$state/sessions/$sid/agents";
         $h4->('substop', $sid, {hook_event_name => 'SubagentStop', agent_id => 'agHE6', agent_type => 'general-purpose', last_assistant_message => 'Done.'}, nofile => 1); chmod 0700, "$state/sessions/$sid/agents";   # no marker can be made (the agents folder is read-only) and the grant can't be rewritten (the disk is full)
         ($o, $rc) = $awrite->($sid, 'agHE6', 'he-roa-w');
         check('held end: an agent that stops when no marker can be made (the agents folder is read-only) and its grant can\'t be rewritten (the disk is full) has its grant file taken away: its next call is denied', $ok && denied($o) && !-e $gfile->($sid, 'toolu_HE6'), "agent had its grant: $ok; after: $o");
+        $sec2->done;
       }
+      $sec->done;
     }
     $sid = 'he-lock'; $ok = $ready->($sid, 'toolu_HE3', 'agHE3'); ($pid, $got) = $holdlock->("$state/sessions/$sid/.lock", 9);
     my $t0 = time; $substop->($sid, 'agHE3', "Done.\nExternal calls: none"); my $dt = time - $t0; kill 'TERM', $pid; waitpid($pid, 0);
     ($o, $rc) = $awrite->($sid, 'agHE3', 'he-lock-w');
     check('held end: an agent that stops while the session lock is held past the 5 s wait is marked ended without the lock: its next call is denied', defined $got && $ok && $dt >= 4 && denied($o), "locked " . ($got // 'undef') . "; agent had its grant: $ok; seconds $dt; after: $o");
-    if (my $why = cannot('full disk')) { skip_section('held end: a full disk', $why) }
-    else {
+    if (my $sec = section('held end: a full disk', 2, 'full-disk', cannot('full disk'))) {
       $sid = 'he-full'; $ok = $ready->($sid, 'toolu_HE4', 'agHE4'); $h4->('prompt', $sid, {hook_event_name => 'UserPromptSubmit', prompt => 'stop what you are doing'}, nofile => 1);
       ($o, $rc) = $awrite->($sid, 'agHE4', 'he-full-w');
       check('held end: a stop message on a full disk (no record can be written) takes each grant away: the agent is denied afterwards', $ok && denied($o), "agent had its grant: $ok; after: $o");
       $sid = 'he-full2'; $ok = $ready->($sid, 'toolu_HE5', 'agHE5'); $h4->('substop', $sid, {hook_event_name => 'SubagentStop', agent_id => 'agHE5', agent_type => 'general-purpose', last_assistant_message => 'Done.'}, nofile => 1);
       ($o, $rc) = $awrite->($sid, 'agHE5', 'he-full2-w');
       check('held end: an agent that stops on a full disk is marked ended by an empty file: its next call is denied', $ok && denied($o), "agent had its grant: $ok; after: $o");
+      $sec->done;
     }
     $sid = 'he-ctl'; $ok = $ready->($sid, 'toolu_HE6', 'agHE6'); ($o, $rc) = $awrite->($sid, 'agHE6', 'he-ctl-w');
     check('held end: ... while an agent whose grant nobody ended keeps it (the control)', $ok && $rc == 0 && !denied($o), "agent had its grant: $ok; $o");
@@ -2345,10 +2380,10 @@ eval {{
     check('fail closed: a transcript with rows but no prompt row at the record\'s time: denied, no grant', $none->($sid, 'FCO'), $o);
     $sid = 'fc-garbled'; $trow->($sid, "\x01\x02 not json at all \xff\xfe"); $trow->($sid, '{"type":"user","origin":{"kind":"human"},"promptSource":"typed","timestamp":"' . $tiso->(0) . '","message":{"role":"user","content":"' . $KW); $says->($sid, $KW, row => 'none');
     check('fail closed: a garbled transcript (junk, and a typed row cut short, so not one whole object): denied, no grant', $none->($sid, 'FCG'), $o);
-    if (my $why = cannot('unreadable file')) { skip_section('fail closed: an unreadable transcript', $why) }
-    else {
+    if (my $sec = section('fail closed: an unreadable transcript', 1, 'root', cannot('unreadable file'))) {
       $sid = 'fc-unread'; $says->($sid, $KW); chmod 0000, "$proj/$sid.jsonl"; my $nr = $none->($sid, 'FCU'); chmod 0600, "$proj/$sid.jsonl";
       check('fail closed: a transcript that can\'t be read: denied, no grant', $nr, $o);
+      $sec->done;
     }
     $sid = 'fc-scroll'; $says->($sid, $KW);
     { open(my $fh, '>>', "$proj/$sid.jsonl") or die; my $pad = $J->encode({type => 'assistant', timestamp => $tiso->(0), message => {role => 'assistant', content => 'x' x 50000}}); print $fh "$pad\n" for 1 .. 90; close $fh }   # about 4.3 MB before the first call
@@ -2697,8 +2732,7 @@ eval {{
     check('fail closed: ... but a write to a settings file in that state is still denied', denied($o), $o);
     ($o, $rc) = $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "echo '{}' > $root/.claude/settings.local.json"}, tool_use_id => 'fo-file-bw'});
     check('fail closed: ... and so is a Bash write to one', denied($o), $o);
-    if (my $why = cannot('readonly folder')) { skip_section('fail open: a read-only session folder', $why) }
-    else {
+    if (my $sec = section('fail open: a read-only session folder', 3, 'root', cannot('readonly folder'))) {
       $sid = 'fo-ro'; $says->($sid, 'self-test turn'); chmod 0500, "$state/sessions/$sid";
       $e0 = $esize->(); ($o, $rc) = $call->($sid, $R1, 'fo-ro-a');
       check('fail open: with the session folder read-only, an external call is allowed and errors.log says why', $rc == 0 && !denied($o) && $etail->($e0) =~ /external-call rules \(the lock, ledger or state\): the call is allowed/, $o . ' | ' . $etail->($e0));
@@ -2707,6 +2741,7 @@ eval {{
       ($o, $rc) = $swrite->($sid, 'fo-ro-w');
       check('fail closed: ... and a settings write in that state is still denied', denied($o), $o);
       chmod 0700, "$state/sessions/$sid";
+      $sec->done;
     }
     $sid = 'fo-lock'; $says->($sid, 'self-test turn'); require POSIX;
     my $sidw = 'wf-fo'; $says->($sidw, 'self-test turn'); $wf->($sidw, 'wf-fo-1', script => 'return await agent("fo")'); $wfpost->($sidw, 'wf-fo-1', 'wf_fo1', 'wtaskfo001');   # a live workflow
@@ -2918,11 +2953,12 @@ EOD
     my $lv = $nores ? undef : $res->{live};
     check("W2, this system ($^O): this process runs and its start time reads the same twice, and a process that has ended is gone", ref $lv eq 'ARRAY' && $lv->[0] == 1 && length($lv->[1] // '') && ($lv->[2] // '') eq $lv->[1] && $lv->[3] == 0, $got->('live'));
     printf "time W2: one start-time read on this runner (%s) took %s s\n", (ref $lv eq 'ARRAY' ? $lv->[5] // '?' : '?'), (ref $lv eq 'ARRAY' ? $lv->[4] // '?' : '?');
-    if (-r "/proc/$$/stat") {
+    if (my $sec = section('W2 linux with a ps that has no lstart', 1, 'no-proc', (-r "/proc/$$/stat") ? '' : 'there is no /proc/PID/stat on this system')) {
       my $bb = $nores ? undef : $res->{bb};
       check('W2, linux with a ps that has no lstart (BusyBox): the start time is read from /proc/PID/stat, the same twice', ref $bb eq 'ARRAY' && defined $bb->[2] && ($bb->[0] // '') eq "proc $bb->[2]" && ($bb->[1] // '') eq $bb->[0], $got->('bb'));
-    } else { skip_section('W2 linux with a ps that has no lstart', 'there is no /proc/PID/stat on this system') }
-    if ($^O eq 'msys' || $^O eq 'cygwin') {   # the claude process as Claude Code runs it on Windows: a Windows process that Git Bash did not start, so Perl's kill 0 cannot see it
+      $sec->done;
+    }
+    if (my $sec = section('W2 windows: a claude process that only ps -W lists', 1, 'windows-only', ($^O eq 'msys' || $^O eq 'cygwin') ? '' : 'there is one only on Windows (Git Bash)')) {   # the claude process as Claude Code runs it on Windows: a Windows process that Git Bash did not start, so Perl's kill 0 cannot see it
       my $wp = sub { my $p = shift; return defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : $p };
       my $pwsh = sub { my $out = "$t/w2-ps.out"; system('/bin/sh', '-c', 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$@" > "$0" 2>&1 < /dev/null', $out, @_); open(my $oh, '<', $out) or return ''; local $/; my $x = <$oh> // ''; close $oh; return $x };   # its output goes to a file: a process it starts may keep that open, never this test's own output
       my $ps1 = "$t/w2-native.ps1"; open(my $p1, '>', $ps1) or die "$ps1: $!";
@@ -2942,7 +2978,8 @@ EOD
       } else { push @w2, 'no Windows process was started: ' . substr($pout, 0, 200) }
       if (defined $saved) { open(my $ah, '>', $af) or die "$af: $!"; print $ah $saved; close $ah } else { unlink $af }
       check('W2, windows: a Workflow launched from a claude process that Perl cannot see (a Windows process; CLAUDE_PID is its Windows pid) keeps the next launch out while that process runs, and lets it in once the process has ended', join(' | ', @w2) eq 'first launch allowed | second launch while it runs denied | launch after it ended allowed', join(' | ', @w2));
-    } else { skip_section('W2 windows: a claude process that only ps -W lists', 'there is one only on Windows (Git Bash)') }
+      $sec->done;
+    }
   }}; part_end();
 
   # 5.6c the tasks folder (W3, P2): Claude Code writes a background task's output file to the session's tasks folder: beside scratchpad_dir (hook input), under CLAUDE_CODE_TMPDIR when it is set, else under the system's temporary folder (/private/tmp on macOS, TMPDIR or /tmp on Linux, TEMP on Windows, there below claude/ and with Windows paths). A TaskStop of a workflow task the guard did not see start is judged by that file; when no tasks folder of the session is found at all, the task counts as running (a stop is never let through unseen). A Workflow result of a shape the guard does not read is named in errors.log. A child loads the guard and forces each system for the folder lookups
@@ -3046,13 +3083,14 @@ EOD
     check('P2: a Workflow launch whose result has no "launched" status with a runId (a changed shape) puts a line in errors.log naming the result\'s keys and status; a launch that failed (PostToolUseFailure) puts none',
       join(' | ', @p2) eq 'launch allowed | next launch allowed' && $l1 =~ /workflow list: a Workflow launch went through, but its result has no "launched" status with a runId \(its keys are run_id, status, task_id; status: started\), so the run is not tracked/ && $l2 !~ /\S/,
       join(' | ', @p2) . " | 1: $l1 | 2: $l2");
-    if ($iswin) {   # Claude Code names a background call's output file with a Windows path there
+    if (my $sec = section('W3 windows: a background output file named with a Windows path', 1, 'windows-only', $iswin ? '' : 'Claude Code gives a Windows path only on Windows')) {   # Claude Code names a background call's output file with a Windows path there
       $sid = 'w3-bg'; my $bof = "$rd/bg/bgw3x01.output"; $mkf->($bof, "first line\n"); my $wbof = $winp->($bof); (my $shown = $wbof) =~ tr{\\}{/};
       $call->($sid, $R1, 'w3-bg-a');
       $h4->('post', $sid, {hook_event_name => 'PostToolUse', tool_name => 'Bash', tool_input => {command => $R1}, tool_response => {stdout => '', stderr => '', interrupted => JSON::PP::false, isImage => JSON::PP::false, noOutputExpected => JSON::PP::false, backgroundTaskId => 'bgw3x01', backgroundOutputPath => $wbof, timedOutAfterMs => 5000}, tool_use_id => 'w3-bg-a'});
       ($o, $rc) = $call->($sid, $R1, 'w3-bg-b'); my $m = $reason->($o);
       check('W3, windows: a call that moved to the background, whose post names its output file with a Windows path, stays in flight, and the hint names that file', denied($o) && index($m, "still running in the background as task bgw3x01, writing its output to $shown") >= 0, "$shown | $m");
-    } else { skip_section('W3 windows: a background output file named with a Windows path', 'Claude Code gives a Windows path only on Windows') }
+      $sec->done;
+    }
   }}; part_end();
 
   # 5.8 an open ask survives task notifications and empty replies; a reply with other text drops it; a reply that ends with its line records it again; the next user message uses it up
@@ -3236,14 +3274,15 @@ EOD
     }
     my $sid = 'fo-nudge'; $says->($sid, 'self-test turn'); $call->($sid, $R1, 'fo-nudge-a'); $done->($sid, $R1, 'fo-nudge-a');
     my $linked = symlink("$state/no-such-dir/marker", $sp->($sid) . '/report-nudge'); my $linkerr = "$!";   # a marker that can't be made: root can't write through it either
-    skip_section('fail open: a nudge marker that cannot be written', "this system cannot make a symbolic link to a path that does not exist ($linkerr)") unless $linked;
+    my $nudge_sec = section('fail open: a nudge marker that cannot be written', 1, 'symlinks', $linked ? '' : "this system cannot make a symbolic link to a path that does not exist ($linkerr)");
     my $e0 = $esize->(); ($o) = $stop->($sid, 'Done.') if $linked;
     check('fail open: a nudge marker that cannot be written lets the reply through, and errors.log says why', !$blocked->($o) && $o !~ /\S/ && $etail->($e0) =~ /External calls nudge marker: the call is allowed \(this rule is about waste, not safety\): cannot write \S*\/fo-nudge\/report-nudge/, $o . ' | ' . $etail->($e0)) if $linked;
+    $nudge_sec->done if $nudge_sec;
     unlink "$state/workflows/active.json";
     my $wfx = sub { my ($s, $tid, %x) = @_; return $h4->('pre', $s, {hook_event_name => 'PreToolUse', tool_name => 'Workflow', tool_input => {script => 'return await agent("b3")'}, tool_use_id => $tid}, %x) };
     $says->('wf-b3', 'self-test turn'); ($o, $rc) = $wfx->('wf-b3', 'wf-b3-1'); $wfpost->('wf-b3', 'wf-b3-1', 'wf_b3a', 'wtaskb301');
     check('workflow list: a healthy first launch goes through and is listed', $rc == 0 && !denied($o) && -s "$state/workflows/active.json", $o);
-    my $nofull = cannot('full disk'); skip_section('workflow list: a launch on a full disk', $nofull) if $nofull;
+    my $nofull = cannot('full disk'); my $full_sec = section('workflow list: a launch on a full disk', 3, 'full-disk', $nofull);
     ($o, $rc) = $wfx->('wf-b3b', 'wf-b3-2', nofile => 1) unless $nofull;
     check('workflow list: a second launch on a full disk is denied as one at a time, and the list the failed rewrite left behind is not empty', denied($o) && $reason->($o) =~ /one Workflow at a time/ && -s "$state/workflows/active.json", $o . ' | size ' . (-s "$state/workflows/active.json")) unless $nofull;
     ($o, $rc) = $wfx->('wf-b3b', 'wf-b3-3') unless $nofull;
@@ -3251,6 +3290,7 @@ EOD
     $wfend->('wf-b3', 'wf_b3a'); unlink "$state/workflows/active.json";
     ($o, $rc) = $wfx->('wf-b3c', 'wf-b3-4', nofile => 1) unless $nofull;
     check('workflow list: a first launch on a full disk can\'t record itself, and is denied as an internal error (fail closed), not let through', denied($o) && $reason->($o) =~ /internal error, so this call is blocked \(fail closed\)/, $o) unless $nofull;
+    $full_sec->done if $full_sec;
     unlink "$state/workflows/active.json";
     my @f27;   # an entry whose pid is no number reads as no process, as INSTALL.md says of a damaged list (F27); a live pid is the control
     for my $bad (['abc', 'a string pid'], [[1], 'a list as pid'], [$$, 'the pid of a live process']) {
@@ -3593,10 +3633,10 @@ EOD
   my $onwin = (($gkey->())[0] // '') eq 'windows';   # Windows (Git Bash's perl): there Python is a Windows program, and the hook commands hold Windows forms of the paths
   my @py = system('python3 --version >/dev/null 2>&1') == 0 ? ('python3') : ();   # the Python install.sh runs: python3; on Windows the first of python3, python and py -3 that runs Python 3
   if ($onwin) { @py = (); for my $c (['python3'], ['python'], ['py', '-3']) { if (system(join(' ', map { quotemeta } @$c) . q{ -c 'import sys; sys.exit(sys.version_info[0] != 3)' >/dev/null 2>&1}) == 0) { @py = @$c; last } } }
-  if (!-f $ib || !-f $mg || !-f $sn) { skip_section('installer copies', "no install.sh, merge-settings.py or settings.snippet.json in $dir") }
-  elsif (!-x '/bin/bash' || !@py) { skip_section('installer copies', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)') }
-  elsif ($tabs !~ m{^/[A-Za-z0-9._/-]+$}) { skip_section('installer copies', 'the path of the throwaway folder has characters the hook commands cannot carry') }
-  else {
+  my ($icls, $iwhy) = (!-f $ib || !-f $mg || !-f $sn) ? ('package', "no install.sh, merge-settings.py or settings.snippet.json in $dir")
+    : (!-x '/bin/bash' || !@py) ? ('tools', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)')
+    : ($tabs !~ m{^/[A-Za-z0-9._/-]+$}) ? ('path', 'the path of the throwaway folder has characters the hook commands cannot carry') : ('', '');
+  if (my $inst_sec = section('installer copies', 55, $icls, $iwhy)) {   # 55 checks: every check below, those of the sections inside it too
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
     my $wform = sub {   # Windows only: the path /x/y of Git Bash as a Windows program is given it, C:/x/y
       my ($p) = @_; my $w = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $x = qx(cygpath -m \Q$p\E); chomp $x; $x }; $w =~ s{\\}{/}g; return $w };
@@ -3654,9 +3694,8 @@ EOD
     # copied the folder onto itself and kept a needless backup. A symbolic link to it, or where the letter case does not count, its name in other letter case
     { my $al = "$ih/GUARD"; my $why = '';
       unless (-d $al && join(',', (stat $al)[0, 1]) eq join(',', (stat $idest)[0, 1])) { $al = "$ih/guard-alias"; $why = cannot('symlinks'); symlink($idest, $al) unless $why }
-      if ($why) { skip_section('installer: an install run from the guard folder under another spelling of its path', $why) }
-      else { my $nbk = () = glob("$idest/backup-before-install-*"); my ($o, $rc) = $inst->("$al/install.sh", $ir2); my @c = $guardcmds->();
-        check('installer: an install run from the guard folder under another spelling of its path (a symbolic link to it, or where the letter case does not count its name in other letter case) copies nothing and keeps no new backup folder', $rc == 0 && @c == $ncmd && $o !~ /kept a copy/ && $nbk == (() = glob("$idest/backup-before-install-*")), "from $al: rc=$rc $o") } }
+      if (my $sec = section('installer: an install run from the guard folder under another spelling of its path', 1, 'symlinks', $why)) { my $nbk = () = glob("$idest/backup-before-install-*"); my ($o, $rc) = $inst->("$al/install.sh", $ir2); my @c = $guardcmds->();
+        check('installer: an install run from the guard folder under another spelling of its path (a symbolic link to it, or where the letter case does not count its name in other letter case) copies nothing and keeps no new backup folder', $rc == 0 && @c == $ncmd && $o !~ /kept a copy/ && $nbk == (() = glob("$idest/backup-before-install-*")), "from $al: rc=$rc $o"); $sec->done } }
     # render: the template with the guard folder and the root filled in, by plain text substitution
     my $tm = $slurp->($sn); my $rcmd = sub { my @a = @_; my $c = $pycmd->($mg, 'render', @a) . ' 2>&1'; my $out = qx($c); return ($out, $? >> 8) };
     my $fill = sub {   # the template filled in as merge-settings.py fills it, with the guard folder G, the root R, the perl P, the path key's filter KF and the root's key RK
@@ -3721,10 +3760,11 @@ EOD
       my ($o, $rc) = $runi->("$pkw/install.sh", {defined $gbp ? (CLAUDE_CODE_GIT_BASH_PATH => $gbp) : ()}, '--settings', $xset, '--dest', "$ih/guard-nogitbash", '--root', $ir1);
       push @xbad, (defined $gbp ? "CLAUDE_CODE_GIT_BASH_PATH=$gbp: " : '') . "rc=$rc $o" unless $rc != 0 && $o =~ /needs Git for Windows/ && $o =~ /PowerShell/ && $o =~ /Nothing was copied/ }
     check('installer: on Windows without Git Bash (no git.exe of Git for Windows, and no CLAUDE_CODE_GIT_BASH_PATH naming a bash that is there) install.sh refuses, says why, and copies and changes nothing', $wok && !@xbad && !-e "$ih/guard-nogitbash" && ($slurp->($xset) // '') eq '{"theme":"dark"}', ($wok ? '' : 'install.sh has no "$(uname -s)" or no /cmd/git.exe; ') . join(' | ', @xbad));
-    if ($onwin) {   # the way out the refusal names: CLAUDE_CODE_GIT_BASH_PATH naming this Git Bash's bash.exe
+    if (my $sec = section('installer, Windows: an install with CLAUDE_CODE_GIT_BASH_PATH naming a bash.exe that is there', 1, 'windows-only', $onwin ? '' : 'Claude Code reads CLAUDE_CODE_GIT_BASH_PATH on Windows only')) {   # the way out the refusal names: CLAUDE_CODE_GIT_BASH_PATH naming this Git Bash's bash.exe
       my $gbx = $wform->('/usr/bin/bash.exe') =~ s{/}{\\}gr;
       my ($go2, $grc2) = $runi->("$pkw/install.sh", {CLAUDE_CODE_GIT_BASH_PATH => $gbx}, '--settings', $xset, '--dest', "$ih/guard-gitbashpath", '--root', $ir1);
       check('installer, Windows: ... and installs when CLAUDE_CODE_GIT_BASH_PATH names a bash.exe that is there', $wok && $grc2 == 0 && -e "$ih/guard-gitbashpath/code-guard.pl" && $cmdsof->($xset) == $ncmd, "CLAUDE_CODE_GIT_BASH_PATH=$gbx rc=$grc2 $go2");
+      $sec->done;
     }
     # Windows (W8): under Git Bash, install.sh gives Python (a Windows program there) the guard folder and the root as C:/x. The hook commands then hold
     # the guard folder as Git Bash writes it (/c/x: the hooks run in Git Bash, and its perl opens the launcher) and the root as Claude Code sends it, with
@@ -3777,7 +3817,7 @@ EOD
     # blocked when CLAUDE_PROJECT_DIR is under the root as the commands spell it (closed there, not open), and still not elsewhere
     { my ($o, $rc) = $brun->($wp, '', 'D:/cg-selftest/Root/sub', '/bin/bash', "$ih/no-tools"); my ($o2, $rc2) = $brun->($wp, '', 'C:/elsewhere', '/bin/bash', "$ih/no-tools");
       check('fallback: with no tr, sed or cat on PATH, a call is still blocked when CLAUDE_PROJECT_DIR is under the root as the commands spell it, and still not elsewhere', $wrc == 0 && $wp ne '' && $rc == 0 && $o =~ /"permissionDecision":"deny"/ && $rc2 == 0 && $o2 !~ /permissionDecision/, "under the root: rc=$rc $o | elsewhere: rc=$rc2 $o2") }
-    if ($onwin) {
+    if (my $sec = section('installer, Windows', 3, 'windows-only', $onwin ? '' : 'the folders install.sh takes from USERPROFILE, and its hook command run by Git Bash, are checked on Windows only')) {
       # with no --settings, --dest or --root, install.sh on Windows takes ~ from USERPROFILE, as Claude Code does, not from HOME; the PreToolUse command
       # it writes, run by bash with a call under the root, reaches the launcher (the check for a missing launcher would block that call)
       my ($wh, $ph) = ("$ih/win-home", "$ih/posix-home"); mkdir $_ for $wh, $ph, "$wh/Code", "$wh/Code/proj";
@@ -3789,7 +3829,8 @@ EOD
       check('installer, Windows: the PreToolUse command it wrote, run by bash with a call under the root, finds the launcher in the guard folder (the check for a missing launcher would block the call)', defined $dpre && $lrc == 0 && $lo !~ /its launcher \S+ is missing/, "rc=$lrc $lo");
       my ($duo, $durc) = $runi->("$wh/.claude/code-guard/uninstall.sh", \%wenv);
       check('uninstaller, Windows: with no options it takes the hooks out of %USERPROFILE%\.claude\settings.json', $durc == 0 && -e $wset && !$cmdsof->($wset) && !-e "$ph/.claude", "rc=$durc $duo");
-    } else { skip_section('installer, Windows', 'the folders install.sh takes from USERPROFILE, and its hook command run by Git Bash, are checked on Windows only') }
+      $sec->done;
+    }
     # the options in the code-guard commands are checked when the hook commands are made: a name code-guard does not know stops render, and install.sh before it copies anything
     (my $bad = $tm) =~ s{(--state \\"\$G/state\\")}{$1 --held-minuts 30}g; my $bf = "$ih/bad-option.json"; open(my $bfh, '>', $bf) or die; print $bfh $bad; close $bfh;
     my ($bo, $brc) = $rcmd->($bf, $rd, '--root', $rr);
@@ -3901,27 +3942,41 @@ EOD
     my ($rtu, $rtur) = $runi->("$pk/uninstall.sh", {}, '--settings', $rtm, '--dest', "$ih/guard-f40");
     check('installer, uninstaller: an install then an uninstall give back a settings file that held hooks and settings of its own, byte for byte', $rtir == 0 && $rtmid == $ncmd && $rtur == 0 && ($slurp->($rtm) // '') eq $pre, "install rc=$rtir ($rtmid commands), uninstall rc=$rtur; now: " . substr($slurp->($rtm) // 'gone', 0, 300));
     my ($rtt, $rtl) = ("$ih/f40-target.json", "$ih/f40-link.json"); open($rth, '>', $rtt) or die; print $rth $pre; close $rth;
-    if (my $why = cannot('symlinks')) { skip_section('installer, uninstaller: the round trip through a symbolic link', $why) }   # Git Bash's perl may copy the file instead of linking it
-    else { symlink($rtt, $rtl);
+    if (my $sec = section('installer, uninstaller: the round trip through a symbolic link', 1, 'symlinks', cannot('symlinks'))) {   # Git Bash's perl may copy the file instead of linking it
+      symlink($rtt, $rtl);
       my ($rli, $rlir) = $runi->("$pk/install.sh", {}, '--settings', $rtl, '--dest', "$ih/guard-f40", '--root', $ir1); my $rlmid = $cmdsof->($rtt);
       my ($rlu, $rlur) = $runi->("$pk/uninstall.sh", {}, '--settings', $rtl, '--dest', "$ih/guard-f40");
       check('installer, uninstaller: ... and through a symbolic link: the link stays a link to the same file, and that file comes back byte for byte', $rlir == 0 && $rlmid == $ncmd && $rlur == 0 && -l $rtl && readlink($rtl) eq $rtt && ($slurp->($rtt) // '') eq $pre, "install rc=$rlir ($rlmid commands), uninstall rc=$rlur; link " . (-l $rtl ? 'kept' : 'gone') . '; now: ' . substr($slurp->($rtt) // 'gone', 0, 300));
+      $sec->done;
     }
-    # the install gate reads the self-test's last line (F45): no failed check, and at least the passed checks INSTALL.md gives under "Check it"; a skipped
-    # check never counts as passed. A package self-test that exits 0 but whose last line falls short is refused like one that exits 1
-    my $gtry = sub {   # install.sh from a package whose self-test prints LINE (nothing when undef) and exits 0: (output, exit code, guard folder made, settings changed)
-      my ($name, $line) = @_; my ($p) = $pkcopy->("inst-pkg-$name");
-      open(my $fh, '>', "$p/selftest.pl") or die; print $fh "#!/usr/bin/perl\n" . (defined $line ? "print qq{$line\\n};\n" : '') . "exit 0;\n"; close $fh;
+    # the install gate reads the self-test's output (F45): no failed check, a skip line for each skipped section the last line counts, each skip of a class
+    # that is by design on this system, and at least the passed checks INSTALL.md gives under "Check it" less the checks of the sections skipped; a
+    # skipped check never counts as passed. A package self-test that exits 0 but whose output falls short is refused like one that exits 1
+    my $gtry = sub {   # install.sh from a package whose self-test prints TEXT (nothing when undef) and exits 0: (output, exit code, guard folder made, settings changed)
+      my ($name, $text) = @_; my ($p) = $pkcopy->("inst-pkg-$name");
+      open(my $fh, '>', "$p/selftest-says.txt") or die; print $fh (defined $text ? "$text\n" : ''); close $fh;
+      open($fh, '>', "$p/selftest.pl") or die; print $fh "#!/usr/bin/perl\nopen(my \$fh, '<', \"\$ARGV[0]/selftest-says.txt\") or die; print while <\$fh>;\nexit 0;\n"; close $fh;
       my $set = "$ih/settings-$name.json"; open($fh, '>', $set) or die; print $fh '{"theme":"dark"}'; close $fh;
       my ($o, $rc) = $runi->("$p/install.sh", {}, '--settings', $set, '--dest', "$ih/guard-$name", '--root', $ir1);
       return ($o, $rc, -e "$ih/guard-$name", ($slurp->($set) // '') ne '{"theme":"dark"}') };
-    my $gw = $gwant // 0; my @gbad;
-    for my $c (['gate-failed', "$gw passed, 1 failed"], ['gate-few', '5 passed, 0 failed'], ['gate-silent', undef], ['gate-skips', ($gw - 1) . ' passed, 0 failed, 1 skipped']) {
-      my ($o, $rc, $made, $changed) = $gtry->(@$c);
-      push @gbad, "$c->[0]: rc=$rc" . ($made ? ', guard folder made' : '') . ($changed ? ', settings changed' : '') . " $o" unless $rc != 0 && !$made && !$changed && $o =~ /self-test failed/ }
-    check('installer: install.sh refuses a self-test that exits 0 when its last line shows a failed check, fewer passed checks than INSTALL.md gives, no count at all, or skipped checks standing in for passed ones, and copies and changes nothing', $gw > 0 && !@gbad, "INSTALL.md count $gw; " . join(' | ', @gbad));
-    my ($gco, $gcrc, $gcmade) = $gtry->('gate-ok', "$gw passed, 0 failed, 3 skipped");
-    check('installer: ... and installs when the last line shows 0 failed and at least that many passed, whatever it skipped (the control)', $gw > 0 && $gcrc == 0 && $gcmade, "rc=$gcrc $gco");
+    my $gw = $gwant // 0;
+    my $gskip = sub { my ($class, $n) = @_; return "skip a section: its reason [$class, $n check" . ($n == 1 ? '' : 's') . ']' };   # a skip line as skip_section prints it
+    my ($gby, $gnot) = $onwin ? ('full-disk', 'windows-only') : ('windows-only', 'full-disk');   # a class by design here and not on the other systems, and one by design elsewhere only
+    my $grefused = sub {   # the cases install.sh does not refuse with nothing copied and nothing changed
+      my @bad; for my $c (@_) { my ($o, $rc, $made, $changed) = $gtry->(@$c);
+        push @bad, "$c->[0]: rc=$rc" . ($made ? ', guard folder made' : '') . ($changed ? ', settings changed' : '') . " $o" unless $rc != 0 && !$made && !$changed && $o =~ /self-test failed/ }
+      return @bad };
+    my @gbad = $grefused->(['gate-failed', "$gw passed, 1 failed"], ['gate-few', '5 passed, 0 failed'], ['gate-silent', undef], ['gate-skips', ($gw - 1) . ' passed, 0 failed, 1 skipped'],
+      ['gate-uncounted', $gskip->('symlinks', 2) . "\n" . ($gw - 2) . ' passed, 0 failed, 2 skipped']);
+    check('installer: install.sh refuses a self-test that exits 0 when its last line shows a failed check, fewer passed checks than INSTALL.md gives, no count at all, or more skipped sections than its skip lines name, and copies and changes nothing', $gw > 0 && !@gbad, "INSTALL.md count $gw; " . join(' | ', @gbad));
+    @gbad = $grefused->(['gate-elsewhere', $gskip->($gnot, 2) . "\n" . ($gw - 2) . ' passed, 0 failed, 1 skipped'], ['gate-never', $gskip->('tools', 2) . "\n" . ($gw - 2) . ' passed, 0 failed, 1 skipped'],
+      ['gate-unclassed', "skip a section: its reason\n$gw passed, 0 failed, 1 skipped"], ['gate-short', $gskip->('symlinks', 2) . "\n" . $gskip->('root', 3) . "\n" . ($gw - 6) . ' passed, 0 failed, 2 skipped']);
+    check("installer: install.sh refuses a self-test that skips a section for a reason that is not by design on this system ($gnot here, tools on any system, or a skip line with no class), or whose passed checks fall short of INSTALL.md's count less the checks of the sections it skipped, and copies and changes nothing (F45)", $gw > 0 && !@gbad, "INSTALL.md count $gw; " . join(' | ', @gbad));
+    my ($gco, $gcrc, $gcmade) = $gtry->('gate-ok', join("\n", $gskip->('symlinks', 2), $gskip->('root', 3), $gskip->('no-git', 1), $gskip->($gby, 4)) . "\n" . ($gw - 10) . ' passed, 0 failed, 4 skipped');
+    check("installer: ... and installs when the last line shows 0 failed and the passed checks reach INSTALL.md's count less the checks of the sections skipped by design here (symlinks, root, no-git and $gby; the control)", $gw > 0 && $gcrc == 0 && $gcmade, "rc=$gcrc $gco");
+    my ($gso, $gsrc, $gsmade) = $gtry->('gate-this-system', join('', map { "$_\n" } @skip_lines) . ($gw - $skipped_checks) . ' passed, 0 failed, ' . scalar(@skip_lines) . ' skipped');
+    check('installer: ... and installs with the sections this run has skipped on this system so far (' . scalar(@skip_lines) . " skip lines, $skipped_checks checks, on $^O)", $gw > 0 && $gsrc == 0 && $gsmade, "rc=$gsrc $gso");
+    $inst_sec->done;
   }
 }}; part_end();
 finish();
