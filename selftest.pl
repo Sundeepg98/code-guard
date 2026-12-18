@@ -3656,7 +3656,7 @@ EOD
   my ($icls, $iwhy) = (!-f $ib || !-f $mg || !-f $sn) ? ('package', "no install.sh, merge-settings.py or settings.snippet.json in $dir")
     : (!-x '/bin/bash' || !@py) ? ('tools', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)')
     : ($tform !~ m{^/[A-Za-z0-9 ._+,()\@~/-]+$}) ? ('path', 'the path of the throwaway folder has characters the hook commands cannot carry') : ('', '');
-  if (my $inst_sec = section('installer copies', 70, $icls, $iwhy)) {   # 70 checks: every check below, those of the sections inside it too
+  if (my $inst_sec = section('installer copies', 73, $icls, $iwhy)) {   # 73 checks: every check below, those of the sections inside it too
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
     my $wform = sub {   # Windows only: the path /x/y of Git Bash as a Windows program is given it, C:/x/y
       my ($p) = @_; my $w = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $x = qx(cygpath -m \Q$p\E); chomp $x; $x }; $w =~ s{\\}{/}g; return $w };
@@ -3782,18 +3782,59 @@ EOD
     my ($npo, $nprc) = $runi->("$pkn/install.sh", {}, '--settings', $nset, '--dest', "$ih/guard-noperl", '--root', $ir1);
     check('installer: with no /usr/bin/perl and no perl on PATH, install.sh stops before it copies anything, and says why', $nok && $nprc != 0 && !-e "$ih/guard-noperl" && ($slurp->($nset) // '') eq '{"theme":"dark"}' && $npo =~ /no perl to run the guard/, ($nok ? '' : 'install.sh has no perl=/usr/bin/perl line or no command -v perl; ') . "rc=$nprc $npo");
     # Windows without Git Bash (X3): Claude Code runs the hook commands in PowerShell there, where they fail, and a pre-tool hook that fails blocks its call,
-    # so install.sh refuses. A copy of install.sh that sees a Windows system name and no git.exe of Git for Windows stands for that system, with
-    # CLAUDE_CODE_GIT_BASH_PATH unset, naming a bash.exe that is not there, and naming a file that is no bash
-    my ($pkw, $wok) = $pkcopy->('inst-pkg-nogitbash', '"$(uname -s)"', '"MINGW64_NT-cg-selftest"', '/cmd/git.exe', '/cmd/cg-selftest-no-git.exe');
+    # so install.sh installs only when there is a Git Bash where Claude Code looks for one. A copy of install.sh that sees a Windows system name stands for
+    # that system, with the Git folders under Program Files moved into this test's folder (pf/ and pf86/). The PATH it gets holds the shapes of Git for
+    # Windows' own folders, neither with git.exe and bin/bash.exe one folder up (mingw64/bin has git.exe, usr/bin has bash.exe), a folder with git.exe
+    # and no bin/bash.exe one folder up, and this system's /usr/bin and /bin, for the tools
+    my ($pkw, $wok) = $pkcopy->('inst-pkg-nogitbash', '"$(uname -s)"', '"MINGW64_NT-cg-selftest"',
+      q{'C:/Program Files/Git/bin/bash.exe' 'C:/Program Files (x86)/Git/bin/bash.exe'}, "'$ih/pf/Git/bin/bash.exe' '$ih/pf86/Git/bin/bash.exe'");
+    my $xput = sub { for my $f (@_) { (my $d = $f) =~ s{/[^/]*$}{}; system('mkdir', '-p', $d); open(my $fh, '>', $f) or die "$f: $!"; close $fh } };   # empty files: only their being there counts
+    $xput->("$ih/gfw/mingw64/bin/git.exe", "$ih/gfw/usr/bin/bash.exe", "$ih/nobash/cmd/git.exe", "$ih/gbp/BASH.EXE");
+    my $xpath = "$ih/gfw/mingw64/bin:$ih/gfw/usr/bin:$ih/nobash/cmd:/usr/bin:/bin";
+    my @xgit = grep { -f "$_/git.exe" && -f s{/[^/]*$}{}r . '/bin/bash.exe' } split /:/, $xpath;   # the control: no folder of that PATH holds a Git Bash as install.sh looks for one
+    my $xwin = sub { $onwin ? ($wform->($_[0]) =~ s{/}{\\}gr) : $_[0] };   # a path as it is written for Windows programs
     my $xset = "$ih/settings-nogitbash.json"; open(my $xsh, '>', $xset) or die; print $xsh '{"theme":"dark"}'; close $xsh; my @xbad;
-    for my $gbp (undef, '/nonexistent/cg-selftest/bash.exe', '/usr/bin/env') {
-      my ($o, $rc) = $runi->("$pkw/install.sh", {defined $gbp ? (CLAUDE_CODE_GIT_BASH_PATH => $gbp) : ()}, '--settings', $xset, '--dest', "$ih/guard-nogitbash", '--root', $ir1);
-      push @xbad, (defined $gbp ? "CLAUDE_CODE_GIT_BASH_PATH=$gbp: " : '') . "rc=$rc $o" unless $rc != 0 && $o =~ /needs Git for Windows/ && $o =~ /PowerShell/ && $o =~ /Nothing was copied/ }
-    check('installer: on Windows without Git Bash (no git.exe of Git for Windows, and no CLAUDE_CODE_GIT_BASH_PATH naming a bash that is there) install.sh refuses, says why, and copies and changes nothing', $wok && !@xbad && !-e "$ih/guard-nogitbash" && ($slurp->($xset) // '') eq '{"theme":"dark"}', ($wok ? '' : 'install.sh has no "$(uname -s)" or no /cmd/git.exe; ') . join(' | ', @xbad));
+    for my $gbp (undef, '/nonexistent/cg-selftest/bash.exe', '/usr/bin/env', 'gbp/BASH.EXE') {   # unset, a bash.exe that is not there, a file that is no bash, and a path to a bash that is there, not absolute
+      my $xcwd = Cwd::getcwd(); chdir $ih or die "$ih: $!";   # the relative path from the folder install.sh runs in
+      my ($o, $rc) = $runi->("$pkw/install.sh", {PATH => $xpath, defined $gbp ? (CLAUDE_CODE_GIT_BASH_PATH => $gbp) : ()}, '--settings', $xset, '--dest', "$ih/guard-nogitbash", '--root', $ir1);
+      chdir $xcwd or die "$xcwd: $!";
+      push @xbad, (defined $gbp ? "CLAUDE_CODE_GIT_BASH_PATH=$gbp: " : '') . "rc=$rc $o" unless $rc != 0 && $o =~ /needs Git for Windows/ && $o =~ /PowerShell/ && $o =~ /Nothing was copied/ && $o !~ /Git Bash: / }
+    check('installer: on Windows with no Git Bash where Claude Code looks for one (no CLAUDE_CODE_GIT_BASH_PATH that is an absolute path to a bash that is there, no bash.exe one folder above a git.exe on the PATH, none in the Git folders under Program Files) install.sh refuses, says why, and copies and changes nothing', $wok && !@xgit && !@xbad && !-e "$ih/guard-nogitbash" && ($slurp->($xset) // '') eq '{"theme":"dark"}', ($wok ? '' : 'install.sh has no "$(uname -s)" or no Git folders under Program Files; ') . (@xgit ? "the test PATH holds a Git Bash: @xgit; " : '') . join(' | ', @xbad));
+    # ... and goes on, naming the Git Bash it found, when there is one where Claude Code looks, taken in this order: CLAUDE_CODE_GIT_BASH_PATH naming a
+    # bash that is there (BASH.EXE in capitals too), bin/bash.exe one folder above a git.exe in a folder on the PATH, C:\Program Files\Git\bin\bash.exe,
+    # C:\Program Files (x86)\Git\bin\bash.exe. The tries add one place at a time from the last, so each is shown taken, and taken before those after it;
+    # one has CLAUDE_CODE_GIT_BASH_PATH naming a file that is not there, which Claude Code ignores. Each names a settings file in a folder that is not
+    # there, so install.sh stops right after the Git Bash check and copies nothing
+    $xput->("$ih/winpath/Git/cmd/git.exe", "$ih/winpath/Git/bin/bash.exe");
+    my $xmiss = "$ih/no-such-folder-x3/settings.json"; my @xmiss;
+    my $xg = ($onwin ? $wform->("$ih/winpath/Git") : "$ih/winpath/Git") . '/bin/bash.exe';   # as install.sh names it: in its Windows form on Windows
+    for my $c ([{CLAUDE_CODE_GIT_BASH_PATH => '/nonexistent/cg-selftest/bash.exe', PATH => $xpath}, "$ih/pf86/Git/bin/bash.exe", "$ih/pf86/Git/bin/bash.exe"],
+               [{PATH => $xpath}, "$ih/pf/Git/bin/bash.exe", "$ih/pf/Git/bin/bash.exe"], [{PATH => "$ih/winpath/Git/cmd:$xpath"}, $xg],
+               [{CLAUDE_CODE_GIT_BASH_PATH => $xwin->("$ih/gbp/BASH.EXE"), PATH => "$ih/winpath/Git/cmd:$xpath"}, $xwin->("$ih/gbp/BASH.EXE")]) {
+      my ($env, $want, $make) = @$c; $xput->($make) if defined $make;
+      my ($o, $rc) = $runi->("$pkw/install.sh", $env, '--settings', $xmiss, '--dest', "$ih/guard-gitbash", '--root', $ir1);
+      push @xmiss, "want $want: rc=$rc $o" unless $o !~ /needs Git for Windows/ && index($o, "Git Bash: $want (") >= 0 }
+    check('installer: ... and goes on, naming the Git Bash it found, when there is one where Claude Code looks, in this order: CLAUDE_CODE_GIT_BASH_PATH naming a bash that is there (BASH.EXE in capitals too), bin/bash.exe one folder above a git.exe on the PATH, C:\Program Files\Git\bin\bash.exe, C:\Program Files (x86)\Git\bin\bash.exe, the last also when CLAUDE_CODE_GIT_BASH_PATH names a file that is not there', $wok && !@xmiss && !-e "$ih/guard-gitbash" && !-e "$ih/no-such-folder-x3", join(' | ', @xmiss));
     if (my $sec = section('installer, Windows: an install with CLAUDE_CODE_GIT_BASH_PATH naming a bash.exe that is there', 1, 'windows-only', $onwin ? '' : 'Claude Code reads CLAUDE_CODE_GIT_BASH_PATH on Windows only')) {   # the way out the refusal names: CLAUDE_CODE_GIT_BASH_PATH naming this Git Bash's bash.exe
       my $gbx = $wform->('/usr/bin/bash.exe') =~ s{/}{\\}gr;
       my ($go2, $grc2) = $runi->("$pkw/install.sh", {CLAUDE_CODE_GIT_BASH_PATH => $gbx}, '--settings', $xset, '--dest', "$ih/guard-gitbashpath", '--root', $ir1);
       check('installer, Windows: ... and installs when CLAUDE_CODE_GIT_BASH_PATH names a bash.exe that is there', $wok && $grc2 == 0 && -e "$ih/guard-gitbashpath/code-guard.pl" && $cmdsof->($xset) == $ncmd, "CLAUDE_CODE_GIT_BASH_PATH=$gbx rc=$grc2 $go2");
+      $sec->done;
+    }
+    if (my $sec = section('installer, Windows: the Git for Windows this test runs in, found through the PATH as Claude Code finds it', 2, 'windows-only', $onwin ? '' : 'Git for Windows is there on Windows only')) {
+      # install.sh with the Git folders under Program Files moved away, in the Git Bash this test runs in: its cmd folder on the PATH, as Git Bash shows it
+      # (/cmd: where the Git for Windows installer puts it on the Windows PATH, as for a Git installed for one user under AppData), is found, and
+      # bin\bash.exe one folder above it is named. With only Git Bash's own folders on the PATH (the bin folder of its MSYSTEM prefix that holds git.exe,
+      # /mingw64/bin in Git for Windows 2.52, then /usr/bin and /bin), as for a portable Git that is not on the PATH, install.sh refuses: Claude Code
+      # does not find that Git Bash, though install.sh runs in it
+      my ($pkq, $qok) = $pkcopy->('inst-pkg-gitpath', q{'C:/Program Files/Git/bin/bash.exe' 'C:/Program Files (x86)/Git/bin/bash.exe'}, "'$ih/pf-none/bash.exe' '$ih/pf86-none/bash.exe'");
+      my $qwant = ($wform->('/cmd') =~ s{/[^/]*/?$}{}r) . '/bin/bash.exe';
+      my ($qo, $qrc) = $runi->("$pkq/install.sh", {PATH => '/cmd:/usr/bin:/bin'}, '--settings', "$ih/no-such-folder-x3w/settings.json", '--dest', "$ih/guard-gitpath", '--root', $ir1);
+      check('installer, Windows: the cmd folder of this Git for Windows on the PATH (/cmd, as Git Bash shows it) is found as Claude Code finds it, and install.sh names bin\bash.exe one folder above it', $qok && -f '/cmd/git.exe' && index($qo, "Git Bash: $qwant (") >= 0 && !-e "$ih/guard-gitpath", "want $qwant: rc=$qrc $qo");
+      my @qpre = grep { defined && length } ($ENV{MSYSTEM_PREFIX}, '/mingw64', '/ucrt64', '/clang64', '/clangarm64');
+      my ($qown) = grep { -f "$_/git.exe" } map { "$_/bin" } @qpre; $qown //= '/mingw64/bin';
+      my ($q2o, $q2rc) = $runi->("$pkq/install.sh", {PATH => "$qown:/usr/bin:/bin"}, '--settings', "$ih/no-such-folder-x3w/settings.json", '--dest', "$ih/guard-gitpath2", '--root', $ir1);
+      check('installer, Windows: ... and with only Git Bash\'s own folders on the PATH (the bin folder of its MSYSTEM prefix that holds git.exe, /usr/bin, /bin), as for a portable Git that is not on the PATH, install.sh refuses and copies nothing', $qok && -f "$qown/git.exe" && $q2rc != 0 && $q2o =~ /needs Git for Windows/ && !-e "$ih/guard-gitpath2", "git.exe in $qown: " . (-f "$qown/git.exe" ? 'yes' : 'no') . ' (looked in ' . join(', ', map { "$_/bin" } @qpre) . '); guard folder made: ' . (-e "$ih/guard-gitpath2" ? 'yes' : 'no') . "; rc=$q2rc $q2o");
       $sec->done;
     }
     # Windows (W8): under Git Bash, install.sh gives Python (a Windows program there) the guard folder and the root as C:/x. The hook commands then hold

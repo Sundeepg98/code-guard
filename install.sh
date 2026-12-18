@@ -18,11 +18,32 @@ here="$(cd "$(dirname "$0")" && pwd)"
 win=""; sys=linux; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) win=1; sys=windows ;; Darwin) sys=darwin ;; esac
 # Claude Code on Windows runs the hook commands in Git Bash, the bash of Git for Windows, and in PowerShell when it finds none. There these
 # commands fail, and a pre-tool hook that fails blocks its call: every tool call the guard gates would be blocked. So on Windows install only
-# from Git Bash (Git for Windows keeps its git.exe in /cmd there), or with CLAUDE_CODE_GIT_BASH_PATH naming the bash.exe Claude Code is to use
-if [ -n "$win" ] && [ ! -f /cmd/git.exe ]; then
-  gb="${CLAUDE_CODE_GIT_BASH_PATH:-}"; gbn="${gb//\\//}"
-  case "${gbn##*/}" in bash.exe|sh.exe|bash|sh) [ -f "$(cygpath -u "$gb")" ] || gb="" ;; *) gb="" ;; esac
-  [ -n "$gb" ] || { echo "code-guard needs Git for Windows on Windows: Claude Code runs the hook commands in its Git Bash, and without it in PowerShell, where they fail, and a pre-tool hook that fails blocks its call, so every tool call the guard gates would be blocked. Install Git for Windows and run install.sh from Git Bash (or set CLAUDE_CODE_GIT_BASH_PATH to the bash.exe Claude Code is to use). Nothing was copied and no settings file was changed." >&2; exit 1; }
+# when there is a Git Bash where Claude Code looks for one: CLAUDE_CODE_GIT_BASH_PATH first, when it is an absolute path to a file named bash.exe,
+# sh.exe, bash or sh that is there (Claude Code ignores it otherwise and looks on); then bin\bash.exe one folder above a git.exe in a folder on
+# the PATH (the Git for Windows installer puts its cmd folder there, and Git Bash shows that folder as /cmd); then C:\Program Files\Git\bin\bash.exe
+# and C:\Program Files (x86)\Git\bin\bash.exe. Each is tried in its Windows form, as Claude Code reads it: in Git Bash /bin is Git's usr\bin
+if [ -n "$win" ]; then
+  wform() { cygpath -m "$1" 2>/dev/null || printf '%s\n' "$1"; }
+  gbash=""; gb="${CLAUDE_CODE_GIT_BASH_PATH:-}"; gbn="${gb//\\//}"
+  case "$gbn" in
+    [A-Za-z]:/*|/*) case "$(printf '%s' "${gbn##*/}" | tr A-Z a-z)" in bash.exe|sh.exe|bash|sh) if [ -f "$(wform "$gbn")" ]; then gbash="$gb"; fi ;; esac ;;
+  esac
+  if [ -z "$gbash" ]; then
+    IFS=: read -r -a pdirs <<< "$PATH"
+    for d in ${pdirs[@]+"${pdirs[@]}"}; do
+      case "$d" in /*) ;; *) continue ;; esac   # a folder named from where install.sh runs is not one Claude Code looks in
+      [ -f "$d/git.exe" ] || continue
+      wd="$(wform "$d")"; wd="${wd%/}"
+      if [ -f "${wd%/*}/bin/bash.exe" ]; then gbash="${wd%/*}/bin/bash.exe"; break; fi
+    done
+  fi
+  if [ -z "$gbash" ]; then
+    for w in 'C:/Program Files/Git/bin/bash.exe' 'C:/Program Files (x86)/Git/bin/bash.exe'; do
+      if [ -f "$w" ]; then gbash="$w"; break; fi
+    done
+  fi
+  [ -n "$gbash" ] || { echo "code-guard needs Git for Windows on Windows: Claude Code runs the hook commands in its Git Bash, and without it in PowerShell, where they fail, and a pre-tool hook that fails blocks its call, so every tool call the guard gates would be blocked. There is no Git Bash where Claude Code looks for one: CLAUDE_CODE_GIT_BASH_PATH (an absolute path to bash.exe), bin\\bash.exe one folder above a git.exe on the PATH, C:\\Program Files\\Git and C:\\Program Files (x86)\\Git. Install Git for Windows (its installer puts git on the PATH), or set CLAUDE_CODE_GIT_BASH_PATH to the full path of its bash.exe. Nothing was copied and no settings file was changed." >&2; exit 1; }
+  echo "Git Bash: $gbash (where Claude Code looks for it; it runs the hook commands in it)"
 fi
 home="$HOME"; if [ -n "$win" ] && [ -n "${USERPROFILE:-}" ]; then home="$(cygpath -u "$USERPROFILE")"; fi
 # CLAUDE_CONFIG_DIR, when it is set, is the folder Claude Code reads its settings from instead of ~/.claude: the hooks go into its settings.json

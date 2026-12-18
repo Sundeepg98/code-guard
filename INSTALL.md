@@ -32,7 +32,10 @@ the PreSkillShellCommand group of the snippet needs 2.1.332: on an older version
 2.1.331 opens each session with a warning dialog about the unknown event). To keep an older version from starting, set the
 managed setting `requiredMinimumVersion` to "2.1.332". On Windows, Git for
 Windows: Claude Code runs the hook commands in its Git Bash, and without it in PowerShell, where they fail and block every call they gate,
-so install.sh refuses to install from anywhere but Git Bash (or with CLAUDE_CODE_GIT_BASH_PATH naming the bash.exe Claude Code is to use).
+so install.sh installs only when there is a Git Bash where Claude Code looks for one, and names it: CLAUDE_CODE_GIT_BASH_PATH (an
+absolute path to bash.exe), bin\bash.exe one folder above a git.exe in a folder on the PATH (the Git for Windows installer puts its cmd
+folder there; install.sh reads the PATH it runs with), C:\Program Files\Git or C:\Program Files (x86)\Git. The Git Bash install.sh runs in
+counts only when it is in one of those places. It looks only when it runs: see "If the guard breaks" for a Git moved or removed later.
 The hooks run perl without PERL5LIB, PERLLIB, PERL5OPT, PERL_UNICODE and PERLIO: when the environment Claude Code starts
 a hook with sets any of them, the launcher runs itself again without them.
 A lone surrogate escape (one that is not half of a pair) in the hook input is read as U+FFFD instead of stopping the hook.
@@ -914,9 +917,10 @@ to leave a session that is already running.
   and they fail (derived from that; not run live here). The hooks
   that run before a call (PreToolUse and PreSkillShellCommand) are set to block when they fail, so every gated call is blocked
   in every session, not only under the root: the fallback's check of the root is part of the command and never gets to run.
-  uninstall.sh and the one line in "Turn it off" need bash too. Put Git for Windows
-  back, or set `CLAUDE_CODE_GIT_BASH_PATH` to its `bash.exe`, and start a new session; or take the hook groups whose command
-  runs `code-guard.pl` out of the settings file by hand.
+  install.sh looks for a Git Bash only when it runs. uninstall.sh needs bash too; the PowerShell and Command Prompt lines in
+  "Turn it off" do not. Put Git for Windows back, or set `CLAUDE_CODE_GIT_BASH_PATH` to its `bash.exe`, and start a new
+  session; or remove the hooks from a terminal with the PowerShell line under "Turn it off", or take the hook groups whose
+  command runs `code-guard.pl` out of the settings file by hand.
 - **A hook takes longer than 30 s:** the call is blocked (onFailure).
 
 To see what happened: `perl ~/.claude/code-guard/selftest.pl` (from a terminal) and the end of
