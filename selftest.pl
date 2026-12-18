@@ -1855,6 +1855,28 @@ EOD
     check('relaunch: a run whose summary is over 4 MB is not read whole, so it is not taken for unfinished work (no hint)', $rc == 0 && !denied($o), $o);
   }
 
+  # 5.2c remote isolation (F39): a Workflow launch whose script asks for remote isolation is refused whatever the spelling, the script read as text: an isolation key, bare, quoted or bracketed, set or assigned to a "remote" string, or an isolation key with a "remote" string elsewhere in the script (a constant); a script that has the words only in other text launches
+  {
+    my @remote = (
+      ['the spelling refused before', q{return await agent("x", {isolation: 'remote'})}],
+      ['a double-quoted key', q{return await agent("x", { "isolation": "remote" })}],
+      ['a single-quoted key', q{return await agent("x", { 'isolation': 'remote' })}],
+      ['a computed key', q{return await agent("x", { ['isolation']: 'remote' })}],
+      ['an assignment', q{const o = {}; o.isolation = 'remote'; return await agent("x", o)}],
+      ['a bracket assignment of a template string', "const o = {}; o['isolation'] = \x60remote\x60; return await agent(\"x\", o)"],
+      ['a constant', q{const R = "remote"; return await agent("x", {isolation: R})}],
+      ['a line break before the value', qq{return await agent("x", {isolation:\n  'remote'})}],
+      ['tool_input isolation', 'return 1', {isolation => 'remote'}],
+    );
+    my @free = (['the words in a prompt', q{return await agent("check the git remote, then the test isolation")}], ['worktree isolation and a prompt that names the remote', q{return await agent("push it to the remote", {isolation: 'worktree'})}]);
+    my (@ibad, $k);
+    for my $c (@remote) { ($o, $rc) = $wf->('wf-iso', 'wf-iso-r' . ++$k, script => $c->[1], ($c->[2] ? (ti => $c->[2]) : ())); push @ibad, "$c->[0]: " . (denied($o) ? $reason->($o) : 'allowed') unless denied($o) && $reason->($o) =~ /remote isolation runs workflow agents in the cloud/ }
+    my $af = "$state/workflows/active.json"; my $saved = -e $af ? do { open(my $ah, '<', $af) or die "$af: $!"; local $/; my $x = <$ah>; close $ah; $x } : undef;   # the runs listed so far stay out of the free launches, and come back after them
+    for my $c (@free) { unlink $af; ($o, $rc) = $wf->('wf-iso', 'wf-iso-f' . ++$k, script => $c->[1]); push @ibad, "$c->[0]: " . $reason->($o) unless $rc == 0 && !denied($o) }
+    if (defined $saved) { open(my $ah, '>', $af) or die "$af: $!"; print $ah $saved; close $ah } else { unlink $af }
+    check('remote isolation (F39): a Workflow launch whose script sets an isolation key to "remote" in any spelling (a quoted or computed key, an assignment, a template string, a line break) or takes it from a constant, or whose tool_input asks for it, is refused for remote isolation; a script with the words only in other text, or with worktree isolation, launches', !@ibad, join(' | ', @ibad));
+  }
+
   # 5.2 a git clone of a repo that is already cloned is a hint, once per repo per session; a clone from a local path is untouched
   {
     for my $r ('clone-hint-a', 'clone-hint-b') { system('mkdir', '-p', "$root/repos/github.com/example-org/$r") == 0 or die }

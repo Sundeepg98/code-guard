@@ -19,7 +19,7 @@ External calls (rule set 1). It assumes your clones of GitHub repos sit at `ROOT
 Workflows (rule set 2).
 
 6. **One at a time.** A second `Workflow` launch is refused while one runs. A launch holds the slot from the moment it is asked for; one that never starts (its permission dialog declined or cancelled, for which Claude Code sends no event) holds it until that session's next message or stop, or for 3 minutes.
-7. **Stopping.** `TaskStop` of a running workflow is allowed only when your latest message asks to stop it (stop, kill, cancel, abort, terminate, halt, in any sense and not negated: "stop saying sorry" counts, "end the workflow" does not), or is a plain "go" right after Claude's stop line. `resumeFromRunId` and launches with remote isolation are always refused.
+7. **Stopping.** `TaskStop` of a running workflow is allowed only when your latest message asks to stop it (stop, kill, cancel, abort, terminate, halt, in any sense and not negated: "stop saying sorry" counts, "end the workflow" does not), or is a plain "go" right after Claude's stop line. `resumeFromRunId` and launches with remote isolation are always refused (a Workflow script is read as text, so a value it builds is not seen).
 8. **Relaunch hint.** Launching the same script and args as an earlier run that stopped with finished agents is refused once, naming the unfinished items; from the third launch in a session within 12 hours a note reminds that a workflow must be warranted.
 
 The guard's own safety.

@@ -1180,6 +1180,15 @@ sub relaunch_hint {   # the identical relaunch of an earlier run that stopped wi
   return {deny => "this is the same script and args as run $h->{runId}, which stopped with $ji->{finished} of $ji->{started} agents finished (journal $h->{journal}). Relaunching it would redo finished work. Launch a new run whose args cover only the unfinished items: "
     . first40($ji->{unfinished}) . ". This is a hint, shown once for this earlier run in this session, so launching the same script and args again sends it.", why => 'identical-relaunch hint'};
 }
+sub wf_remote {   # 1 when a Workflow launch may ask for remote isolation (F39): tool_input isolation "remote", or a script whose text sets an isolation key (bare, quoted or bracketed, after : or =) to a "remote" string, or holds such a key and a "remote" string anywhere else (a value taken from a constant). The script is read as text, not run, so a value it builds is not seen; one that has the words only in other text (a prompt) stays free
+  my ($ti, $txt) = @_;
+  return 1 if defined $ti->{isolation} && !ref $ti->{isolation} && lc($ti->{isolation}) eq 'remote';
+  $txt = '' unless defined $txt && !ref $txt;
+  my $key = qr/\bisolation['"\x60]?\s*\]?\s*[:=]/i;
+  return 1 if $txt =~ /$key\s*['"\x60]\s*remote\s*['"\x60]/i;
+  return 1 if $txt =~ $key && $txt =~ /(['"\x60])\s*remote\s*\1/i;
+  return 0;
+}
 sub workflow_pre {
   my $in = shift; my $ti = tin($in);
   if (defined $ti->{resumeFromRunId} && length $ti->{resumeFromRunId}) {
@@ -1189,8 +1198,8 @@ sub workflow_pre {
     return {deny => "resumeFromRunId is not allowed; continue a stopped workflow by relaunching only its unfinished items. Run $rid: $list Start a new run (no resumeFromRunId) whose script or args cover only the unfinished items, and reuse the finished results from the journal.", why => 'resume'};
   }
   my $txt = wf_script_text($ti);
-  return {deny => 'remote isolation runs workflow agents in the cloud, outside the local hooks that enforce the external-call and workflow rules. Launch it without isolation "remote".', why => 'workflow-remote'}
-    if ($ti->{isolation} // '') eq 'remote' || $txt =~ /isolation\s*:\s*['"\x60]remote['"\x60]/;
+  return {deny => 'remote isolation runs workflow agents in the cloud, outside the local hooks that enforce the external-call and workflow rules. Launch it without isolation "remote" (code-guard reads the script as text: an isolation key set to "remote" in any spelling, or an isolation key with a "remote" string elsewhere in the script, counts).', why => 'workflow-remote'}
+    if wf_remote($ti, $txt);
   my $sig = wf_sig($ti);
   my ($res) = with_lock(wfd() . '/.lock', sub {
     my $st = wf_state(wfd() . '/active.json');

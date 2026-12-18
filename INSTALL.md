@@ -177,7 +177,9 @@ why (see "If the guard breaks").
   agents and the unfinished items; the message ends: "This is a hint, shown once for this earlier run in
   this session, so launching the same script and args again sends it." The same launch again goes through.
   A run that started 12 hours ago or more doesn't count, and neither does a run whose own summary says it completed, however large the summary is. `resumeFromRunId` is always denied, and so are a
-  second workflow while one runs and a launch with isolation "remote"; those are not hints. From the third launch
+  second workflow while one runs and a launch with isolation "remote" (the script is read as text: an isolation key, bare, quoted or
+  bracketed, set or assigned to a "remote" string, or such a key with a "remote" string elsewhere in the script; a value the
+  script builds is not seen); those are not hints. From the third launch
   in a session within 12 hours the launch note says which number it is (`wf-many`).
 
 Two decisions stay yours, through your own messages:
