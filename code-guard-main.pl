@@ -2033,6 +2033,7 @@ sub cfg_git_name {   # ('git') or ('gh') when a program name runs git or gh (G12
   return ();
 }
 my $CFG_SPAWN_CODE = qr/\b(?:system|exec[lvpe]*|spawn\w*|popen\w*|Popen|check_output|check_call|run|call|getoutput|getstatusoutput|execSync|execFile\w*|execa\w*|shell_exec|passthru|proc_open)\s*[\(\[{"']|\b(?:subprocess|child_process|Open3|ProcessBuilder|getRuntime|Command|spawn|popen|qx|system)\b|%x\s*[\[{(|]|\x60|\|\s*getline|\|&/;   # inline code that can start a program (G12-2)
+my %CFG_GH_CMD = map { $_ => 1 } qw(agent-task alias api attestation auth browse cache codespace cs completion config copilot extension extensions ext gist gpg-key help issue label org pr preview project release repo ruleset rs run search secret ssh-key status variable workflow accessibility a11y version);   # gh's own commands: another first word is an alias (gh co) or an extension (G12-5)
 my %CFG_GIT_DASHED = map { $_ => 1 } qw(checkout switch restore reset stash merge rebase pull cherry-pick revert am apply clean read-tree worktree rm mv sparse-checkout submodule bisect checkout-index);   # git-NAME in code: the builtins that rewrite the working tree (git-core and the like are folder names)
 sub cfg_git_in_code {   # [the options before the subcommand, the subcommand] for each git command inline code may start (G12-2): the word git in any spelling followed by a subcommand, as a quoted list (['git', 'checkout']) or a command string, in code that can start a program
   my $code = shift // ''; return () unless $code =~ /git/i && $code =~ $CFG_SPAWN_CODE;
@@ -2249,7 +2250,7 @@ sub cfg_git_q {   # (exit code, output) of one question to git, asked in $dir wi
 sub cfg_git_tree {   # [why, what, 'change'] for the protected files a git command (or gh pr checkout, gh pr merge -d, gh repo sync) would rewrite in a working tree
   my ($a, $cur, $unk, $env, $vars, $depth, $c, $gh, $xa) = @_;
   return () if $REPLAY;
-  return () if $gh && !grep { /^(?:checkout|merge|sync)\z/ } @$a;   # other gh commands leave the clone's files alone
+  if ($gh) { my ($c0) = grep { !/^-/ } @$a; return () if $CFG_GH_CMD{$c0 // 'help'} && !grep { /^(?:checkout|merge|sync)\z/ } @$a }   # other gh commands leave the clone's files alone; an alias or an extension is read below
   if (!$gh && !$xa) { my ($s0, $r0) = cfg_git_split($a); if (defined $s0 && $CFG_GIT_KEEP{$s0}) { $CFG_GDIRTY = 1 unless cfg_git_pure($s0, $r0); return () } }   # a subcommand that rewrites no file (commit, add, push): only whether it moves refs or the index counts, so its words are not resolved
   my $one = sub { my @v = uniq(map { cfg_expand($_) } cfg_subst($_[0] // '', $vars, $cur)); return (@v == 1 && $v[0] !~ /[\$\x60]/) ? $v[0] : undef };   # a word's one known value
   my @w = map { $one->($_) } @$a; my $odd = (grep { !defined } @w) ? 1 : 0; @w = map { $_ // "\x00" } @w;
@@ -2258,9 +2259,12 @@ sub cfg_git_tree {   # [why, what, 'change'] for the protected files a git comma
   if ($gh) {
     my (@p, @f); my @x = @w;
     while (@x) { my $y = shift @x; if ($y =~ /^(?:-[RsbtF]|--(?:repo|source|branch|subject|body|body-file|author-email|match-head-commit))\z/) { shift @x; next } if ($y =~ /^-/) { push @f, $y; next } push @p, $y }
-    return () unless @p >= 2 && (($p[0] eq 'pr' && $p[1] eq 'checkout') || ($p[0] eq 'repo' && $p[1] eq 'sync' && @p == 2)
-      || ($p[0] eq 'pr' && $p[1] eq 'merge' && grep { /^(?:-[a-zA-Z]*d[a-zA-Z]*|--delete-branch(?:=true)?)\z/ } @f));   # gh pr merge -d switches the clone to the default branch
-    ($sub, $rest, $g) = ("gh $p[0] $p[1]", [], {C => [], c => [], ps => []});
+    if (@p && !$CFG_GH_CMD{$p[0]}) { ($sub, $rest, $g) = ($p[0] eq "\x00" ? 'gh' : "gh $p[0]", [], {C => [], c => [], ps => []}) }   # an alias (gh co is pr checkout) or an extension: what it runs can't be told beforehand (G12-5)
+    else {
+      return () unless @p >= 2 && (($p[0] eq 'pr' && $p[1] eq 'checkout') || ($p[0] eq 'repo' && $p[1] eq 'sync' && @p == 2)
+        || ($p[0] eq 'pr' && $p[1] eq 'merge' && grep { /^(?:-[a-zA-Z]*d[a-zA-Z]*|--delete-branch(?:=true)?)\z/ } @f));   # gh pr merge -d switches the clone to the default branch
+      ($sub, $rest, $g) = ("gh $p[0] $p[1]", [], {C => [], c => [], ps => []});
+    }
   } else { ($sub, $rest, $g) = cfg_git_split(\@w) }
   ($sub, $rest) = ("\x00", []) if $xa && !$gh && !(defined $sub && length $sub);   # xargs supplies the subcommand
   return () unless defined $sub && length $sub;

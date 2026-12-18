@@ -390,9 +390,10 @@ Bash and Monitor commands get three checks:
    `--setting-sources` without user, `--settings` that sets disableAllHooks,
    CLAUDE_CONFIG_DIR); a git command that rewrites the working tree (checkout, switch, restore, reset
    --hard, stash, merge, rebase, cherry-pick, revert, am, apply, clean, read-tree -u, worktree add, rm;
-   also gh pr checkout; git or gh in any letter case or with .exe, and git-NAME, which runs as git NAME;
-   git run by env -C, env -S or find -exec, or started from inline code such as python3 -c or node -e,
-   whose words count as words the line can't resolve) where it would change a protected file. Before the command runs, code-guard asks
+   also gh pr checkout, and a gh alias or extension, whose changes can't be told beforehand; git or gh
+   in any letter case or with .exe, and git-NAME, which runs as git NAME; git run by env -C, env -S or
+   find -exec, or started from inline code such as python3 -c or node -e, whose words count as words
+   the line can't resolve) where it would change a protected file. Before the command runs, code-guard asks
    git in that repository which files differ between HEAD and the commit the command goes to, what a
    stash, patch or picked commit carries, and what a clean or an rm removes. What a pull, a rebase -i,
    an alias or git-NAME program it does not know, a word the line can't resolve, or a rewrite that
