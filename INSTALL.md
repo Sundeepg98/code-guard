@@ -927,8 +927,7 @@ to leave a session that is already running.
 - **The launcher is missing or unreadable, or the perl the hook commands name isn't executable:** each hook
   command falls back to a built-in check. Inside ~/Code every gated tool is denied, including
   Bash, Write and Edit (and a skill's shell commands, with both forms of the answer), with a message that
-  says the launcher is missing or unreadable, whichever of the two it is (when the perl is the one missing,
-  the message still names the launcher). A session's
+  names what is missing: the launcher (missing or unreadable), or, when the launcher is there, the perl. A session's
   folder is inside when its path is ~/Code or under it, or else when on disk it is that folder or one under it (reached through a symbolic
   link, a junction or a subst drive), as the launcher compares it; a link on the way that does not resolve counts as inside. Outside ~/Code nothing
   is blocked, and UserPromptSubmit, Stop and SubagentStop never block. So recover from a

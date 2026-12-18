@@ -3703,7 +3703,7 @@ EOD
   my ($icls, $iwhy) = (!-f $ib || !-f $mg || !-f $sn) ? ('package', "no install.sh, merge-settings.py or settings.snippet.json in $dir")
     : (!-x '/bin/bash' || !@py) ? ('tools', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)')
     : ($tform !~ m{^/[A-Za-z0-9 ._+,()\@~/-]+$}) ? ('path', 'the path of the throwaway folder has characters the hook commands cannot carry') : ('', '');
-  if (my $inst_sec = section('installer copies', 89, $icls, $iwhy)) {   # 89 checks: every check below, those of the sections inside it too
+  if (my $inst_sec = section('installer copies', 90, $icls, $iwhy)) {   # 90 checks: every check below, those of the sections inside it too
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
     my $wform = sub {   # Windows only: the path /x/y of Git Bash as a Windows program is given it, C:/x/y
       my ($p) = @_; my $w = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $x = qx(cygpath -m \Q$p\E); chomp $x; $x }; $w =~ s{\\}{/}g; return $w };
@@ -4003,6 +4003,17 @@ EOD
     # blocked when CLAUDE_PROJECT_DIR is under the root as the commands spell it (closed there, not open), and still not elsewhere
     { my ($o, $rc) = $brun->($wp, '', 'D:/cg-selftest/Root/sub', '/bin/bash', "$ih/no-tools"); my ($o2, $rc2) = $brun->($wp, '', 'C:/elsewhere', '/bin/bash', "$ih/no-tools");
       check('fallback: with no tr, sed or cat on PATH, a call is still blocked when CLAUDE_PROJECT_DIR is under the root as the commands spell it, and still not elsewhere', $wrc == 0 && $wp ne '' && $rc == 0 && $o =~ /"permissionDecision":"deny"/ && $rc2 == 0 && $o2 !~ /permissionDecision/, "under the root: rc=$rc $o | elsewhere: rc=$rc2 $o2") }
+    # GX1-2: the answer names what is missing: the launcher, or else, when the launcher is there, the perl the commands run it with (a Homebrew or
+    # Strawberry perl moved or taken away later). Rendered with a perl that is not there, for a guard folder that holds a launcher and for one that holds none
+    my $g12 = "$ih/gx12-guard"; mkdir $g12; { open(my $fh, '>', "$g12/code-guard.pl") or die "$g12/code-guard.pl: $!"; print $fh "1;\n"; close $fh }
+    my @g12;
+    for my $g12d ($g12, $rd) {
+      my ($o, $rc) = $rcmd->($sn, $g12d, '--root', $gr, '--perl', '/nonexistent/cg-selftest/perl');
+      my $c = do { my $d = eval { $J->decode($o) }; eval { $d->{hooks}{PreToolUse}[0]{hooks}[0]{command} } // '' };
+      my ($bo, $brc) = $c ne '' ? $brun->($c, $hin->($gwp->("$gr/in")), undef, $onwin ? '/bin/bash' : '/bin/sh') : ('no command rendered: ' . substr($o, 0, 200), -1);
+      push @g12, [$bo, $rc == 0 && $c ne '' && $brc == 0 && $bo =~ /"permissionDecision":"deny"/ ? 1 : 0];
+    }
+    check('fallback: the answer names what is missing: the perl the commands name when the launcher is there (GX1-2), and the launcher when it is not', $g12[0][1] && $g12[0][0] =~ m{the perl it runs, /nonexistent/cg-selftest/perl, is missing or not executable} && $g12[0][0] !~ /launcher/ && $g12[1][1] && $g12[1][0] =~ /its launcher \S*code-guard\.pl is missing or unreadable/ && $g12[1][0] !~ /the perl it runs/, "launcher there: $g12[0][0] | no launcher: $g12[1][0]");
     # the example of a Windows profile with a space in its name, rendered from Windows paths on every system: G='/c/Users/First Last/...' and
     # --root 'C:/Users/First Last/Code'; with the launcher missing, the check blocks a call in that root, in each of its spellings, and not beside it
     my ($pfo, $pfrc) = $rcmd->($sn, 'C:/Users/First Last/.claude/code-guard', '--root', 'C:/Users/First Last/Code');
