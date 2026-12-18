@@ -2757,9 +2757,9 @@ sub cfg_stdin_exec {   # 1 when the command takes its program, or the commands i
 my %CFG_WRAP = (   # programs that run another program as their last argument: [options that take a value, leading words to drop after the options]
   nohup => [undef, 0], time => [undef, 0], command => [undef, 0], builtin => [undef, 0], setsid => [undef, 0], exec => [qr/^-a$/, 0],
   nice => [qr/^-n$/, 0], timeout => [qr/^(?:-[ks]|--kill-after|--signal)$/, 1], gtimeout => [qr/^(?:-[ks]|--kill-after|--signal)$/, 1],
-  caffeinate => [qr/^-[tw]$/, 0], stdbuf => [qr/^-[ioe]$/, 0], taskpolicy => [qr/^-[cdgp]$/, 0], arch => [qr/^-[ed]$/, 0],
+  caffeinate => [qr/^-[tw]$/, 0], stdbuf => [qr/^-[ioe]$/, 0], taskpolicy => [qr/^-[cdglpt]$/, 0], arch => [qr/^-[ed]$/, 0],
   xcrun => [qr/^-{1,2}(?:sdk|toolchain|log)$/, 0], 'sandbox-exec' => [qr/^-[fpnD]$/, 0], watch => [qr/^-n$/, 0],
-  script => [qr/^-[Ft]$/, 1], xargs => [qr/^-[IJLnPsdEa]$/, 0], sudo => [qr/^-[ugCDhprtUT]$/, 0], doas => [qr/^-[uC]$/, 0], ionice => [qr/^-[cnp]$/, 0],
+  script => [qr/^-[Ft]$/, 1], xargs => [qr/^-[IJLnPsdEa]$/, 0], sudo => [qr/^-[ugCDhprtUT]$/, 0], doas => [qr/^-[uC]$/, 0], ionice => [qr/^(?:-[cnpPu]|--(?:class|classdata|pid|pgid|uid))$/, 0],
 );
 sub cfg_unwrap {   # the program a wrapper runs: ([its words], [env names], [env values], wrapper name) once the shell keywords, NAME=value prefixes and wrapper programs in front of it are peeled off
   my @w = @_; my (@en, @ev, $wr);
@@ -3471,6 +3471,7 @@ sub exec_words {
       exec_words([map { $_->[0] } @$_], [map { $_->[1] } @$_], undef, $ctx, $depth + 1, 1) for @runs;
       return;
     }
+    if (my $wt = $CFG_WRAP{$b}) { shift @w; shift @d; take_opts(\@w, \@d, $wt->[0]); for (1 .. $wt->[1]) { shift @w; shift @d } next }   # any other wrapper the settings rule looks through (setsid, taskpolicy, sandbox-exec, ionice): its options go, with the values its table names, and the program it runs is judged
     if ($b eq 'parallel') { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[jSI]$/); my @c; while (@w && $w[0] ne ':::') { push @c, shift @w } return analyze_script(join(' ', @c), $ctx, $depth + 1) }
     if ($b eq 'find') {
       for (my $i = 1; $i <= $#w; $i++) {
