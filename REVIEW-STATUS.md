@@ -15,6 +15,7 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - A review of F1 to F6 on macOS, by the owner's Mac session, is on the comms branch: 1029 of 1029 passed at a7a330aab51f; F1b, F2, F4 and F6 hold; F1 and F3 need follow-ups and the check counts in the docs are stale (R1 to R5 below).
 - Batch 2 adds the OS switch and path key for the cross-platform port. Its GitHub run (50309641796): macOS and Linux 1069 passed, 0 failed; Windows stops at the same symlink step. INSTALL.md still says 977 checks; R5 corrects the counts at the end of this round.
 - Batch 3 adds R1 to R3, the macOS review's follow-ups to F1, F1b and F3. Their lane run (50310903957, before rebasing onto batch 2): macOS and Linux 1089 passed, 0 failed, and the red-check failed exactly the 19 new cases; Windows stops at the same symlink step.
+- Batch 5 adds F11, F19, F20 and F26. Their lane run (50320087287): macOS and Linux 1111 passed, 0 failed; the red-check failed exactly F26's six new cases. F19 and F20 add tests for behaviour the guard already had, so their proof is a run against a copy with that behaviour removed (Linux and Windows), where exactly their new checks fail.
 
 ## How to check
 
@@ -26,7 +27,7 @@ perl selftest.pl .
 
 Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check that passes there and fails here is a regression. Each commit message says what it fixes and why.
 
-## Fixed on this branch (7 findings, plus 1 found while fixing, plus 3 from the macOS review)
+## Fixed on this branch (11 findings, plus 1 found while fixing, plus 3 from the macOS review)
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
@@ -41,6 +42,10 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | R1 | from the macOS review | F1 follow-up: more ways to name a protected folder. | e59dfd4ad8c9 |
 | R2 | from the macOS review | F1b follow-up. | b1b0f1b86702 |
 | R3 | from the macOS review | F3 follow-up: what the call walker does at its limits. | 0dd99218ebad |
+| F11 | medium | Approval and stop words match anywhere in a message, so a negated or unrelated mention counts. Fixed in the docs; its code part is a question for the owner. | fce99f2b700e |
+| F19 | medium | Self-test gap: stop words other than "stop", and the negation filter, are untested. | f6d3d199dd59 |
+| F20 | medium | Self-test gap: masking, the 7-day clean-up and the file modes promised in "What it stores" have no case. The modes part cannot be shown on Windows. | f50cf5a98c24 |
+| F26 | low | A void approval's refusal says the message does not mention settings when it does. | 7a220a617ed1 |
 
 ## Other work on this branch
 
@@ -50,21 +55,18 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - The OS switch and path key that the cross-platform port builds on (`cg_os`, `cg_path_key`), with 7 checks.
 - The GitHub self-test runs the system Perl on every OS (`/usr/bin/perl`; on macOS that is 5.34.1, not the newer Perl that Homebrew puts first) and prints which Perl it found and which it used. Branches made only to prove a test can fail run on Linux only.
 
-## Pending in this round (17, plus 2 from the macOS review)
+## Pending in this round (14, plus 2 from the macOS review)
 
 Code fixes, one commit each, each with self-test cases that fail before the fix and pass after it:
 
 | Item | Severity | What is wrong |
 |---|---|---|
-| F11 | medium | Approval and stop words match anywhere in a message, so a negated or unrelated mention counts. |
 | F12 | medium | git commands that rewrite the working tree (checkout, reset --hard, stash, merge and others) can replace a tracked .claude/settings.json without the settings rule seeing it. |
 | F13 | medium | Some spellings of gh api reads at a pinned SHA are missed. |
 | F14 | medium | A literal SHA read is only noted, not blocked, when its URL arrives indirectly or is spelled unusually. |
 | F15 | medium | PowerShell network cmdlets are neither stopped nor recorded. |
 | F16 | medium | GitHub-call output is not saved when the call text contains a word such as token, secret or cookie (a repo named tokenizer, say), yet the hint says it was saved. |
 | F18 | medium | Self-test gap: it cannot tell which rule refuses a hook-disabling `claude --settings` call. |
-| F19 | medium | Self-test gap: stop words other than "stop", and the negation filter, are untested. |
-| F20 | medium | Self-test gap: masking, the 7-day clean-up and the file modes promised in "What it stores" have no case. The modes part cannot be shown on Windows. |
 | F21 | medium | Self-test gap: the snippet's matcher, timeouts, onFailure and event wiring are never asserted. |
 
 Doc corrections, in one commit:
@@ -95,7 +97,7 @@ From the macOS review of F1 to F6, one commit each:
 | F48 | low | One unsupported setup call ends the whole self-test. |
 | P2 | likely, unconfirmed | Rule set 2 depends on undocumented Workflow output shapes and on /private/tmp, and a mismatch fails open. |
 
-## Added to this round on 2026-12-18 (18), and one question (P1)
+## Added to this round on 2026-12-18 (17), and one question (P1)
 
 These run in parallel lanes, each item with its own test, on GitHub. P1 would change what the README promises, so it is a question for the owner, to be confirmed on a Mac with Claude Code running.
 
@@ -105,7 +107,6 @@ These run in parallel lanes, each item with its own test, on GitHub. P1 would ch
 | F22 | low | Some download and object-read forms at a pinned SHA are only noted, not blocked. | B |
 | F23 | low | Some wrapper commands are not looked through, which gives a silent allow with no log entry. | G |
 | F25 | low | Three small mismatches with INSTALL.md: the External calls line check, the known-reader list, and the guard's own dry-run and render commands. | E |
-| F26 | low | A void approval's refusal says the message does not mention settings when it does. | A |
 | F27 | low | A workflow-list entry with a non-numeric pid crashes the check and blocks every Workflow launch; INSTALL.md says a damaged list reads as no runs. | P |
 | F28 | low | The command-substitution limit trips at 151, not the stated 300, and its refusal gives the wrong reason. | G |
 | F29 | low | The known-readers pass has a 2.5 s time budget, so the same command can pass or fail depending on machine load. | G |
