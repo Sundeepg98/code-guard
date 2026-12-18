@@ -138,6 +138,46 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   my $h = $J->decode($sn)->{hooks};
   my @tcmds = map { $_->{command} // '' } map { @{$_->{hooks} // []} } map { @$_ } values %{$J->decode($tmpl)->{hooks}};   # every hook command of the template
   check('snippet: it is a template: the guard folder and the root are placeholders in every hook command, and no home folder is written out', @tcmds >= 8 && !grep({ index($_, '@GUARD_DIR@') < 0 || index($_, '@ROOT@') < 0 } @tcmds) && $tmpl !~ m{/(?:Users|home)/}, scalar(@tcmds) . ' commands; ' . ($tmpl =~ m{(/(?:Users|home)/\S{0,30})} ? $1 : 'no home path'));
+  # What README promises rides on these fields (F21): the tools it gates, a pre-tool hook that blocks its call when it fails or runs past 30 s, and the mode each event runs.
+  # Each check also runs on copies of the template with one field broken, which it must catch, so that a check that reads nothing fails.
+  my %emode = (PreToolUse => 'pre', PreSkillShellCommand => 'pre', PostToolUse => 'post', PostToolUseFailure => 'postfail', UserPromptSubmit => 'prompt', Stop => 'stop', SubagentStop => 'substop');
+  my $rtext = ''; if (open(my $rmf, '<', "$dir/README.md")) { local $/; $rtext = <$rmf> // ''; close $rmf }
+  my ($rgate) = $rtext =~ /The tools it gates are (.+?) and every MCP tool/s;
+  my @rtools = sort map { s/^\s+|\s+$//gr } split /,/, $rgate // '';
+  my $wiring = sub {   # what is wrong in a hooks object: [events, commands and modes], [timeouts], [onFailure], [gated tools]
+    my ($hk) = @_; $hk = {} unless ref $hk eq 'HASH'; my (@m, @to, @fl, @tl); my $n = 0;
+    for my $ev (sort keys %$hk) {
+      for my $g (@{ref $hk->{$ev} eq 'ARRAY' ? $hk->{$ev} : []}) {
+        for my $c (@{ref $g eq 'HASH' && ref $g->{hooks} eq 'ARRAY' ? $g->{hooks} : []}) {
+          my $hc = ref $c eq 'HASH' ? $c : {}; $n++; my ($md) = ($hc->{command} // '') =~ /code-guard\.pl"? (\w+) /;
+          push @m, "$ev runs " . ($md // 'no mode') unless defined $emode{$ev} && ($md // '') eq $emode{$ev};
+          push @to, "$ev timeout " . ($hc->{timeout} // 'none') unless ($hc->{timeout} // '') eq '30';
+          push @fl, "$ev onFailure " . ($hc->{onFailure} // 'none') if (($hc->{onFailure} // '') eq 'block' ? 1 : 0) != (($emode{$ev} // '') eq 'pre' ? 1 : 0);
+        }
+      }
+    }
+    push @m, "$n commands" unless $n == 10;
+    push @m, 'events ' . join(',', sort keys %$hk) unless join(',', sort keys %$hk) eq join(',', sort keys %emode);
+    my @pm = map { ref $_ eq 'HASH' ? $_->{matcher} // '' : '' } @{ref $hk->{PreToolUse} eq 'ARRAY' ? $hk->{PreToolUse} : []};
+    my @st = sort map { split /\|/ } grep { $_ ne 'mcp__.*' } @pm;
+    push @tl, "PreToolUse gates @st; README: @rtools" unless @rtools >= 10 && "@st" eq "@rtools";
+    push @tl, "PreToolUse groups @pm" unless @pm == 2 && (grep { $_ eq 'mcp__.*' } @pm) == 1;
+    my $sk = ref $hk->{PreSkillShellCommand} eq 'ARRAY' && ref $hk->{PreSkillShellCommand}[0] eq 'HASH' ? $hk->{PreSkillShellCommand}[0]{matcher} // '' : '';
+    push @tl, "PreSkillShellCommand matcher $sk" unless $sk eq 'Bash|PowerShell';
+    return [\@m, \@to, \@fl, \@tl];
+  };
+  my $broken = sub { my ($cut) = @_; my $c = eval { $J->decode($tmpl)->{hooks} }; eval { $cut->($c) } if ref $c eq 'HASH'; return $wiring->($c) };
+  my $real = $wiring->(eval { $J->decode($tmpl)->{hooks} });
+  my $swap = $broken->(sub { $_[0]{UserPromptSubmit}[0]{hooks}[0]{command} =~ s/code-guard\.pl" prompt /code-guard.pl" stop /; $_[0]{Stop}[0]{hooks}[0]{command} =~ s/code-guard\.pl" stop /code-guard.pl" prompt / });
+  my $extra = $broken->(sub { push @{$_[0]{Stop}}, $_[0]{Stop}[0] });
+  my $slow = $broken->(sub { $_[0]{PreToolUse}[1]{hooks}[0]{timeout} = 60 });
+  my $nofail = $broken->(sub { delete $_[0]{PreSkillShellCommand}[0]{hooks}[0]{onFailure} });
+  my $stopfail = $broken->(sub { $_[0]{Stop}[0]{hooks}[0]{onFailure} = 'block' });
+  my $dropped = $broken->(sub { $_[0]{PreToolUse}[0]{matcher} =~ s/\|McpTaskCheck\b// });
+  check('snippet: ten hook commands, each event wired to the mode it needs (PreToolUse and PreSkillShellCommand pre, PostToolUse post, PostToolUseFailure postfail, UserPromptSubmit prompt, Stop stop, SubagentStop substop); copies with the prompt and stop modes swapped and with a hook group added are caught', !@{$real->[0]} && @{$swap->[0]} && @{$extra->[0]}, "@{$real->[0]} | caught: @{$swap->[0]} | @{$extra->[0]}");
+  check('snippet: every hook command has a 30 s timeout; a copy with 60 s on one is caught', !@{$real->[1]} && @{$slow->[1]}, "@{$real->[1]} | caught: @{$slow->[1]}");
+  check('snippet: the three pre-tool hooks (PreToolUse for the gated tools and for MCP tools, PreSkillShellCommand) block their call when they fail or time out (onFailure "block"), and no other hook does; copies without it on PreSkillShellCommand and with it on Stop are caught', !@{$real->[2]} && @{$nofail->[2]} && @{$stopfail->[2]}, "@{$real->[2]} | caught: @{$nofail->[2]} | @{$stopfail->[2]}");
+  check('snippet: the PreToolUse matcher names exactly the tools README says it gates, a second PreToolUse group takes every MCP tool, and PreSkillShellCommand takes Bash and PowerShell; a copy with one tool dropped from the matcher is caught', !@{$real->[3]} && @{$dropped->[3]}, "@{$real->[3]} | caught: @{$dropped->[3]}");
   my $sh = sub { my ($cmd, $cwd) = @_; my $f = "$t/sh.json"; open my $fh, '>', $f or die; print $fh $J->encode({session_id => 'selftest', cwd => $cwd, hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => 'ls'}}); close $fh;
     my $out = qx(/bin/sh -c @{[quotemeta $cmd]} < @{[quotemeta $f]} 2>&1); return ($out, $? >> 8) };
   ($o, $rc) = $sh->($h->{PreToolUse}[0]{hooks}[0]{command}, "$root/sub");
@@ -148,7 +188,7 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   check('missing launcher: Stop is never blocked', $rc == 0 && $o !~ /\S/, "rc=$rc $o");
   ($o, $rc) = $sh->($h->{PreSkillShellCommand}[0]{hooks}[0]{command}, "$root/sub");
   check('missing launcher: a skill\'s shell command under the root is blocked too, with both forms of the answer', $rc == 0 && denied($o) && $o =~ /"hookEventName":"PreSkillShellCommand"/ && $o =~ /"decision":"block"/ && $o =~ /"reason":"code-guard: its launcher/, "rc=$rc $o");
-}
+} else { check('snippet: settings.snippet.json can be read (the hook commands and their wiring are checked from it)', 0, "$dir/settings.snippet.json: $!") }
 # ---- Known readers: a command that names Claude Code settings or the code-guard folder passes only if it is a known reader ----
 # Hermetic: HOME is a folder made here, so "~/.claude/settings.json" names a file that does not exist and nothing real is read or written.
 {
