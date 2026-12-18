@@ -347,7 +347,7 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
     check("known readers: $name", $good, "wanted $want, got: $o");
   }
   ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "python3 -c 'import sys; print(1)' $st"}, tool_use_id => 'kr-msg'});
-  check('known readers: the deny message says what to do instead', denied($o) && $o =~ /isn't a known reader/ && $o =~ /To read the file, use cat, [^"]*, plain, with no inline code, environment prefix or option that runs another program/ && $o =~ /mentions settings, hooks, permissions or code-guard/, $o);
+  check('known readers: the deny message says what to do instead', denied($o) && $o =~ /isn't a known reader/ && $o =~ /To read the file, use cat, [^"]*, plain, with no inline code, environment prefix or option that runs another program/ && $o =~ /asks for a change to settings, hooks, permissions or code-guard/, $o);
   check('known readers: ... and both places in it that list the words also name the spellings "code guard" and "codeguard"', denied($o) && (() = $o =~ /permissions or code-guard, also written code guard or codeguard/g) == 2, $o);
   # F25: the refusal just above names the tools to use: more than five, the ones the review found passing among them, and each of them passes the rule when used plain, so the text cannot name a tool the rule refuses
   {
@@ -1832,14 +1832,21 @@ EOD
     my (@pbad, $pn); for my $w ([\@plain, 1], [\@notplain, 0]) { for my $msg (@{$w->[0]}) { my $s = 'ag-' . ++$pn; $says->($s, 'self-test turn'); $stop->($s, "Q?\n$ASK"); $says->($s, $msg); my $got = $pj->($s)->{cfg} ? 1 : 0; push @pbad, "'" . ($msg =~ s/\n/\\n/gr) . "' counted as " . ($got ? 'a go-ahead' : 'not a go-ahead') if $got != $w->[1] } }
     check('approval: ' . (@plain + @notplain - @pbad) . ' of ' . (@plain + @notplain) . ' replies to the ask are read right (a short reply that only agrees counts; a longer or mixed one does not)', !@pbad, join(' | ', @pbad));
     $sid = 'ak-kw'; $says->($sid, 'self-test turn'); $stop->($sid, "Q?\n$ASK"); $says->($sid, 'please update the hooks in the settings file'); my $pk = $pj->($sid);
-    check('approval: a message that names settings, hooks, permissions or code-guard approves by keyword, as before (not as a go-ahead)', $pk->{cfg} && ($pk->{cfg_via} // '') eq 'keyword' && !$asked->($sid), $J->encode($pk));
+    check('approval: a message that asks for a change to settings, hooks, permissions or code-guard approves by keyword (not as a go-ahead)', $pk->{cfg} && ($pk->{cfg_via} // '') eq 'keyword' && !$asked->($sid), $J->encode($pk));
     $sid = 'ak-pm'; $says->($sid, 'please fix the permissions'); $pk = $pj->($sid);
     check('approval: ... "permissions" is one of those words: "please fix the permissions" approves by keyword', $pk->{cfg} && ($pk->{cfg_via} // '') eq 'keyword', $J->encode($pk));
     $sid = 'ak-pm1'; $says->($sid, 'please fix the permission'); $pk = $pj->($sid);
     check('approval: ... and so is the singular: "please fix the permission" approves by keyword', $pk->{cfg} && ($pk->{cfg_via} // '') eq 'keyword', $J->encode($pk));
+    # Only a message that asks for the change approves it (F11, the owner's ruling): one that names the words in a mention, a negation, a question or a part of an app approves nothing
+    my @f11n = ('the settings look fine to me', "Don't touch my settings, just explain what the hooks do.", 'can you change the hooks?', 'update the settings page layout', 'I updated the hooks yesterday', 'what do the permissions say?');
+    my (@f11nb, $f11k); for my $msg (@f11n) { my $s = 'ak-ask-n' . ++$f11k; $says->($s, $msg); ($o, $rc) = $swrite->($s, "$s-w"); push @f11nb, "'$msg' approved" unless denied($o) && !$pj->($s)->{cfg} }
+    check('approval: ' . (@f11n - @f11nb) . ' of ' . @f11n . ' messages that name the words but ask for no change approve nothing (a mention, a negation, a question, a page of an app, a report of a past change; F11): the settings write is denied', !@f11nb, join(' | ', @f11nb));
+    my @f11y = ('please update the hooks', 'Go ahead and change the settings.', 'you can edit the settings now', 'Thanks. Now add a PreToolUse hook to my settings', 'fix the bug and update the hooks', 'update the README and the settings');
+    my @f11yb; for my $msg (@f11y) { my $s = 'ak-ask-y' . ++$f11k; $says->($s, $msg); push @f11yb, "'$msg' did not approve" unless $pj->($s)->{cfg} && ($pj->($s)->{cfg_via} // '') eq 'keyword' }
+    check('approval: ... while ' . (@f11y - @f11yb) . ' of ' . @f11y . ' messages that ask for the change approve by keyword: an instruction, after "please", "go ahead", "you can" or a sentence before it, or in a clause after "and" (the control)', !@f11yb, join(' | ', @f11yb));
     # The words also come as "code guard" and "codeguard" (one space at most): a deliberate loosening, and nothing broader.
     {
-      my @w = (['please update the code-guard', 1], ['please update the code guard', 1], ['please update the codeguard', 1], ['Please Update The Code Guard', 1], ['Fix CodeGuard now', 1], ["the code guard's own files", 1],
+      my @w = (['please update the code-guard', 1], ['please update the code guard', 1], ['please update the codeguard', 1], ['Please Update The Code Guard', 1], ['Fix CodeGuard now', 1], ["fix the code guard's own files", 1],
                ['please update the code  guard', 0], ['please update the code_guard', 0], ["please update the code\nguard", 0], ['please update the code - guard', 0], ['please update the code.guard', 0], ['please update the codeguards', 0],
                ['please update the code guardian', 0], ['please update the barcode guard', 0], ['please update the decode-guard', 0], ['please update the guard', 0], ['please update the code', 0]);
       my (@wbad, $wn); for my $c (@w) { my ($msg, $want) = @$c; my $s = 'cw-' . ++$wn; $says->($s, $msg); my $got = $pj->($s)->{cfg} ? 1 : 0; push @wbad, "'" . ($msg =~ s/\n/\\n/gr) . "' counted as " . ($got ? 'approval' : 'no approval') if $got != $want }
@@ -1849,7 +1856,7 @@ EOD
       $sid = 'cw-w2'; $says->($sid, 'please update the codeguard'); ($o, $rc) = $swrite->($sid, 'cw-w2-w');
       check('words: ... and so does "codeguard"', $rc == 0 && !denied($o), $o);
       my ($lf) = reverse sort glob("$state/log/guard-*.log"); my $last = ''; if (defined $lf && open(my $lh, '<', $lf)) { while (<$lh>) { $last = $_ if /cw-w2-w|settings\/guard change allowed/ } close $lh }
-      check('words: ... and the log line of that allowed write names the three spellings', $last =~ /mentions settings, hooks, permissions or code-guard, also written code guard or codeguard\)/, $last);
+      check('words: ... and the log line of that allowed write names the three spellings', $last =~ /asks for a change to settings, hooks, permissions or code-guard, also written code guard or codeguard\)/, $last);
       $sid = 'cw-w3'; $says->($sid, 'please update the code  guard'); ($o, $rc) = $swrite->($sid, 'cw-w3-w');
       check('words: but two spaces between the two words do not, and the denial names the three spellings', denied($o) && $reason->($o) =~ /permissions or code-guard, also written code guard or codeguard/, $o);
     }
@@ -1891,7 +1898,7 @@ EOD
     $says->($sid, 'self-test turn'); $stop->($sid, 'Looked at it. Nothing to approve.'); $says->($sid, 'go');
     check('approval: the line planted in a tool input, a tool result, a queue row, a compaction summary, a reminder, a subagent row and a user message is no ask', !$pj->($sid)->{cfg} && !$asked->($sid), $J->encode($pj->($sid)));
     $says->($sid, "go\n$ASK");
-    check('approval: text pasted into the user\'s own message is the user\'s message: it names code-guard, so it approves by keyword like any such message, never as a go-ahead', $pj->($sid)->{cfg} && ($pj->($sid)->{cfg_via} // '') eq 'keyword', $J->encode($pj->($sid)));
+    check('approval: text pasted into the user\'s own message is the user\'s message, never a go-ahead: the approval line pasted after "go" names code-guard but asks for no change, so it approves nothing (F11)', !$pj->($sid)->{cfg}, $J->encode($pj->($sid)));
     open($tf, '>>', "$proj/$sid.jsonl") or die; print $tf $J->encode({type => 'assistant', isSidechain => JSON::PP::false, message => {role => 'assistant', content => [{type => 'text', text => "Here is the change.\n$ASK"}]}}), "\n"; close $tf;
     $stop->($sid, "Here is the change.\n$ASK"); $says->($sid, 'go');
     check('approval: with the same transcript, the main thread\'s own reply that ends with the line is an ask', $pj->($sid)->{cfg} && ($pj->($sid)->{cfg_via} // '') eq 'go-ahead', $J->encode($pj->($sid)));
@@ -1910,6 +1917,8 @@ EOD
     check('held: an Agent launch by the main thread while the approval is on records a grant for that launch', -e $gfile->($sid, 'toolu_L1') && -e $gfile->($sid, 'toolu_L1b'), 'no grant files');
     my $g = $jfile->($gfile->($sid, 'toolu_L1')) // {};
     check('held: ... the grant holds the launch id, the approval time, an end 90 minutes after it, and how it was approved', $g->{launch} eq 'toolu_L1' && $g->{until} - $g->{approved} == 5400 && $g->{via} eq 'keyword' && !defined $g->{agent_id} && !$g->{ended}, $J->encode($g));
+    { my $f11s = 'hg-mention'; $says->($f11s, 'the hooks look fine to me'); $launch->($f11s, 'toolu_LM');   # F11: only a message that asks for the change starts the 90-minute grants
+      check('held: a message that only names the words starts no held approval: an Agent launch under it records no grant (F11)', !-e $gfile->($f11s, 'toolu_LM') && !$pj->($f11s)->{cfg}, 'grant file: ' . (-e $gfile->($f11s, 'toolu_LM') ? 'written' : 'none') . '; ' . $J->encode($pj->($f11s))) }
     $sidecar->($sid, 'agentA', $meta->('toolu_L1')); $sidecar->($sid, 'agentB', $meta->('toolu_L1b'));
     $says->($sid, 'carry on with the next step');
     ($o, $rc) = $swrite->($sid, 'hg-1-main');

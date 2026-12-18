@@ -37,7 +37,7 @@ The table at the end says which part of code-guard checks each rule and what Cla
 | The same external call twice | Repeat and in-flight hints | Refused once, with where the earlier output is saved (or why it was not) and when it ran; the same call again goes through |
 | `git clone` of a repo already cloned | Clone hint | Refused once per repo, with the clone's path, HEAD and last fetch |
 | No `External calls:` line | `Stop` hook | The final reply is blocked once per session; the block lists the calls |
-| A change to settings or the guard folder without approval | Settings gate, before Write, Edit and the shell tools | Refused, with what to do instead: read with `cat` or `jq`, or ask with the exact line above. A message of yours that mentions settings, hooks, permissions or code-guard (also code guard, codeguard), or a plain "go" after that line, lets it through |
+| A change to settings or the guard folder without approval | Settings gate, before Write, Edit and the shell tools | Refused, with what to do instead: read with `cat` or `jq`, or ask with the exact line above. A message of yours that asks for such a change in words that name settings, hooks, permissions or code-guard (also code guard, codeguard), such as "please update the hooks", or a plain "go" after that line, lets it through |
 | A second workflow while one runs; `resumeFromRunId` | Workflow gate | Refused, naming the run that is going |
 | `TaskStop` of a running workflow | TaskStop gate | Refused unless the user's latest message asks to stop it, or is a plain "go" after the stop line |
 | An identical relaunch of a stopped run | Relaunch hint | Refused once, naming the run, the finished agents and the unfinished items |

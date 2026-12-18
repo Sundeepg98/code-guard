@@ -991,7 +991,30 @@ sub prune_state {   # at most once an hour, from UserPromptSubmit; $keep is the 
   for my $f (bglob(gq("$O{state}/log") . '/guard-*.log')) { unlink $f if $f =~ /guard-(\d{8})\.log$/ && $1 lt $day }   # logs by date (S4)
   my $em = (stat "$O{state}/log/errors.log")[9]; unlink "$O{state}/log/errors.log" if defined $em && $em < $cut;
 }
-my $CFGW = qr/\b(?:settings?|hooks?|permissions?|code[- ]?guard)\b/i;   # words that let a change to settings or the guard through (D2); code-guard, code guard (one space) and codeguard
+my $CFGW = qr/\b(?:settings?|hooks?|permissions?|code[- ]?guard)\b/i;   # the words a request for a change to settings or the guard must name (D2); code-guard, code guard (one space) and codeguard
+# Only a message that asks for such a change approves it (F11, the owner's ruling). A clause of the message asks when its sentence is not a question, it starts with a verb of
+# change (after "please", "go ahead", "you can" and the like) and it names one of the words within the six words after the verb: "please update the hooks", "you can edit the
+# settings now". A mention ("the settings look fine"), a negation ("don't touch my settings"), a question ("can you change the hooks?") and a part of an app named after the
+# words ("update the settings page") ask for nothing. An instruction about another program's settings or hooks ("add a hook to the form") still counts.
+my $CFG_LEAD = qr/(?:please|pls|kindly|ok(?:ay)?|yes|yeah|sure|alright|so|now|also|just|go ahead|you can|you may|feel free to|i want you to|i'?d like you to|i would like you to|i need you to|let'?s|let us)/;
+my $CFG_VERB = qr/(?:update|upgrade|change|edit|modify|set|unset|add|remove|delete|drop|enable|disable|turn|switch|toggle|install|uninstall|reinstall|configure|reconfigure|fix|adjust|tweak|allow|block|deny|write|rewrite|replace|reset|revert|restore|put|apply|merge|patch|move|rename|create|make|register|wire|raise|lower|increase|decrease|bump|pin|unpin|clear|clean|overwrite|append|insert|uncomment|loosen|tighten|relax|refactor|rework|copy|run)/;   # run: the self-test and the installer of code-guard count as a change
+my $CFG_PART = qr/(?:page|screen|menu|panel|tab|view|dialog|modal|form|button|ui|component|layout|route|endpoint|api|table|column|model|schema|field)s?/;   # "settings page", "permissions model": a part of an app, not the settings
+sub cfg_ask {   # 1 when the message asks for a change to settings, hooks, permissions or code-guard (F11), else 0
+  my $t = shift; return 0 if !defined $t || ref $t;
+  for my $snt (split /(?<=[.!?])\s+|\n+/, $t) {
+    (my $l = lc $snt) =~ s/[\s"'\x60*_)\]]+\z//;
+    next if $l =~ /\?\z/;   # a question asks for nothing here
+    for my $cl (split /\s*(?:[,;:]|\s-+\s)\s*/, $l) {   # a clause, and each part of it after "and", "then" or "but" ("fix the bug and update the hooks"; "update the README and the settings" is read whole)
+      for my $c ($cl, split /\s+(?:and|then|but)\s+/, $cl) {
+        1 while $c =~ s/^[\s"'\x60*_>~#(\[-]+// || $c =~ s/^$CFG_LEAD\b//;   # quotes, bullets and markup, and "please", "go ahead", "you can" and the like, in any order
+        next unless $c =~ /^$CFG_VERB\b/;
+        my ($head) = $c =~ /^(\S+(?:\s+\S+){0,6})/;   # the verb and the six words after it, spaced as typed ("code  guard", two spaces, is not a word)
+        while ($head =~ /$CFGW/g) { return 1 unless substr($head, pos $head) =~ /^\s+$CFG_PART\b/ }
+      }
+    }
+  }
+  return 0;
+}
 sub prompt_hook {   # stores only the stop and settings flags, the time and the matched stop sentence (S3, D2); never the prompt text
   my $in = shift; my $t0 = now(); my $p = $in->{prompt} // ''; my $d = sdir();   # the record's time is taken first: the clean-up below can be slow, and the record must stay within 5 s of the prompt's transcript row
   eval { prune_state($d) }; $d = sdir();   # the clean-up keeps this session's folder; sdir() again makes it should another session's clean-up have taken it meanwhile
@@ -1002,7 +1025,7 @@ sub prompt_hook {   # stores only the stop and settings flags, the time and the 
   eval { wf_drop_reserved($in); 1 } or note_error('workflow reservation at prompt: ' . ($@ // 'unknown'));   # a new message: a launch of this session still reserved was declined or cancelled
   if (open my $th, '>', "$d/prompt.json") { close $th }   # the last message's record goes first, in place (after the notification return, which changes no flag): if this hook dies below, the gate reads no approval
   unlink "$d/prompt-verdict.json";   # a new record starts without a verdict
-  my ($s, $sent) = stop_intent($p); my $cfg = $p =~ $CFGW ? 1 : 0; my $via = $cfg ? 'keyword' : '';
+  my ($s, $sent) = stop_intent($p); my $cfg = cfg_ask($p); my $via = $cfg ? 'keyword' : '';   # keyword: the message asks for the change in words (F11)
   my $ak = read_json("$d/asked.json"); unlink "$d/asked.json";   # the approval requests count for the very next user message only
   my $ks = read_json("$d/asked-stop.json"); unlink "$d/asked-stop.json";
   my $go = (($ak && $ak->{asks}) || ($ks && $ks->{asks})) ? plain_go_ahead($p) : 0;
@@ -1477,7 +1500,7 @@ sub cfg_parent {   # why, when the path is the .claude folder that directly hold
 }
 sub config_gate {
   my ($in, $what, $why, $verb, $who) = @_; $verb //= 'change';
-  my $via = approval_via($in); my $ok = length $via ? 1 : 0;   # the user's latest message: the words (keyword), or a plain go-ahead right after the approval line (go-ahead)
+  my $via = approval_via($in); my $ok = length $via ? 1 : 0;   # the user's latest message: a request for the change in words (keyword, F11), or a plain go-ahead right after the approval line (go-ahead)
   if (!$ok && defined $in->{agent_id} && held_ok($in)) { $ok = 1; $via = 'held-grant' }   # an agent launched while an approval was on keeps it until it stops (change 4B)
   my $d = sdir(); my $f = "$d/config-writes.jsonl";
   if (open my $fh, '>>', $f) { chmod 0600, $f; print $fh $J->encode({ts => iso(now()), tool => $in->{tool_name}, target => clip($what, 300), decision => ($ok ? 'allowed' : 'denied'), (length $via ? (via => $via) : ()), agent => ($in->{agent_type} // 'main'), agent_id => $in->{agent_id}}), "\n"; close $fh }
@@ -1487,28 +1510,28 @@ sub config_gate {
   if ($ok) {
     $LOG{why} = $via eq 'go-ahead' ? "settings/guard change allowed (the user's plain go-ahead after the approval line): $detail"
               : $via eq 'held-grant' ? "settings/guard change allowed (held approval: this agent was launched while an approval was on and has not stopped, been revoked or timed out): $detail"
-              : "settings/guard change allowed (the latest user message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard): $detail";
+              : "settings/guard change allowed (the latest user message asks for a change to settings, hooks, permissions or code-guard, also written code guard or codeguard): $detail";
     return undef;
   }
   my $agent = (defined $in->{agent_id} && length $in->{agent_id}) ? 1 : 0;   # an agent can't reply to the user, and its report must not carry the approval line
   my $alt = $agent ? '' : ' (or is a plain go-ahead right after your approval line)';
   my $how = $agent ? "You are a subagent and cannot ask the user. Do not make this change: say in your report to the main thread what you wanted to change and why, and the main thread will ask the user. (Recorded in $f.)"
-    : "To ask, tell the user what you want to do and why, then end your message with this exact line as its last line (after any 'External calls:' line): $ASK_LINE A plain go-ahead from the user ('go', 'ok', 'yes') right after that message counts as approval; so does any message of theirs that mentions settings, hooks, permissions or code-guard, also written code guard or codeguard. (Recorded in $f.)";
+    : "To ask, tell the user what you want to do and why, then end your message with this exact line as its last line (after any 'External calls:' line): $ASK_LINE A plain go-ahead from the user ('go', 'ok', 'yes') right after that message counts as approval; so does a message of theirs that asks for a change to settings, hooks, permissions or code-guard, also written code guard or codeguard, as an instruction ('please update the hooks'), not a mention, a negation or a question. (Recorded in $f.)";
   my $vo = approval_void($in, 'cfg');   # the record would approve, but the transcript does not show that the user typed it: the refusal says so, not that the message lacks the words (F26)
   my $isnt = !defined $vo ? ', and it does not.'
     : '. The latest message would count, but ' . void_why($vo) . ', so it approves nothing.' . (!$agent && $vo ne 'other' ? ' If the user did type it, ask them to send the approval again as a short message of its own.' : '');
   if ($unchecked) {
     return {deny => 'could not finish checking this ' . ($in->{tool_name} // 'call') . " ($why), so it can't tell whether it changes Claude Code settings or the code-guard files, and it treats it as such a change (it fails closed). Such a change can switch off or alter the hooks that enforce the " . root_show() . ' rules. If the command is not meant to change them, split it into smaller commands. If it is, code-guard allows it only when the '
-      . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt $how", why => "config-guard: could not finish checking: $why"};
+      . "user's latest message asks for a change to settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt $how", why => "config-guard: could not finish checking: $why"};
   }
   if ($opaque) {
     return {deny => 'this ' . ($in->{tool_name} // 'call') . " runs code the guard can't inspect, or isn't a known reader (" . clip($who // 'command', 60) . "), and it names $why (" . clip($what, 300) . '), so it is treated as a change. That can switch off or alter the hooks that enforce the ' . root_show() . ' rules, so code-guard allows it only when the '
-      . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt To read the file, use cat, head, tail, grep, rg, jq, wc, sed -n, awk, sort, ls, tree, stat, diff or sha256sum, plain, with no inline code, environment prefix or option that runs another program (for sed and awk, a script that only prints or selects). $how", why => "config-guard: $detail"};
+      . "user's latest message asks for a change to settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt To read the file, use cat, head, tail, grep, rg, jq, wc, sed -n, awk, sort, ls, tree, stat, diff or sha256sum, plain, with no inline code, environment prefix or option that runs another program (for sed and awk, a script that only prints or selects). $how", why => "config-guard: $detail"};
   }
   my $risk = $why =~ /code-guard reads/ ? 'code-guard reads that file to tell which messages the user typed, which agent holds an approval and whether a workflow still runs, and a change to it could make the guard misread them (reading it is fine: cat, grep, jq, python3 and the like)'
                                        : 'That can switch off or alter the hooks that enforce the ' . root_show() . ' rules';
   return {deny => 'this ' . ($in->{tool_name} // 'call') . " would $verb $why (" . clip($what, 300) . "). $risk, so code-guard allows it only when the "
-    . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt $how", why => "config-guard: $why"};
+    . "user's latest message asks for a change to settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt $how", why => "config-guard: $why"};
 }
 
 sub write_gate {

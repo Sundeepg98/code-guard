@@ -256,13 +256,15 @@ why (see "If the guard breaks").
 
 Two decisions stay yours, through your own messages:
 - a change to Claude Code settings or to the guard's files goes through when your latest message
-  mentions settings, hooks, permissions or code-guard (also written code guard or codeguard), or is a plain go-ahead ("go", "ok", "yes",
+  asks for it in words that name settings, hooks, permissions or code-guard (also written code guard or codeguard),
+  such as "please update the hooks", or is a plain go-ahead ("go", "ok", "yes",
   "go ahead", "install", "do it", "proceed" and a few like them, 60 characters at most) sent right
   after a reply of Claude's that ended with the line `Reply "go" to approve this code-guard change.`
-  as its last line. The go-ahead counts for that one message. Any mention counts, a negated one
-  ("don't touch my settings") or one about another program's settings included. An approval also stays with the
+  as its last line. The go-ahead counts for that one message. A message that only names the words (a mention,
+  "don't touch my settings", "can you change the hooks?") approves nothing; an instruction about another program's
+  settings ("add a hook to the form") still does. An approval also stays with the
   agents Claude launched while it was on, each until that agent stops, a message of yours asks to
-  stop, or 90 minutes after the approving message; your next message without the words locks the
+  stop, or 90 minutes after the approving message; your next message that asks for no such change locks the
   main session again (see "Settings and guard files");
 - a running workflow is stopped only when your latest message asks for it (stop, kill,
   cancel, abort, terminate or halt, in any sense and not negated: "stop saying sorry" counts, "end the
@@ -321,7 +323,7 @@ settings.snippet.json before installing, or add them again afterwards.
 | git | /usr/bin/git | The git that rule 1 runs in a clone to see whether it holds the commit, tree, blob, branch or file a GitHub read asks for, and that the settings rule runs to see which files a git command would rewrite |
 | probe-secs | 5 | How long one check by that git may take; past it the call is allowed and the reason goes to log/errors.log |
 | rule1-secs | 8 | How long all the clone checks of one command may take together (a command with about a thousand reads would pass the 30 s hook limit and be blocked); past it the rest of that command's reads are allowed unchecked, and log/errors.log says so once |
-| held-grants | 1 | 0 turns the held approval off: an agent then loses write access to the settings and guard files with your next message without the words, as before |
+| held-grants | 1 | 0 turns the held approval off: an agent then loses write access to the settings and guard files with your next message that asks for no such change, as before |
 | held-minutes | 90 | The longest an agent keeps an approval it was launched under, counted from the approving message |
 | clones | ROOT/repos/github.com | The folder that holds the clones, as ORG/REPO below it: rule 1 and the clone hint look there. The self-test does not set it |
 
@@ -330,7 +332,8 @@ settings.snippet.json before installing, or add them again afterwards.
 PreToolUse also covers Write, Edit, MultiEdit and NotebookEdit. A write to
 ~/.claude/settings*.json, to any .claude/settings*.json under ~/Code, to a managed settings
 location, or to anything under ~/.claude/code-guard is denied unless your latest message
-mentions settings, hooks, permissions or code-guard (also written code guard or codeguard), or is a plain go-ahead right after the approval
+asks for such a change in words that name settings, hooks, permissions or code-guard (also written code guard or codeguard;
+see "The words" below), or is a plain go-ahead right after the approval
 line, or the call is an agent's that holds an approval (below). Paths are compared without regard to
 letter case on macOS and Windows, whose disks ignore it (on Linux, where a name in another case is
 another file, case counts), and on Windows `D:\x`, `D:/x` and Git Bash's `/d/x` are one path, after ~,
@@ -478,12 +481,23 @@ awk, sort, ls, tree, stat, diff or sha256sum, plain (the known readers above hav
 change it, tell you what and why, end the reply with the approval line (below) as its last line,
 and wait for your answer. An agent's deny message says instead that it can't ask you and must
 report to the main thread what it wanted to change. Every decision, allowed or denied, is recorded
-in config-writes.jsonl, with how it was allowed (via: keyword, go-ahead or held-grant); an allowed
+in config-writes.jsonl, with how it was allowed (via: keyword when the message asked in words, go-ahead or held-grant); an allowed
 one is logged as "settings/guard change allowed".
 - **The words.** settings, hooks, permissions and code-guard in any letter case (the first three also in the singular),
   and code-guard also written code guard (one space) or codeguard. Nothing broader: two spaces, an underscore, a newline
-  or a longer word does not count. UserPromptSubmit records, for each message you send, whether it mentions those
-  words and whether it asks to stop (flags in prompt.json); when it asks to stop, the sentence that asks is kept there too, up to
+  or a longer word does not count. Naming them is not enough: only a message that asks for such a change approves it.
+  A message asks when a clause of it starts with a verb of change (update, change, edit, set, add, remove, delete,
+  enable, disable, turn, install, fix, allow, block, write, replace, reset, restore, run and about fifty more), after
+  any "please", "go ahead", "you can", "let's" and the like, and names one of the words within the six words after the
+  verb, not as the name of a part of an app (page, screen, form, model, field and the like right after the word). A
+  clause is a stretch between commas, semicolons, colons or dashes, or one after "and", "then" or "but", in a sentence
+  that is not a question. So "please update the hooks", "you can edit the settings now" and "fix the bug and update
+  the hooks" approve, while "the settings look fine", "don't touch my settings", "can you change the hooks?", "I
+  updated the hooks yesterday" and "update the settings page" approve nothing. An instruction about another
+  program's settings or hooks ("add a hook to the form") still approves: the guard can't tell whose settings a
+  message means. A request worded another way ("the hooks need a new entry") approves nothing: Claude then asks with
+  the approval line (below), and a "go" approves. UserPromptSubmit records, for each message you send, whether it
+  asks for such a change and whether it asks to stop (flags in prompt.json); when it asks to stop, the sentence that asks is kept there too, up to
   160 characters, with tokens and passwords masked, e-mail addresses replaced by `***@***` and names and numbers kept. Task notifications don't change it, and they leave an
   open approval request (below) in place. A subagent
   or workflow agent is judged by your latest message in the main session, unless it holds an
@@ -492,7 +506,7 @@ one is logged as "settings/guard change allowed".
   prompt hook like a message you typed (seen live on 2.1.340 and 2.1.351: the hook ran for a wake). The hook input doesn't
   say who wrote it, so the guard asks Claude Code's transcript: a message counts as yours when a row within 5
   seconds of the hook's record is a human one (typed, or sent while a turn ran), and the record is void when the
-  only prompts there are not human: the words and the go-ahead in it approve nothing, and a stop word in it
+  only prompts there are not human: a request for a change and the go-ahead in it approve nothing, and a stop word in it
   allows no TaskStop. The answer is fixed once a human row is seen or the record is 5 seconds old. When there
   is nothing to judge by (no transcript, no prompt row within 5 seconds, a file that can't be read or parsed,
   or a row that has scrolled out of the last 4 MiB of the transcript before the first call), the record counts
@@ -522,8 +536,8 @@ one is logged as "settings/guard change allowed".
   "ok", "okay", "yes", "yep", "yeah", "yup", "sure", "install", "do it", "proceed", "approve", "approved",
   "confirm", "confirmed", "continue", "lgtm", "sounds good", "looks good", or up to four of these together, with
   a leading "please" and a trailing "please", "now", "then", "thanks", "thank you" or "thx"; 60 characters at most), it counts as approval for that message,
-  as if it had the words. A longer message, a question or anything else does not, and a message with the
-  words counts on its own. Only the main thread's final reply counts: the line in a tool result, a
+  as if it asked for the change. A longer message, a question or anything else does not, and a message that
+  asks for the change counts on its own. Only the main thread's final reply counts: the line in a tool result, a
   subagent's report, a file Claude read, a compaction summary or text pasted into your message does not
   produce it. An open request is left alone by a task notification and by a turn whose final reply is empty
   (Claude only took in a background agent's report). A final reply that has text and doesn't end with the line
@@ -531,7 +545,7 @@ one is logged as "settings/guard change allowed".
   reply of Claude's that has text must end with the line again, a status reply included: a reply without it
   cancels the request, and a bare "go" after that approves nothing. A subagent's Stop never touches it. A message you
   send during a turn that your own message started has no reply of Claude's with the line before it, so a
-  bare "go" sent then is not an approval: send the words, or wait for the reply. If Claude's reply ended with
+  bare "go" sent then is not an approval: ask for the change in words, or wait for the reply. If Claude's reply ended with
   the line and a background agent's report then started a new turn, a bare "go" sent during that turn does
   approve: the request is still open.
 - **The stop line.** When Claude thinks a running workflow should stop and you haven't asked it to, it
@@ -544,11 +558,11 @@ one is logged as "settings/guard change allowed".
   settings or guard change, no stop flag, and held approvals are not revoked (only your own stop words do
   that). The stop words in your message still work on their own, and no new stop words were added. An agent
   can't use the line (it can't ask you): its deny message tells it to report to the main thread.
-- **Held approvals.** An approval (the words or the go-ahead) holds for the agents Claude launched with the
+- **Held approvals.** An approval (a request in words or the go-ahead) holds for the agents Claude launched with the
   Agent or Task tool while it was on. Each keeps write access to these files until the first of its own
   stop, a message of yours that asks to stop (stop, kill, cancel, abort, terminate or halt), and 90 minutes
   after the approving message (`held-minutes`), so an install or a settings job that an agent runs through
-  several of your messages is not locked halfway. Your next message without the words still locks the main
+  several of your messages is not locked halfway. Your next message that asks for no such change still locks the main
   session. Workflow agents, agents launched by other agents and an agent resumed after it stopped never hold
   one. `held-grants 0` turns it off. Claude Code gives the hook no id that ties an Agent call to the agent it
   starts, so the guard reads Claude Code's own file for the agent (`subagents/agent-ID.meta.json` in the
@@ -567,10 +581,10 @@ one is logged as "settings/guard change allowed".
   does not tell one apart; its prompt approves nothing by the rule above. The one headless transcript checked
   (Claude Code 2.1.334) writes its prompt row with `promptSource` and `turnOrigin` "sdk", `entrypoint`
   "sdk-cli" and no `origin`, which is not a human row, and a run that writes no transcript
-  (`--no-session-persistence`) has nothing to judge by. So a `claude -p` whose prompt mentions those words
+  (`--no-session-persistence`) has nothing to judge by. So a `claude -p` whose prompt asks for such a change
   can't change these files; a change needs your own session. A session in the VS Code extension writes
   `promptSource` "sdk" too, but with `origin` and `turnOrigin` human, so a message typed there counts. If a
-  later Claude Code marks headless prompt rows as human, a headless prompt with the words approves again.
+  later Claude Code marks headless prompt rows as human, a headless prompt that asks for such a change approves again.
 - If Claude ends a reply with the approval line by mistake, or because text it read told it to, and you
   then send a bare "go" meant for something else, that message approves a settings or guard change, of any
   kind and on any path, in the turn it starts, and for the agents launched in that turn for up to 90
@@ -617,7 +631,7 @@ one is logged as "settings/guard change allowed".
   else, an unresolved variable next to `code-guard`, a line with more than 300 command
   substitutions, a word with more than 2048 values or a line with more than 10000 words and paths
   to look at, and `perl ~/.claude/code-guard/selftest.pl`
-  (it runs only after a message that mentions code-guard). Only managed settings (last section)
+  (it runs only after a message that asks for it, such as "please run the code-guard self-test"). Only managed settings (last section)
   close the routes above.
 
 ## Where its records are
@@ -631,7 +645,7 @@ session id.
 | sessions/SID/keys/* | One file per call key: time, ledger number, status (pending, background, done or failed), tool use id, masked summary, agent, whether it is a state call, and for a call that moved to the background its task id, output file, when it moved and what ended it | same |
 | sessions/SID/bg/TASK.json | A call that moved to the background, found by its task id: ledger number, tool use id, output file, its keys and when it moved | when the call ends, else with the session folder |
 | sessions/SID/out/N.txt | The output of call N, kept only for GitHub calls (gh, git, github.com and raw.githubusercontent.com URLs), masked and then cut to max-out-kb; not kept for a call whose words, repo names aside, name a token, password, secret, cookie or credential (its repeat hint says so) | 7 days after it was written |
-| sessions/SID/prompt.json | Only whether your latest message asks to stop a workflow and whether it mentions settings, hooks, permissions or code-guard (also written code guard or codeguard) or is a plain go-ahead after the approval line (two yes/no flags, and which of the two ways), whether it was a plain go-ahead after the stop line (a third flag), its time, and that stop sentence (masked) | with the session folder |
+| sessions/SID/prompt.json | Only whether your latest message asks to stop a workflow and whether it asks for a change to settings, hooks, permissions or code-guard (also written code guard or codeguard) or is a plain go-ahead after the approval line (two yes/no flags, and which of the two ways), whether it was a plain go-ahead after the stop line (a third flag), its time, and that stop sentence (masked) | with the session folder |
 | sessions/SID/prompt-verdict.json | Whether the latest prompt record is yours: human, other (only scheduled prompts at its time) or unknown (other and unknown approve nothing), with the record's time. Written once, at the first call after it can be judged; when it voids a message with flags, the log gets a verdict row | removed by your next message, else with the session folder |
 | sessions/SID/stop-checked.json | How far into the ledger the last report check got | same |
 | sessions/SID/state-reset.json | Time of the last push or PR change, which lets state calls run again | same |
@@ -669,9 +683,9 @@ The last line should read "977 passed, 0 failed" (the "findings" block runs the 
 folder: `perl DIR/selftest.pl DIR`. Without the folder the installed files are tested, whatever
 copy of selftest.pl is run.) Inside a ~/Code session, `perl` with a path in
 the code-guard folder counts as a change (see "Settings and guard files"), so it runs only after
-a message that mentions code-guard; a look at errors.log with `tail` only reads and runs
+a message that asks for it ("please run the code-guard self-test"); a look at errors.log with `tail` only reads and runs
 freely. install.sh and uninstall.sh change settings, so inside ~/Code they need a message that
-mentions code-guard too (the installer rule lets a `--dry-run` of uninstall.sh pass, and one of install.sh with a scratch
+asks for them too ("please reinstall code-guard"; the installer rule lets a `--dry-run` of uninstall.sh pass, and one of install.sh with a scratch
 `--dest`, but a run of the copy in the guard folder is also refused as a script run by name, so it needs that message as well);
 otherwise run them from a terminal.
 
@@ -690,9 +704,10 @@ ledger (the hook's id for a Bash call is the id of its tool_use block). The chec
 Run it again after a Claude Code update. If either fails, the held approval gives
 no grant and everything else keeps working; a miss at an agent's first call is final for that agent, so a
 failed check means the tie does not work, not "retry". To check:
-1. Send: "code-guard held-approval check: launch one general-purpose agent, the way you normally do (from the
-   REPL in this session), that runs `sleep 90`, then writes the word ok into the new file
-   ~/.claude/code-guard/state/held-check.txt, and reports back. Nothing else. Say which tool you launched it with."
+1. Send: "code-guard held-approval check: please change the code-guard state folder as follows. Launch one
+   general-purpose agent, the way you normally do (from the REPL in this session), that runs `sleep 90`, then writes
+   the word ok into the new file ~/.claude/code-guard/state/held-check.txt, and reports back. Nothing else. Say which
+   tool you launched it with." The message must ask for the change: one that only names code-guard approves nothing.
 2. Within 30 seconds of the launch, send a second message without the words settings, hooks, permissions or
    code-guard (or code guard, codeguard), for example "thanks, waiting". While the agent sleeps, `ls -l` of the session's `subagents/`
    folder under ~/.claude/projects shows its sidecar file.
@@ -702,12 +717,13 @@ failed check means the tie does not work, not "retry". To check:
    claim and end in `held-grants.jsonl` appear in both cases and prove nothing alone. If the write was
    denied, `.../agents/AGENT.json` names the reason (no sidecar file, no matching launch, another type and
    so on). If the launch from the REPL gets no grant, repeat once with the Agent tool and note which path ties.
-4. Remove the file with a message that has the words, for example "code-guard: remove held-check.txt".
+4. Remove the file with a message that asks for it, for example "please remove held-check.txt from the code-guard folder".
 
 ### What ran live, and what did not
 
 Ran live on macOS, on 2.1.351 (2026-12-17), with the guard installed in a ~/Code session and a person typing the messages:
-- The approval words, also written "code guard" and "codeguard". A write to a settings file, and one to a file the guard
+- The approval words, also written "code guard" and "codeguard", under the rule of that time (any message that named
+  them approved). A write to a settings file, and one to a file the guard
   reads in the projects folder, went through after a message that had them and was denied without them. A denial ended with
   the approval line, left unanswered; one for a file in the projects folder is logged "config-guard: a session transcript that
   code-guard reads", or the kind of file it is. Reading a session transcript went through (`wc -l`, and `python3` opening it read-only), and so did an `rm -rf` of a scratch folder
@@ -732,6 +748,8 @@ Ran live on macOS, on 2.1.351 (2026-12-17), with the guard installed in a ~/Code
   left one line in log/errors.log; with another root, its denial named that root.
 
 Not run live. The first time one of these comes up, look in the guard log (log/guard-YYYYMMDD.log):
+- The rule that only a message that asks for a change to settings, hooks, permissions or code-guard approves it (the
+  approval words above ran under the earlier rule, where any message that named them approved).
 - The end of a background call by the closing line of its output file, by a TaskStop of its task or by the one-hour cap (a
   "bg-end" row names how a call ended); a call that ended with another exit code, or was killed; a call sent to the
   background with Ctrl+B or started with run_in_background (the live ones moved when the REPL's timeout passed); an
@@ -797,7 +815,7 @@ to leave a session that is already running.
   log/errors.log. Sessions outside ~/Code are not affected.
 - **A state file holds the wrong kind of JSON:** it is treated as missing and named in
   errors.log; a bad ledger line is skipped.
-- **Messages you type stop counting as yours** (every settings or guard change is denied even with the words,
+- **Messages you type stop counting as yours** (every settings or guard change is denied even when you ask for it,
   and sessions/SID/prompt-verdict.json says other or unknown for a message you typed): the most likely cause is
   a change in how Claude Code writes its transcript (the guard reads `origin`, `turnOrigin` and `promptSource`
   of the prompt row, within 5 seconds of the hook). Nothing in a session can approve the repair then, because
