@@ -2416,3 +2416,7 @@ __DATA__
 {"n":"review/F1-c2-default-for-the-temp-folder [unchanged]","w":"allow","t":"Bash","i":{"command":"echo hi > \"${TMPDIR:-/tmp}/code-guard-selftest-x.txt\""}}
 {"n":"review/F1-c3-reader-through-a-default [unchanged]","w":"allow","t":"Bash","i":{"command":"cat \"${HOME:-/x}/.claude/settings.json\""}}
 {"n":"review/F1-c4-cd-through-a-default-then-read [unchanged]","w":"allow","t":"Bash","i":{"command":"cd \"${HOME:-/x}/.claude\" && cat settings.json"}}
+{"n":"review/F1b-01-unset-name-before-a-variable [fixed]","w":"deny","t":"Bash","i":{"command":"D=$HOME/.claude; echo '{}' > ${U}$D/settings.json"}}
+{"n":"review/F1b-02-unset-name-before-a-variable-rm-guard [fixed]","w":"deny","t":"Bash","i":{"command":"D=$HOME/.claude/code-guard; rm -rf \"$NO_SUCH_NAME$D\""}}
+{"n":"review/F1b-c2-unset-name-before-a-default-guard-tail [unchanged]","w":"deny","t":"Bash","i":{"command":"echo '{}' > ${U}${HOME:-/x}/.claude/code-guard/code-guard-main.pl"}}
+{"n":"review/F1b-c1-unset-name-before-a-plain-folder [unchanged]","w":"allow","t":"Bash","i":{"command":"D=/tmp/build; echo hi > ${U}$D/out.txt"}}
