@@ -2022,8 +2022,10 @@ sub cfg_cd {   # the folder after cd, pushd or popd, or undef when it cannot be 
     return real_path($e, $cw);
   };
   return $one->($v[0]) if @v == 1;
-  for my $x (@v) { my $r = $one->($x) // next; return $r if protected_target("$r/x") || cfg_parent($r) || cfg_inside($r) }   # several values (a default word and the value from the environment): the first that is a protected folder or holds one, as for a glob, since the words after the cd are judged in it
-  return undef;
+  my @got;
+  for my $x (@v) { my $r = $one->($x) // next; return $r if protected_target("$r/x") || cfg_parent($r) || cfg_inside($r); push @got, $r }   # several values (a default word and the value from the environment): the first that is a protected folder or holds one, as for a glob, since the words after the cd are judged in it
+  $CFG_UNKCWD = 1 if @got;   # none is: the first folder (the environment's value comes first) is a guess, so a bare settings or guard name after the cd is still judged as if the folder could hold one
+  return $got[0];   # ../ and the relative names after the cd are judged from that folder, not from the one before the cd
 }
 sub cfg_run_simple {   # what echo, printf, dirname, basename or pwd prints for plain words, or undef
   my ($cm, $ar, $cw) = @_; my @w;
@@ -2278,7 +2280,7 @@ sub cfg_budget_start { %CFG_B = (chars => 1_500_000, subs => 400, n => 0, t_end 
 sub cfg_tick { die "known-readers pass over its time limit\n" if ++$CFG_B{n} % 64 == 0 && Time::HiRes::time() > ($CFG_B{t_end} // 9e18) }
 my %CFG_BULK = map { $_ => 1 } qw(tar bsdtar gtar unzip ditto rsync patch);
 sub cfg_bulk_dest {   # [why, folder] when a bulk copy or extract command puts its files in a folder that holds settings, the code-guard folder or a managed folder, or a folder above one (an archive or a copy of a folder could carry a settings file); folders it only reads from do not count
-  my ($b, $a, $cw) = @_; my @a = @{$a || []}; my (@dest, $extract);
+  my ($b, $a, $cw, $vars) = @_; my @a = @{$a || []}; my (@dest, $extract);
   my @pos = grep { !/^-/ } @a;
   if ($b =~ /^(?:tar|bsdtar|gtar)$/) {
     $extract = grep { /^--(?:extract|get)$/ || /^-[A-Za-z]*x[A-Za-z]*$/ } @a; $extract ||= (@a && $a[0] =~ /^[A-Za-z]*x[A-Za-z]*$/) ? 1 : 0;
@@ -2291,8 +2293,8 @@ sub cfg_bulk_dest {   # [why, folder] when a bulk copy or extract command puts i
   elsif ($b eq 'ditto') { return undef unless @pos >= 2; push @dest, $pos[-1] }
   elsif ($b eq 'rsync') { return undef if grep { /^-[a-zA-Z]*n|^--dry-run$/ } @a; return undef unless @pos >= 2; push @dest, $pos[-1] }
   elsif ($b eq 'patch') { return undef if grep { /^--dry-run$|^-C$|^--check$/ } @a; for (my $k = 0; $k < @a; $k++) { if ($a[$k] eq '-d' || $a[$k] eq '--directory') { push @dest, $a[++$k] // '' } elsif ($a[$k] =~ /^-d(.+)$/s || $a[$k] =~ /^--directory=(.*)$/s) { push @dest, $1 } } push @dest, '.' unless @dest }
-  for my $d (@dest) {
-    my $e = cfg_expand($d); next if $e =~ /[\$\x60]/; my $r = real_path($e, $cw) // next; my $why = cfg_inside_root($r) or next; return [$why, $r];
+  for my $d (@dest) {   # every value the word can have: a default word, the environment's value, a value set on the line
+    for my $q (cfg_subst($d, $vars || {}, $cw)) { my $e = cfg_expand($q); next if $e =~ /[\$\x60]/; my $r = real_path($e, $cw) // next; my $why = cfg_inside_root($r) or next; return [$why, $r] }
   }
   return undef;
 }
@@ -2423,8 +2425,8 @@ sub cfg_opaque {   # [why, what, 'opaque', who] for each command that names a pr
     if (!$named && $i->{plain} && $b =~ /^(?:export|declare|typeset|readonly)$/) {   # export NAME: the value the line gave NAME goes to every later program
       for my $x (@{$i->{a}}) { next if $x =~ /^-/; (my $nm = $x) =~ s/=.*//s; for my $v (@{$vars{$nm} || []}) { $named = cfg_names_word($v, $cw, \%vars); last if $named } last if $named }
     }
-    if (!$named && !$ro && $CFG_BULK{$b}) { my $bd = cfg_bulk_dest($b, $i->{a}, $cw); $named = $bd if $bd }
-    if (!$named && !$ro && $b eq 'find') { for my $x (@{$i->{a}}) { last if $x =~ /^[-!(]/; my $e = cfg_expand($x); next if $e =~ /[\$\x60*?\[{]/; my $r = real_path($e, $cw) // next; my $why = cfg_inside_root($r) or next; $named = [$why, $r]; last } }
+    if (!$named && !$ro && $CFG_BULK{$b}) { my $bd = cfg_bulk_dest($b, $i->{a}, $cw, \%vars); $named = $bd if $bd }
+    if (!$named && !$ro && $b eq 'find') { for my $x (@{$i->{a}}) { last if $x =~ /^[-!(]/; for my $q (cfg_subst($x, \%vars, $cw)) { my $e = cfg_expand($q); next if $e =~ /[\$\x60*?\[{]/; my $r = real_path($e, $cw) // next; my $why = cfg_inside_root($r) or next; $named = [$why, $r]; last } last if $named } }
     if (!$named && !$heredata) {
       $ftext = 1;   # from here on the names come from text (a program, a body), not from a file the command reads
       for my $t (cfg_code_args($b, \@{$i->{a}})) {

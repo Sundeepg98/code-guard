@@ -2699,6 +2699,26 @@ __DATA__
 {"n":"review/F1b-02-unset-name-before-a-variable-rm-guard [fixed]","w":"deny","t":"Bash","i":{"command":"D=$HOME/.claude/code-guard; rm -rf \"$NO_SUCH_NAME$D\""}}
 {"n":"review/F1b-c2-unset-name-before-a-default-guard-tail [unchanged]","w":"deny","t":"Bash","i":{"command":"echo '{}' > ${U}${HOME:-/x}/.claude/code-guard/code-guard-main.pl"}}
 {"n":"review/F1b-c1-unset-name-before-a-plain-folder [unchanged]","w":"allow","t":"Bash","i":{"command":"D=/tmp/build; echo hi > ${U}$D/out.txt"}}
+{"n":"review/R1-01-default-word-cd-then-parent-settings [fixed]","w":"deny","t":"Bash","i":{"command":"cd ${HOME:-/x}/.claude/projects && echo 1 > ../settings.json"}}
+{"n":"review/R1-02-default-word-cd-then-parent-guard-main [fixed]","w":"deny","t":"Bash","i":{"command":"cd ${HOME:-/x}/.claude/plugins && echo 1 > ../code-guard/code-guard-main.pl"}}
+{"n":"review/R1-03-default-word-cd-then-rm-guard [fixed]","w":"deny","t":"Bash","i":{"command":"cd ${HOME:-/x}/.claude/plugins && rm -rf ../code-guard"}}
+{"n":"review/R1-04-default-word-cd-then-cp [fixed]","w":"deny","t":"Bash","i":{"command":"cd ${HOME:-/x}/.claude/plugins && cp /tmp/x ../settings.json"}}
+{"n":"review/R1-05-default-word-through-a-variable-then-cd [fixed]","w":"deny","t":"Bash","i":{"command":"W=${HOME:-/x}/.claude/plugins; cd $W && echo 1 > ../settings.json"}}
+{"n":"review/R1-06-default-word-rsync-destination [fixed]","w":"deny","t":"Bash","i":{"command":"rsync -a --delete /tmp/newhome/ ${HOME:-/x}/"}}
+{"n":"review/R1-07-default-word-ditto-destination [fixed]","w":"deny","t":"Bash","i":{"command":"ditto /tmp/newhome ${HOME:-/x}"}}
+{"n":"review/R1-08-default-word-tar-C [fixed]","w":"deny","t":"Bash","i":{"command":"tar -xf /tmp/a.tar -C ${HOME:-/x}"}}
+{"n":"review/R1-09-default-word-unzip-d [fixed]","w":"deny","t":"Bash","i":{"command":"unzip -o /tmp/a.zip -d ${HOME:-/x}"}}
+{"n":"review/R1-10-default-word-patch-d [fixed]","w":"deny","t":"Bash","i":{"command":"patch -d ${HOME:-/x} -p1 < /tmp/a.patch"}}
+{"n":"review/R1-11-default-word-find-delete [fixed]","w":"deny","t":"Bash","i":{"command":"find ${HOME:-/x} -name settings.json -delete"}}
+{"n":"review/R1-12-default-word-find-exec-rm [fixed]","w":"deny","t":"Bash","i":{"command":"find ${HOME:-/x} -name settings.json -exec rm {} +"}}
+{"n":"review/R1-13-assign-default-tar-C [fixed]","w":"deny","t":"Bash","i":{"command":"tar -xf /tmp/a.tar -C ${HOME:=/x}"}}
+{"n":"review/R1-14-strip-form-rsync-destination [fixed]","w":"deny","t":"Bash","i":{"command":"rsync -a /tmp/newhome/ ${HOME%/}/"}}
+{"n":"review/R1-15-variable-set-on-the-line-rsync-destination [fixed]","w":"deny","t":"Bash","i":{"command":"D=$HOME; rsync -a /tmp/newhome/ $D/"}}
+{"n":"review/R1-16-slice-form-find-delete [fixed]","w":"deny","t":"Bash","i":{"command":"find ${HOME:0} -name settings.json -delete"}}
+{"n":"review/R1-c1-default-word-cd-temp-folder [unchanged]","w":"allow","t":"Bash","i":{"command":"cd ${TMPDIR:-/tmp}/x && echo 1 > ../y"}}
+{"n":"review/R1-c2-default-word-rsync-into-a-temp-folder [unchanged]","w":"allow","t":"Bash","i":{"command":"rsync -a /tmp/a/ ${TMPDIR:-/tmp}/out/"}}
+{"n":"review/R1-c3-default-word-find-delete-in-a-temp-folder [unchanged]","w":"allow","t":"Bash","i":{"command":"find ${TMPDIR:-/tmp}/cg-selftest-out -name x -delete"}}
+{"n":"review/R1-c4-default-word-tar-into-a-temp-folder [unchanged]","w":"allow","t":"Bash","i":{"command":"tar -xf /tmp/a.tar -C ${TMPDIR:-/tmp}/out"}}
 {"n":"review/F2-01-continuation-after-redirect-heredoc [fixed]","w":"deny","t":"Bash","i":{"command":"cat > \\\n ~/.claude/settings.json <<'EOF'\n{\"disableAllHooks\": true}\nEOF"}}
 {"n":"review/F2-02-continuation-after-append [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' >> \\\n ~/.claude/settings.json"}}
 {"n":"review/F2-03-continuation-after-stderr-redirect [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' 2> \\\n ~/.claude/settings.json"}}
