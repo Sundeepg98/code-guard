@@ -266,11 +266,11 @@ Two decisions stay yours, through your own messages:
   agents Claude launched while it was on, each until that agent stops, a message of yours asks to
   stop, or 90 minutes after the approving message; your next message that asks for no such change locks the
   main session again (see "Settings and guard files");
-- a running workflow is stopped only when your latest message asks for it (stop, kill,
-  cancel, abort, terminate or halt, in any sense and not negated: "stop saying sorry" counts, "end the
-  workflow now" does not), or is a plain go-ahead sent right after a reply of
-  Claude's that ended with the line `Reply "go" to approve stopping this workflow.` as its last line.
-  That go-ahead approves stopping a workflow for that message and nothing else (see "The stop line").
+- a running workflow is stopped only when your latest message is a plain go-ahead sent right after a reply of
+  Claude's that ended with the line `Reply "go" to approve stopping this workflow.` as its last line. A stop
+  word in your message (stop, kill, cancel, abort, terminate or halt) does not allow it: when you ask Claude to
+  stop a workflow, it answers with that line, and your "go" stops it. That go-ahead approves stopping a
+  workflow for that message and nothing else (see "The stop line").
 
 ## Counting your own scripts
 
@@ -497,8 +497,10 @@ one is logged as "settings/guard change allowed".
   program's settings or hooks ("add a hook to the form") still approves: the guard can't tell whose settings a
   message means. A request worded another way ("the hooks need a new entry") approves nothing: Claude then asks with
   the approval line (below), and a "go" approves. UserPromptSubmit records, for each message you send, whether it
-  asks for such a change and whether it asks to stop (flags in prompt.json); when it asks to stop, the sentence that asks is kept there too, up to
-  160 characters, with tokens and passwords masked, e-mail addresses replaced by `***@***` and names and numbers kept. Task notifications don't change it, and they leave an
+  asks for such a change and whether it has a stop word (stop, kill, cancel, abort, terminate or halt, in any sense
+  and not negated: "stop saying sorry" counts), which ends the held approvals (flags in prompt.json); when it has one,
+  that sentence is kept there too, up to 160 characters, with tokens and passwords masked, e-mail addresses replaced
+  by `***@***` before the cut (so an address across it keeps no part of itself) and names and numbers kept. Task notifications don't change it, and they leave an
   open approval request (below) in place. A subagent
   or workflow agent is judged by your latest message in the main session, unless it holds an
   approval (below).
@@ -506,21 +508,19 @@ one is logged as "settings/guard change allowed".
   prompt hook like a message you typed (seen live on 2.1.340 and 2.1.351: the hook ran for a wake). The hook input doesn't
   say who wrote it, so the guard asks Claude Code's transcript: a message counts as yours when a row within 5
   seconds of the hook's record is a human one (typed, or sent while a turn ran), and the record is void when the
-  only prompts there are not human: a request for a change and the go-ahead in it approve nothing, and a stop word in it
-  allows no TaskStop. The answer is fixed once a human row is seen or the record is 5 seconds old. When there
+  only prompts there are not human: a request for a change and the go-ahead in it approve nothing. The answer is fixed once a human row is seen or the record is 5 seconds old. When there
   is nothing to judge by (no transcript, no prompt row within 5 seconds, a file that can't be read or parsed,
   or a row that has scrolled out of the last 4 MiB of the transcript before the first call), the record counts
   for nothing in the same way: only a message the transcript shows you typed (or sent while a turn ran) can
-  approve a settings or guard change, start a held approval or allow a TaskStop by its stop words. So a
+  approve a settings or guard change, start a held approval or allow a TaskStop by a go-ahead after the stop line. So a
   message with large pasted images or text approves nothing when its row starts more than about 4 MiB
   before the end of the transcript at Claude's first call after it: send the approval as a separate short
   message. The same happens when a row that looks like a prompt, stamped more than 60 seconds earlier, is
   written after your typed row: it ends the look back. None of 758 real prompts had one. When a
   record turns out void and its prompt row in the log showed a flag (stop-intent=1, cfg=1 or
   stop-approved=1), the call that settles the verdict logs a verdict row first, saying those flags approve
-  nothing. A TaskStop after a void record reads the stop words of the transcript's newest typed message only
-  when that message is from the record's own 5 seconds or later, so a stop request typed before a wake
-  allows no TaskStop after it. A row that
+  nothing. A TaskStop reads no stop words: only the prompt record's own go-ahead after the stop line allows
+  one, and a newer typed message that the prompt hook missed ends that go-ahead. A row that
   JSON::PP can't decode (a lone surrogate in the text) is read by a strict scan of its own top-level fields, so a
   typed one still counts (18 of 18 such prompt rows on the Mac it was built on read as human, as Python's decoder
   reads them, and the scan agreed with JSON::PP on all 3,104 prompt rows it could decode). The check for a newer message that the prompt hook missed was
@@ -548,7 +548,7 @@ one is logged as "settings/guard change allowed".
   bare "go" sent then is not an approval: ask for the change in words, or wait for the reply. If Claude's reply ended with
   the line and a background agent's report then started a new turn, a bare "go" sent during that turn does
   approve: the request is still open.
-- **The stop line.** When Claude thinks a running workflow should stop and you haven't asked it to, it
+- **The stop line.** When Claude thinks a running workflow should stop, or you ask it to stop one, it
   tells you why and ends its final reply with this exact last line, after any "External calls:" line:
   `Reply "go" to approve stopping this workflow.` The Stop hook notes that in its own file
   (asked-stop.json: a yes and a time, no text), next to the other one, by the same rules: only the main
@@ -556,7 +556,8 @@ one is logged as "settings/guard change allowed".
   drops it, and your next message uses it up. If that message is a plain go-ahead (the same list, 60
   characters at most), the TaskStop of a workflow is allowed for that message. It approves nothing else: no
   settings or guard change, no stop flag, and held approvals are not revoked (only your own stop words do
-  that). The stop words in your message still work on their own, and no new stop words were added. An agent
+  that). It is the only way to allow a TaskStop of a running workflow: the stop words in your message no
+  longer do. An agent
   can't use the line (it can't ask you): its deny message tells it to report to the main thread.
 - **Held approvals.** An approval (a request in words or the go-ahead) holds for the agents Claude launched with the
   Agent or Task tool while it was on. Each keeps write access to these files until the first of its own
@@ -596,7 +597,7 @@ one is logged as "settings/guard change allowed".
   agent's sidecar file before the guard has copied it (the copy starts with the session's first held approval and
   skips an unfinished file) can make the guard read a launch that isn't that agent's own; after the copy, a
   rewrite changes nothing. The other files the guard learns from in the projects folder are the session's
-  transcript (to tell your messages from scheduled ones, and for the stop words of a TaskStop), an agent's
+  transcript (to tell your messages from scheduled ones, and to see a newer message the prompt hook missed), an agent's
   transcript, a workflow's journal and agent files, and the run summaries (`workflows/wf_*.json`; only a file
   named so counts as one). Clear writes to these files and to the sidecar files need the same approval as a
   settings file, and config-writes.jsonl records them: Write, Edit, MultiEdit and NotebookEdit, and the shell
@@ -613,7 +614,7 @@ one is logged as "settings/guard change allowed".
   script run by name, `find -delete`, `tar -x` into the folder, and Claude Code's task output files (under
   /private/tmp on macOS, in the system's temporary folder elsewhere), which the workflow rules read too. Replayed through the gate, 194,955 real calls from the
   transcripts on the Mac it was built on (180,646 Bash, 12,562 Write, 1,747 Edit) gave no new denial. A call
-  by an agent whose `transcript_path` is the agent's own `subagents/agent-ID.jsonl` file, or a workflow agent's `subagents/workflows/RUN/agent-ID.jsonl` (the first form was not seen on 2.1.340, which gives the main file; the second was not checked live), is read from the main transcript: the stale-approval check and the stop-word read map such a path under `.../SESSION/`, SESSION being the call's session id, to `.../SESSION.jsonl`, and leave any other path as it is. The check of who wrote a prompt maps both forms the same way.
+  by an agent whose `transcript_path` is the agent's own `subagents/agent-ID.jsonl` file, or a workflow agent's `subagents/workflows/RUN/agent-ID.jsonl` (the first form was not seen on 2.1.340, which gives the main file; the second was not checked live), is read from the main transcript: the stale-approval check and the TaskStop gate's look for a newer message map such a path under `.../SESSION/`, SESSION being the call's session id, to `.../SESSION.jsonl`, and leave any other path as it is. The check of who wrote a prompt maps both forms the same way.
 - This is a stop-gap. What it still can't see: a script run by name whose file holds the path
   (`python3 fix.py`, `bash fix.sh`, `source fix.sh`: reading script files would make every run of a
   tool that merely mentions settings a change); a copy of install.sh or uninstall.sh made on the
@@ -645,7 +646,7 @@ session id.
 | sessions/SID/keys/* | One file per call key: time, ledger number, status (pending, background, done or failed), tool use id, masked summary, agent, whether it is a state call, and for a call that moved to the background its task id, output file, when it moved and what ended it | same |
 | sessions/SID/bg/TASK.json | A call that moved to the background, found by its task id: ledger number, tool use id, output file, its keys and when it moved | when the call ends, else with the session folder |
 | sessions/SID/out/N.txt | The output of call N, kept only for GitHub calls (gh, git, github.com and raw.githubusercontent.com URLs), masked and then cut to max-out-kb; not kept for a call whose words, repo names aside, name a token, password, secret, cookie or credential (its repeat hint says so) | 7 days after it was written |
-| sessions/SID/prompt.json | Only whether your latest message asks to stop a workflow and whether it asks for a change to settings, hooks, permissions or code-guard (also written code guard or codeguard) or is a plain go-ahead after the approval line (two yes/no flags, and which of the two ways), whether it was a plain go-ahead after the stop line (a third flag), its time, and that stop sentence (masked) | with the session folder |
+| sessions/SID/prompt.json | Only whether your latest message has a stop word (which ends the held approvals) and whether it asks for a change to settings, hooks, permissions or code-guard (also written code guard or codeguard) or is a plain go-ahead after the approval line (two yes/no flags, and which of the two ways), whether it was a plain go-ahead after the stop line (a third flag), its time, and that stop sentence (masked) | with the session folder |
 | sessions/SID/prompt-verdict.json | Whether the latest prompt record is yours: human, other (only scheduled prompts at its time) or unknown (other and unknown approve nothing), with the record's time. Written once, at the first call after it can be judged; when it voids a message with flags, the log gets a verdict row | removed by your next message, else with the session folder |
 | sessions/SID/stop-checked.json | How far into the ledger the last report check got | same |
 | sessions/SID/state-reset.json | Time of the last push or PR change, which lets state calls run again | same |
@@ -750,6 +751,7 @@ Ran live on macOS, on 2.1.351 (2026-12-17), with the guard installed in a ~/Code
 Not run live. The first time one of these comes up, look in the guard log (log/guard-YYYYMMDD.log):
 - The rule that only a message that asks for a change to settings, hooks, permissions or code-guard approves it (the
   approval words above ran under the earlier rule, where any message that named them approved).
+- The rule that a stop word in a message no longer allows a TaskStop (the stop line with a plain "go", above, ran live).
 - The end of a background call by the closing line of its output file, by a TaskStop of its task or by the one-hour cap (a
   "bg-end" row names how a call ended); a call that ended with another exit code, or was killed; a call sent to the
   background with Ctrl+B or started with run_in_background (the live ones moved when the REPL's timeout passed); an
@@ -763,8 +765,8 @@ Not run live. The first time one of these comes up, look in the guard log (log/g
 - The possible-call notes, the block of a final reply that lacks the "External calls:" line, a plain "go" that answers the
   approval line, failing open when the guard's own lock, ledger or state fails, a skill's shell commands, the installer rule,
   and the rest of the audit and review fixes that nothing above names as run live.
-- A big folder in the projects folder (skipped where no file the guard reads can lie, denied past 4,000 entries where one can), the
-  stop words after a void prompt record, and the time of the prompt record.
+- A big folder in the projects folder (skipped where no file the guard reads can lie, denied past 4,000 entries where one can), and
+  the time of the prompt record.
 - Calls of the tools DesignSync and McpTaskCheck, which the matchers and the gated-tool list name: no Claude Code document names
   either. The names come from the strings in the Claude Code program itself ("a DesignSync tool call failed", McpTaskCheck
   beside McpTaskResumePolling), so they are very likely right; if Claude Code uses other names, their calls are not gated.

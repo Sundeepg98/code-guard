@@ -23,7 +23,7 @@ The table at the end says which part of code-guard checks each rule and what Cla
 ## Workflows (main session only)
 
 - Run one workflow at a time.
-- Never stop a running workflow unless the user says to. When you think one should stop and the user hasn't asked, say why and end the reply with this exact line as its last line, after any `External calls:` line:
+- Never stop a running workflow unless the user approves it with a plain "go" to this line. When you think one should stop, or the user asks you to stop one, say why and end the reply with this exact line as its last line, after any `External calls:` line:
 
       Reply "go" to approve stopping this workflow.
 
@@ -39,7 +39,7 @@ The table at the end says which part of code-guard checks each rule and what Cla
 | No `External calls:` line | `Stop` hook | The final reply is blocked once per session; the block lists the calls |
 | A change to settings or the guard folder without approval | Settings gate, before Write, Edit and the shell tools | Refused, with what to do instead: read with `cat` or `jq`, or ask with the exact line above. A message of yours that asks for such a change in words that name settings, hooks, permissions or code-guard (also code guard, codeguard), such as "please update the hooks", or a plain "go" after that line, lets it through |
 | A second workflow while one runs; `resumeFromRunId` | Workflow gate | Refused, naming the run that is going |
-| `TaskStop` of a running workflow | TaskStop gate | Refused unless the user's latest message asks to stop it, or is a plain "go" after the stop line |
+| `TaskStop` of a running workflow | TaskStop gate | Refused unless the user's latest message is a plain "go" after the stop line (a stop word in a message does not count) |
 | An identical relaunch of a stopped run | Relaunch hint | Refused once, naming the run, the finished agents and the unfinished items |
 
 INSTALL.md has the whole list, with the limits of each rule.

@@ -4,8 +4,8 @@
 #     clone); hint once on an exact repeat of a call, or of one still running, in this session and then let it through; record every call in a per-session
 #     ledger and save its output; nudge once per session when the main thread's final reply doesn't list real calls. These waste rules fail open: when the
 #     guard's own lock, ledger or state fails, errors.log gets a line and the call goes through.
-#   Rule set 2, workflows: one Workflow at a time; no TaskStop on a running workflow unless the user's latest message asks to
-#     stop it (or is a plain go-ahead right after the stop line); no resumeFromRunId; a hint, once, on an identical relaunch of a stopped run that has
+#   Rule set 2, workflows: one Workflow at a time; no TaskStop on a running workflow unless the user's latest message is a plain
+#     go-ahead right after the stop line (a stop word in a message does not count); no resumeFromRunId; a hint, once, on an identical relaunch of a stopped run that has
 #     finished agents (proxy); an advisory note for the judgment rule (proxy, never blocks).
 package CodeGuard;
 use strict; use warnings;
@@ -948,14 +948,14 @@ sub plain_go_ahead {   # a short reply that only agrees: "ok", "yes", "go", "go 
 
 # ---------- UserPromptSubmit ----------
 my $STOPW = qr/\b(?:stop|kill|cancel|abort|terminate|halt)\b/;
-sub stop_intent {   # (1, the sentence that asks to stop) or (0, undef)
+sub stop_intent {   # (1, the sentence with a stop word) or (0, undef): a stop word ends the held approvals; it allows no TaskStop (F11)
   my $t = shift // '';
   my $neg = qr/\b(?:don'?t|dont|do not|never|no need to|not|shouldn'?t|should not|without|nor)\s+(?:\w+\s+){0,2}(?:stop|kill|cancel|abort|terminate|halt)\b/;
   for my $snt (split /(?<=[.!?])\s+|\n+/, $t) {
     (my $l = lc $snt) =~ s/\btask_?stop\b//g;
     next unless $l =~ $STOPW;
     $l =~ s/$neg//g;
-    if ($l =~ $STOPW) { (my $c = clip($snt, 160)) =~ s/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/***@***/g; return (1, $c) }   # the stored sentence also drops e-mail addresses
+    if ($l =~ $STOPW) { (my $c = $snt) =~ s/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/***@***/g; return (1, clip($c, 160)) }   # the stored sentence also drops e-mail addresses, before the cut: an address across it keeps no part of itself
   }
   return (0, undef);
 }
@@ -1066,11 +1066,8 @@ sub latest_user_intent {
     my $raw = read_json(sdir() . '/prompt.json'); my $re = $raw ? $raw->{epoch} : undef;
     undef $tr if defined $re && !ref $re && $re =~ /^\d+(?:\.\d+)?$/ && ($tr->{epoch} // 0) < $re - 5;
   }
-  if ($tr && (!$rec || $tr->{epoch} > ($rec->{epoch} // 0) + 2)) {
-    my ($s, $sent) = stop_intent($tr->{text});
-    return ({stop => $s, sentence => $sent, ts => $tr->{ts}}, 'transcript');
-  }
-  return ({%$rec, sentence => $rec->{stop_sentence}}, 'UserPromptSubmit record') if $rec;
+  return ({ts => $tr->{ts}}, 'transcript') if $tr && (!$rec || $tr->{epoch} > ($rec->{epoch} // 0) + 2);   # a newer typed message that the prompt hook missed is the latest one: no go-ahead after the stop line, whatever it says (a stop word allows no TaskStop, F11)
+  return ($rec, 'UserPromptSubmit record') if $rec;
   return ({stop => 0}, 'none');
 }
 
@@ -1338,18 +1335,17 @@ sub taskstop_pre {
   if ($wf->{tracked}) { my ($alive) = wf_alive($wf); return undef unless $alive }
   elsif (!$wf->{running}) { return undef }
   my ($u, $src) = latest_user_intent($in);
-  if ($u->{stop}) { $LOG{why} = "workflow stop allowed: the user's latest message asks to stop ($src)"; return undef }
-  if ($u->{stop_approved} && $src eq 'UserPromptSubmit record') { $LOG{why} = "workflow stop allowed: the user's plain go-ahead right after the stop line ($src)"; return undef }   # read from the prompt hook's record only; held code-guard grants are not touched
+  if ($u->{stop_approved} && $src eq 'UserPromptSubmit record') { $LOG{why} = "workflow stop allowed: the user's plain go-ahead right after the stop line ($src)"; return undef }   # the only approval: a stop word in a message allows no TaskStop (F11, the owner's ruling). Read from the prompt hook's record only; held code-guard grants are not touched
   my $ji = journal_info($wf->{journal});
   my $agent = (defined $in->{agent_id} && length $in->{agent_id}) ? 1 : 0;   # an agent can't reply to the user
-  my $vo = $src eq 'none' ? approval_void($in, 'stop', 'stop_approved') : undef;   # a stop request the transcript does not show the user typed: the refusal says so, not that the message does not ask (F26)
+  my $vo = $src eq 'none' ? approval_void($in, 'stop_approved') : undef;   # a go-ahead after the stop line that the transcript does not show the user typed: the refusal says so, not that the message is no go-ahead (F26)
   return {deny => "task $id " . ($wf->{unknown} ? 'may be a running workflow (code-guard finds no tasks folder of this session, so it cannot tell)' : 'is a running workflow') . ($wf->{runId} ? " (run $wf->{runId})" : '')
-    . (defined $vo ? ', and the latest message would count, but ' . void_why($vo) . ', so it allows no stop' . (!$agent && $vo ne 'other' ? ' (if the user did type it, ask them to send it again as a short message of its own)' : '') . '.'
-                   : ", and the user's latest message " . ($u->{ts} ? "(at $u->{ts})" : '(none recorded)') . ' does not ask to stop it.')
-    . " Rule: never stop a running workflow unless the user's latest message says to. Let it run"
+    . (defined $vo ? ', and the latest message would count, but ' . void_why($vo) . ', so it allows no stop' . (!$agent && $vo ne 'other' ? ' (if the user did type it, ask again with the stop line: that message used it up)' : '') . '.'
+                   : ", and the user's latest message " . ($u->{ts} ? "(at $u->{ts})" : '(none recorded)') . ' is not a plain go-ahead right after the stop line.')
+    . " Rule: never stop a running workflow unless the user approves it with a plain go-ahead right after the stop line; a stop word in a message does not count. Let it run"
     . ($ji ? "; its journal $wf->{journal} shows $ji->{finished} of $ji->{started} agents finished" : '')
     . ($agent ? '. You are a subagent and cannot ask the user: say in your report to the main thread why it should stop, and the main thread will ask the user.'
-              : ". If it should stop, tell the user why, then end your message with this exact line as its last line (after any 'External calls:' line): $STOP_ASK_LINE A plain go-ahead from the user ('go', 'ok', 'yes') right after that message counts as approval, and so does a message of theirs that asks to stop it."),
+              : ". If it should stop, tell the user why, then end your message with this exact line as its last line (after any 'External calls:' line): $STOP_ASK_LINE A plain go-ahead from the user ('go', 'ok', 'yes') right after that message is the only approval: ask this way even when the user has asked you to stop it."),
     why => 'taskstop-no-request'};
 }
 

@@ -1875,6 +1875,9 @@ EOD
     check('approval: stop intent is read from the message as before, and a stop is not a go-ahead', $pj->($sid)->{stop} && !$pj->($sid)->{cfg}, $J->encode($pj->($sid)));
     $says->($sid, 'go');
     check('approval: ... a go-ahead after it, with no new ask, clears the stop flag and approves nothing', !$pj->($sid)->{stop} && !$pj->($sid)->{cfg}, $J->encode($pj->($sid)));
+    { my $sst = 'ak-stop-cut'; my $pre = 'Please stop the workflow now and mail the summary of the run'; $pre .= ' and the logs' while length($pre) < 140;   # an address that starts before character 160 of the sentence and ends after it
+      $says->($sst, "$pre to alice.smith${AT}example.com when it is done."); my $ps = $pj->($sst);
+      check('approval: the stop sentence kept in the record has its e-mail address masked before the 160-character cut, so an address across the cut keeps no part of itself (F11)', $ps->{stop} && defined $ps->{stop_sentence} && $ps->{stop_sentence} =~ / to \*\*\*/ && $ps->{stop_sentence} !~ /alic|smith|exampl/, $J->encode($ps)) }   # the mask itself may be cut: "***@*..."
     $sid = 'ak-stop2'; $says->($sid, 'self-test turn'); $stop->($sid, "Q?\n$ASK"); $says->($sid, 'go'); my $p = $pj->($sid);
     check('approval: a go-ahead sets no stop flag', !$p->{stop} && $p->{cfg}, $J->encode($p));
     $sid = 'ak-sub'; $says->($sid, 'self-test turn'); $substop->($sid, 'agentX', "Done.\n$ASK"); $says->($sid, 'go');
@@ -2631,8 +2634,8 @@ EOD
     check('fail closed: a TaskStop of a running workflow, with the session state unusable, is still denied', denied($o), $o);
     ($o, $rc) = $wfstop->($sidw, 'wf-fo-s', task => 'wtaskfo001');
     check('fail closed: ... and with usable state and no approval, the gate denies it', denied($o) && $reason->($o) =~ /is a running workflow/, $o);
-    $says->($sidw, 'stop the workflow'); ($o, $rc) = $wfstop->($sidw, 'wf-fo-s2', task => 'wtaskfo001');
-    check('fail closed: ... and the user\'s stop words still allow it', $rc == 0 && !denied($o), $o);
+    $stop->($sidw, "The run is stuck.\n$STOP"); $says->($sidw, 'go'); ($o, $rc) = $wfstop->($sidw, 'wf-fo-s2', task => 'wtaskfo001');
+    check('fail closed: ... and the user\'s plain go-ahead right after the stop line still allows it', $rc == 0 && !denied($o), $o);
     ($o, $rc) = $wf->('wf-fo-b', 'wf-fo-2', script => 'return await agent("fo2")');
     check('fail closed: a second workflow launch while one runs is still denied (one at a time)', denied($o) && $reason->($o) =~ /one Workflow at a time/, $reason->($o));
     $wfend->($sidw, 'wf_fo1'); unlink "$state/workflows/active.json";
@@ -2643,12 +2646,12 @@ EOD
     check('fail closed: ... and once the lock is free the launch goes through', $rc == 0 && !denied($o), $o); $wfpost->('wf-fo-c', 'wf-fo-4', 'wf_fo4', 'wtaskfo004'); $wfend->('wf-fo-c', 'wf_fo4');
   }
 
-  # 5.6 stopping a workflow: the stop words still decide; a plain go-ahead also counts right after a reply that ends with the stop line
+  # 5.6 stopping a workflow: only a plain go-ahead right after a reply that ends with the stop line allows it; a stop word in a message does not (F11, the owner's ruling)
   {
     my $L = 'ts-launch'; $says->($L, 'self-test turn'); $wf->($L, 'ts-l-1', script => 'return await agent("ts")'); $wfpost->($L, 'ts-l-1', 'wf_ts1', 'wtaskts001');   # a live workflow
     my $sid = 'ts-1'; $says->($sid, 'self-test turn');
     ($o, $rc) = $wfstop->($sid, 'ts-1-a'); my $m = $reason->($o);
-    check('stop approval: a TaskStop of a running workflow with no request from the user is denied; the message gives the stop line as the way to ask, and says a plain go-ahead after it counts', denied($o) && $m =~ /is a running workflow/ && index($m, $STOP) >= 0 && $m =~ /plain go-ahead/ && $m =~ /last line/ && $m =~ /asks to stop it/, $m);
+    check('stop approval: a TaskStop of a running workflow with no request from the user is denied; the message gives the stop line as the way to ask, says a plain go-ahead after it counts, and that a stop word in a message does not (F11)', denied($o) && $m =~ /is a running workflow/ && index($m, $STOP) >= 0 && $m =~ /plain go-ahead/ && $m =~ /last line/ && $m =~ /a stop word in a message does not count/, $m);
     $stop->($sid, "The run is stuck on a step that cannot finish.\nExternal calls: none\n$STOP");
     my $ak = $jfile->($sp->($sid) . '/asked-stop.json') // {};
     check('stop approval: a reply that ends with the stop line records the ask in its own file (a flag and a time, no text), not in asked.json', join(',', sort keys %$ak) eq 'asks,epoch,ts' && !$asked->($sid), $J->encode($ak));
@@ -2657,7 +2660,7 @@ EOD
     ($o, $rc) = $wfstop->($sid, 'ts-1-b');
     check('stop approval: ... and the TaskStop is allowed', $rc == 0 && !denied($o), $o);
     ($o, $rc) = $wfstop->($sid, 'ts-1-b2');
-    check('stop approval: ... again in the same turn (as with a stop request it holds until the next message)', $rc == 0 && !denied($o), $o);
+    check('stop approval: ... again in the same turn (it holds until the next message)', $rc == 0 && !denied($o), $o);
     ($o, $rc) = $swrite->($sid, 'ts-1-w');
     check('stop approval: ... but it approves no settings or guard change', denied($o), $o);
     $says->($sid, 'carry on'); ($o, $rc) = $wfstop->($sid, 'ts-1-c');
@@ -2668,33 +2671,34 @@ EOD
     check('stop approval: a go-ahead after the code-guard line approves a settings change but not stopping a workflow', denied($o) && $pj->($sid)->{cfg} && !$pj->($sid)->{stop_approved}, $o);
     $sid = 'ts-3'; $says->($sid, 'self-test turn'); $stop->($sid, 'Done.'); $says->($sid, 'go'); ($o, $rc) = $wfstop->($sid, 'ts-3-a');
     check('stop approval: a go-ahead after a reply with no line approves nothing', denied($o), $o);
-    $sid = 'ts-n4a'; $r_human->($sid, 'self-test turn'); $says->($sid, 'self-test turn'); $r_human->($sid, 'please stop the workflow', 10);   # a stop request whose prompt hook never ran
+    my $sgo = sub { my $s = shift; $r_human->($s, 'self-test turn'); $says->($s, 'self-test turn'); $stop->($s, "Why it should stop.\n$STOP"); $says->($s, 'go') };   # a go-ahead right after the stop line
+    $sid = 'ts-n4a'; $sgo->($sid); $r_human->($sid, 'carry on with the next step', 10);   # then a newer message whose prompt hook never ran
     ($o, $rc) = $wfstop->($sid, 'ts-n4a-a', in => {agent_id => 'agTS1', agent_type => 'general-purpose', transcript_path => "$proj/$sid/subagents/agent-agTS1.jsonl"});
-    check('stop approval: an agent\'s TaskStop whose transcript path is its own subagents/agent-ID.jsonl file reads the user\'s newest message from the main transcript: a stop request there that the prompt hook missed counts', $rc == 0 && !denied($o), $o);
-    $sid = 'ts-n4b'; $r_human->($sid, 'self-test turn'); $says->($sid, 'self-test turn'); $r_human->($sid, 'please stop the workflow', 10);
+    check('stop approval: an agent\'s TaskStop whose transcript path is its own subagents/agent-ID.jsonl file reads the user\'s newest message from the main transcript: a newer message there that the prompt hook missed ends the go-ahead (denied)', denied($o), $o);
+    $sid = 'ts-n4b'; $sgo->($sid); $r_human->($sid, 'carry on with the next step', 10);
     ($o, $rc) = $wfstop->($sid, 'ts-n4b-a', in => {agent_id => 'agTS2', agent_type => 'general-purpose'});
-    check('stop approval: ... as it does for an agent\'s call that carries the main transcript\'s path (the control)', $rc == 0 && !denied($o), $o);
-    $sid = 'ts-n4c'; $r_human->($sid, 'self-test turn'); $says->($sid, 'self-test turn'); $r_human->($sid, 'carry on with the next step', 10);
+    check('stop approval: ... as it does for an agent\'s call that carries the main transcript\'s path', denied($o), $o);
+    $sid = 'ts-n4c'; $sgo->($sid);
     ($o, $rc) = $wfstop->($sid, 'ts-n4c-a', in => {agent_id => 'agTS3', agent_type => 'general-purpose', transcript_path => "$proj/$sid/subagents/agent-agTS3.jsonl"});
-    check('stop approval: ... and a newer message without a stop word changes nothing: the same call is denied (the control)', denied($o), $o);
-    $sid = 'ts-n4w'; $r_human->($sid, 'self-test turn'); $says->($sid, 'self-test turn'); $r_human->($sid, 'please stop the workflow', 10);
+    check('stop approval: ... while with no newer message the go-ahead allows that call (the control)', $rc == 0 && !denied($o), $o);
+    $sid = 'ts-n4w'; $sgo->($sid); $r_human->($sid, 'carry on with the next step', 10);
     ($o, $rc) = $wfstop->($sid, 'ts-n4w-a', in => {agent_id => 'agTSw', agent_type => 'general-purpose', transcript_path => "$proj/$sid/subagents/workflows/wf_r1/agent-agTSw.jsonl"});
-    check('stop approval: ... and so it does for a call whose transcript path is a workflow agent\'s own subagents/workflows/RUN/agent-ID.jsonl file', $rc == 0 && !denied($o), $o);
-    $sid = 'ts-n4o'; $r_human->($sid, 'self-test turn'); $says->($sid, 'self-test turn'); $r_human->('ts-n4o-other', 'please stop the workflow', 10);
+    check('stop approval: ... and the newer message is read the same way for a call whose transcript path is a workflow agent\'s own subagents/workflows/RUN/agent-ID.jsonl file (denied)', denied($o), $o);
+    $sid = 'ts-n4o'; $sgo->($sid);
     ($o, $rc) = $wfstop->($sid, 'ts-n4o-a', in => {agent_id => 'agTSo', agent_type => 'general-purpose', transcript_path => "$proj/ts-n4o-other/subagents/agent-agTSo.jsonl"});
-    check('stop approval: ... but a stop request in another session\'s main transcript does not count', denied($o), $o);
+    check('stop approval: ... but a call whose transcript path lies in another session\'s folder reads no transcript of this session, so it cannot show the go-ahead was typed (denied, fail closed)', denied($o), $o);
     $sid = 'ts-4'; $says->($sid, 'self-test turn'); $stop->($sid, "Q?\n$STOP"); $says->($sid, 'yes, go ahead and also run the tests'); ($o, $rc) = $wfstop->($sid, 'ts-4-a');
     check('stop approval: a longer message after the stop line does not count', denied($o) && !$pj->($sid)->{stop_approved}, $o);
     my @plain = ('go', 'Go.', 'ok', 'yes', 'go ahead', 'install', 'do it', 'proceed', 'yes please'); my @notplain = ('go ahead and delete everything', 'yes, but first show me the diff', 'no', 'not yet', "don't do it", 'x', '', 'ok ' . ('x' x 70));
     my (@pbad, $pn); for my $w ([\@plain, 1], [\@notplain, 0]) { for my $msg (@{$w->[0]}) { my $s = 'ts-g' . ++$pn; $says->($s, 'self-test turn'); $stop->($s, "Q?\n$STOP"); $says->($s, $msg); ($o, $rc) = $wfstop->($s, "$s-a"); my $got = denied($o) ? 0 : 1; push @pbad, "'$msg' " . ($got ? 'approved' : 'did not approve') if $got != $w->[1] } }
     check('stop approval: ' . (@plain + @notplain - @pbad) . ' of ' . (@plain + @notplain) . ' replies to the stop line are read right (the same list as the code-guard go-ahead)', !@pbad, join(' | ', @pbad));
     my (@wbad, $wn); for my $msg ('enough', 'end it', 'that is enough', 'shut it down', 'no more of this workflow', 'I do not like the workflows') { my $s = 'ts-w' . ++$wn; $says->($s, $msg); ($o, $rc) = $wfstop->($s, "$s-a"); push @wbad, "'$msg' allowed" unless denied($o) }
-    check('stop approval: no new stop words: ' . (6 - @wbad) . ' of 6 phrases that are not in the list (enough, end it, shut it down ...) still do not allow a stop', !@wbad, join(' | ', @wbad));
-    my (@swbad, $swn); for my $w (qw(stop kill cancel abort terminate halt)) { my $s = 'ts-sw' . ++$swn; $says->($s, "please $w the workflow"); ($o, $rc) = $wfstop->($s, "$s-a"); push @swbad, "'please $w the workflow' denied" unless $rc == 0 && !denied($o) }
-    check('stop words: each of stop, kill, cancel, abort, terminate and halt, in a message about the workflow ("please ... the workflow"), allows a TaskStop of it', !@swbad, join(' | ', @swbad));
+    check('stop approval: ' . (6 - @wbad) . ' of 6 phrases that are not stop words (enough, end it, shut it down ...) do not allow a stop either', !@wbad, join(' | ', @wbad));
+    my (@swbad, $swn); for my $w (qw(stop kill cancel abort terminate halt)) { my $s = 'ts-sw' . ++$swn; $says->($s, "please $w the workflow"); ($o, $rc) = $wfstop->($s, "$s-a"); push @swbad, "'please $w the workflow' " . (denied($o) ? 'set no stop flag' : 'allowed') unless denied($o) && $pj->($s)->{stop} }
+    check('stop words: none of stop, kill, cancel, abort, terminate and halt, in a message about the workflow ("please ... the workflow"), allows a TaskStop of it, though each is still read as a stop (F11, the owner\'s ruling: only a plain go-ahead right after the stop line does)', !@swbad, join(' | ', @swbad));
     my (@ngbad, $ngn); for my $msg ("don't stop the workflow, keep going", 'do not stop it', 'do not kill it', 'never cancel the workflow', 'no need to abort the workflow', "you shouldn't terminate the workflow", 'do not halt it, let it finish') {   # the negation filter keeps its own copy of the six words: each is tried negated
-      my $s = 'ts-ng' . ++$ngn; $says->($s, $msg); ($o, $rc) = $wfstop->($s, "$s-a"); push @ngbad, "'$msg' allowed" unless denied($o) }
-    check('stop words: a negated stop word asks for nothing: "don\'t stop the workflow, keep going", "do not stop it" and each other stop word negated (do not, never, no need to, shouldn\'t) leave the TaskStop denied', !@ngbad, join(' | ', @ngbad));
+      my $s = 'ts-ng' . ++$ngn; $says->($s, $msg); ($o, $rc) = $wfstop->($s, "$s-a"); push @ngbad, "'$msg' " . (denied($o) ? 'read as a stop' : 'allowed') unless denied($o) && !$pj->($s)->{stop} }
+    check('stop words: a negated stop word is no stop: "don\'t stop the workflow, keep going", "do not stop it" and each other stop word negated (do not, never, no need to, shouldn\'t) set no stop flag, so no held approval ends, and the TaskStop stays denied', !@ngbad, join(' | ', @ngbad));
     my @sa = (
       ['the stop line alone', $STOP, 1], ['after a paragraph', "Text.\n\n$STOP", 1], ['after the External calls line', "Done.\nExternal calls: none\n$STOP", 1], ['trailing spaces', "Text.\n$STOP  ", 1], ['CRLF line ends', "Text.\r\n$STOP\r\n", 1],
       ['more text after the line', "$STOP\nThanks.", 0], ['the line in the middle', "Intro.\n$STOP\nOutro.", 0], ['words before it on the same line', "I suggest: $STOP", 0], ['words after it on the same line', "$STOP Thanks.", 0],
@@ -2734,20 +2738,20 @@ EOD
     check('stop approval: an agent that tries to stop a workflow is denied, and its message tells it to report to the main thread, not to use the stop line', denied($o) && $am =~ /You are a subagent and cannot ask the user/ && index($am, $STOP) < 0, $am);
     $sid = 'ts-wake'; $says_as->($sid, 'wake', 'wake-test: check the build again; stop polling when it has finished'); ($o, $rc) = $wfstop->($sid, 'ts-wake-a');
     check('stop approval: a message the model scheduled for itself (a wake) that holds stop words does not approve stopping a workflow', denied($o), $o);
-    my $vdw = $reason->($o);
-    check('void approval: ... and the TaskStop refusal after a wake that holds stop words says the latest message would count but the transcript does not show that the user typed it, not that the message does not ask to stop', denied($o) && $vdw =~ /, and the latest message would count, but the transcript does not show that the user typed it \(.*\), so it allows no stop\. Rule:/ && $vdw !~ /does not ask to stop it/, $vdw);
     $sid = 'ts-typed'; $says_as->($sid, 'typed', 'please stop the workflow'); ($o, $rc) = $wfstop->($sid, 'ts-typed-a');
-    check('stop approval: ... while the same kind of words typed by the user do (the control)', $rc == 0 && !denied($o), $o);
-    $sid = 'ts-norow'; $says->($sid, 'please stop the workflow', row => 'none'); ($o, $rc) = $wfstop->($sid, 'ts-norow-a');
-    check('stop approval: fail closed: the same words with no transcript row to show the user typed them do not (denied)', denied($o), $o);
-    $sid = 'ts-queued'; $says_as->($sid, 'queued', 'stop the workflow now'); ($o, $rc) = $wfstop->($sid, 'ts-queued-a');
-    check('stop approval: ... and so do the words sent while a turn ran (a queued-command row)', $rc == 0 && !denied($o), $o);
+    check('stop approval: ... and neither do the same words typed by the user: a stop word in a message allows no TaskStop (F11)', denied($o) && $pj->($sid)->{stop}, $o);
+    $sid = 'ts-norow'; $says->($sid, 'self-test turn', row => 'none'); $stop->($sid, "The workflow looks stuck.\n$STOP"); $says->($sid, 'go', row => 'none'); ($o, $rc) = $wfstop->($sid, 'ts-norow-a');
+    check('stop approval: fail closed: a go-ahead right after the stop line with no transcript row to show the user typed it allows no stop, and the refusal says to ask again with the stop line, which that message used up', denied($o) && $pj->($sid)->{stop_approved} && $reason->($o) =~ /could not confirm that the user typed it .*ask again with the stop line: that message used it up/, $reason->($o));
+    $sid = 'ts-queued'; $says->($sid, 'self-test turn', row => 'none'); $stop->($sid, "The workflow looks stuck.\n$STOP"); $says_as->($sid, 'queued', 'go'); ($o, $rc) = $wfstop->($sid, 'ts-queued-a');
+    check('stop approval: ... while a go-ahead sent while a turn ran (a queued-command row) does (the control)', $rc == 0 && !denied($o), $o);
     $sid = 'ts-wakego'; $says->($sid, 'self-test turn', row => 'none'); $stop->($sid, "The workflow looks stuck.\n$STOP"); $says_as->($sid, 'wake', 'go'); ($o, $rc) = $wfstop->($sid, 'ts-wakego-a');   # no row for the turn before, as in wk-4
     check('stop approval: a wake that says "go" right after the stop line is not a go-ahead', denied($o), $o);
+    my $vdw = $reason->($o);
+    check('void approval: ... and the TaskStop refusal after that wake says the latest message would count but the transcript does not show that the user typed it, not that it is no go-ahead', denied($o) && $vdw =~ /, and the latest message would count, but the transcript does not show that the user typed it \(.*\), so it allows no stop\. Rule:/ && $vdw !~ /is not a plain go-ahead right after the stop line\./, $vdw);
     $sid = 'ts-old'; $r_human->($sid, 'please stop the workflow', -30); $says_as->($sid, 'wake', 'wake-test: check on it'); ($o, $rc) = $wfstop->($sid, 'ts-old-a');
     check('stop approval: a stop request typed 30 s before a wake does not approve a TaskStop after the wake (a void record lets only a typed message from its own few seconds or later speak for the user)', denied($o), $o);
     $sid = 'ts-newer'; $says_as->($sid, 'wake', 'wake-test: check on it'); $r_human->($sid, 'please stop the workflow', 10); ($o, $rc) = $wfstop->($sid, 'ts-newer-a');
-    check('stop approval: ... while one typed after the wake, whose prompt hook did not run, still does (the control)', $rc == 0 && !denied($o), $o);
+    check('stop approval: ... and neither does one typed after the wake whose prompt hook did not run: a stop request read from the transcript allows no TaskStop (F11)', denied($o), $o);
     $wfend->($L, 'wf_ts1');
   }
 
