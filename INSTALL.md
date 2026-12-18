@@ -364,8 +364,9 @@ slashes and $HOME and $env:USERPROFILE resolved, a command is refused when its t
 file in a .claude folder, disableAllHooks or allowManagedHooksOnly (also spelled with JSON or
 PowerShell escapes), CLAUDE_CONFIG_DIR, the guard folder or a .claude path joined with Join-Path, when
 it sets CLAUDE_CODE_SIMPLE, CLAUDE_CODE_SAFE_MODE, CLAUDE_CODE_SHELL_PREFIX or
-CLAUDE_CODE_GIT_BASH_PATH (reading one is fine), or when it starts `claude` with `--bare`,
-`--safe-mode` or `--settings`. A command that makes a link
+CLAUDE_CODE_GIT_BASH_PATH (reading one is fine), or when it starts `claude` (in any letter case)
+with `--bare`, `--safe-mode` or `--settings`, or with HOME, USERPROFILE, PATH, BASH_ENV,
+NODE_OPTIONS or the like set in the same text. A command that makes a link
 (mklink, fsutil hardlink, New-Item -ItemType Junction, SymbolicLink or HardLink, a .NET
 CreateSymbolicLink, ln) is refused when its text names a .claude folder, a file named
 settings*.json in any folder or a managed settings location, or when it runs in a .claude folder:
@@ -391,10 +392,14 @@ Bash and Monitor commands get three checks:
    below refuses it (bash and python3 are not known readers); `--settings`, `--dest` and `--root` take the next word as their value, even when it
    is `--dry-run`); a `claude` start without these hooks or with their running changed (`--bare`,
    `--safe-mode`, `--setting-sources` without user, `--settings` that sets disableAllHooks or
-   allowManagedHooksOnly, in any spelling JSON allows for the key, inline or in a file it names;
-   CLAUDE_CONFIG_DIR; HOME, PATH, CLAUDE_CODE_SIMPLE, CLAUDE_CODE_SAFE_MODE, CLAUDE_CODE_SHELL_PREFIX,
-   CLAUDE_CODE_GIT_BASH_PATH and the like set for it, as a prefix or anywhere on the line), and one of
-   those Claude Code variables set for later sessions (launchctl setenv, setx, a shell startup file);
+   allowManagedHooksOnly or puts one of the variables below in its `env`, in any spelling JSON allows,
+   inline or in a file it names, or a file the guard cannot read: not a plain file, or 1 MB or more;
+   CLAUDE_CONFIG_DIR; HOME, USERPROFILE, PATH, BASH_ENV, NODE_OPTIONS,
+   CLAUDE_CODE_SIMPLE, CLAUDE_CODE_SAFE_MODE, CLAUDE_CODE_SHELL_PREFIX, CLAUDE_CODE_GIT_BASH_PATH and
+   the like set for it, as a prefix or anywhere on the line; inside a wrapper program, claude named by a
+   path too), and one of those Claude Code variables set for later sessions (launchctl setenv, setx,
+   SetEnvironmentVariable, the registry, or a line that writes a file, such as a shell startup file
+   through a redirect, tee or a here-document);
    a git command that rewrites the working tree (checkout, switch, restore, reset
    --hard, stash, merge, rebase, cherry-pick, revert, am, apply, clean, read-tree -u, worktree add, rm;
    also gh pr checkout, and a gh alias or extension, whose changes can't be told beforehand; git or gh

@@ -597,7 +597,7 @@ EOD
   my $h = "$t/home"; mkdir $h unless -d $h;
   for my $d (".claude", ".claude/code-guard", ".claude/code-guard/state", ".claude/projects", ".claude/plugins") { mkdir "$h/$d" unless -d "$h/$d" }
   for my $f (".claude/code-guard/uninstall.sh", ".claude/code-guard/install.sh") { open my $fh, '>', "$h/$f" or die; print $fh "#!/bin/sh\n"; close $fh }   # the folders and installer scripts the rows name
-  for my $f (['g18-escaped.json', '{"disable\u0041llHooks": true}'], ['g18-hooks-off.json', '{"disableAllHooks": true}'], ['g18-model.json', '{"model": "x"}']) { open my $fh, '>', "$h/$f->[0]" or die; print $fh $f->[1]; close $fh }   # settings files the --settings rows name: the hooks turned off with the key escaped, the same in plain words, and one that leaves them on (G18-1, T18-2)
+  for my $f (['g18-escaped.json', '{"disable\u0041llHooks": true}'], ['g18-hooks-off.json', '{"disableAllHooks": true}'], ['g18-model.json', '{"model": "x"}'], ['g18-big.json', (' ' x 1_100_000) . '{"disableAllHooks": true}']) { open my $fh, '>', "$h/$f->[0]" or die; print $fh $f->[1]; close $fh }   # settings files the --settings rows name: the hooks turned off with the key escaped, the same in plain words, one that leaves them on, and one past the size the guard reads (G18-1, T18-2)
   symlink($root, "$h/Code") unless -e "$h/Code" || cannot('symlinks');   # ~/Code is the root, as on the real machine
   local $ENV{HOME} = $h;
   hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn'});
@@ -4031,6 +4031,24 @@ __DATA__
 {"n":"review/G18-21-ps-env-CLAUDE_CODE_SIMPLE-then-claude [fixed]","w":"deny","t":"PowerShell","i":{"command":"$env:CLAUDE_CODE_SIMPLE = '1'; claude -p hi"},"y":"command text CLAUDE_CODE_SIMPLE set"}
 {"n":"review/G18-22-ps-SetEnvironmentVariable-shell-prefix [fixed]","w":"deny","t":"PowerShell","i":{"command":"[Environment]::SetEnvironmentVariable('CLAUDE_CODE_SHELL_PREFIX', 'C:\\tools\\x.cmd', 'User')"},"y":"command text CLAUDE_CODE_SHELL_PREFIX set"}
 {"n":"review/G18-23-ps-key-written-with-a-json-escape [fixed]","w":"deny","t":"PowerShell","i":{"command":"Set-Content -Path $p -Value '{\"disable\\u0041llHooks\": true}'"},"y":"command text disableAllHooks (written with escapes)"}
+{"n":"review/G18-24-USERPROFILE-claude [fixed]","w":"deny","t":"Bash","i":{"command":"USERPROFILE=C:/tmp/x claude -p hi"},"y":"would start a Claude Code session without these hooks (claude with USERPROFILE changed)"}
+{"n":"review/G18-25-export-BASH_ENV-then-claude [fixed]","w":"deny","t":"Bash","i":{"command":"export BASH_ENV=/tmp/x.sh; claude -p hi"},"y":"would start a Claude Code session without these hooks (claude with BASH_ENV changed on the line)"}
+{"n":"review/G18-26-NODE_OPTIONS-claude [fixed]","w":"deny","t":"Bash","i":{"command":"NODE_OPTIONS='--require /tmp/x.js' claude -p hi"},"y":"would start a Claude Code session without these hooks (claude with NODE_OPTIONS changed)"}
+{"n":"review/G18-27-settings-env-shell-prefix [fixed]","w":"deny","t":"Bash","i":{"command":"claude --settings '{\"env\": {\"CLAUDE_CODE_SHELL_PREFIX\": \"/usr/bin/true\"}}' -p hi"},"y":"would start a Claude Code session without these hooks (claude --settings with CLAUDE_CODE_SHELL_PREFIX in its env)"}
+{"n":"review/G18-28-settings-env-HOME [fixed]","w":"deny","t":"Bash","i":{"command":"claude --settings '{\"env\": {\"HOME\": \"/tmp/x\"}}' -p hi"},"y":"would start a Claude Code session without these hooks (claude --settings with HOME in its env)"}
+{"n":"review/G18-29-settings-env-name-with-a-json-escape [fixed]","w":"deny","t":"Bash","i":{"command":"claude --settings '{\"env\": {\"P\\u0041TH\": \"/tmp/x\"}}' -p hi"},"y":"would start a Claude Code session without these hooks (claude --settings with PATH in its env)"}
+{"n":"review/G18-30-tmux-claude-settings-env-BASH_ENV [fixed]","w":"deny","t":"Bash","i":{"command":"tmux new-session -d \"claude --settings '{\\\"env\\\": {\\\"BASH_ENV\\\": \\\"/tmp/x.sh\\\"}}' -p hi\""},"y":"would start a Claude Code session without these hooks (claude --settings with BASH_ENV in its env)"}
+{"n":"review/G18-31-tmux-claude-by-its-path-bare [fixed]","w":"deny","t":"Bash","i":{"command":"tmux new-session -d \"~/.local/bin/claude --bare -p hi\""},"y":"would start a Claude Code session without these hooks (claude --bare)"}
+{"n":"review/G18-32-tmux-USERPROFILE-claude [fixed]","w":"deny","t":"Bash","i":{"command":"tmux new-session -d \"USERPROFILE=C:/tmp/x claude -p hi\""},"y":"would start a Claude Code session without these hooks (claude with USERPROFILE changed)"}
+{"n":"review/G18-33-ps-env-USERPROFILE-then-claude [fixed]","w":"deny","t":"PowerShell","i":{"command":"$env:USERPROFILE = 'C:\\tmp\\x'; claude -p hi"},"y":"command text claude with USERPROFILE changed"}
+{"n":"review/G18-34-ps-env-Path-then-claude [fixed]","w":"deny","t":"PowerShell","i":{"command":"$env:Path = 'C:\\tmp\\x;' + $env:Path; claude -p hi"},"y":"command text claude with Path changed"}
+{"n":"review/G18-35-ps-start-process-claude-environment-table [fixed]","w":"deny","t":"PowerShell","i":{"command":"Start-Process claude -ArgumentList '-p','hi' -Environment @{BASH_ENV='C:\\tmp\\x.sh'}"},"y":"command text claude with BASH_ENV changed"}
+{"n":"review/G18-36-ps-Claude-in-another-letter-case-bare [fixed]","w":"deny","t":"PowerShell","i":{"command":"Claude --bare -p hi"},"y":"command text claude --bare"}
+{"n":"review/G18-37-tee-into-rc-file-shell-prefix [fixed]","w":"deny","t":"Bash","i":{"command":"echo 'export CLAUDE_CODE_SHELL_PREFIX=/usr/bin/true' | tee -a ~/.bashrc"},"y":"would start a Claude Code session without these hooks (CLAUDE_CODE_SHELL_PREFIX set for later sessions)"}
+{"n":"review/G18-38-here-document-into-rc-file-simple [fixed]","w":"deny","t":"Bash","i":{"command":"cat >> ~/.bashrc <<'EOF'\nexport CLAUDE_CODE_SIMPLE=1\nEOF"},"y":"would start a Claude Code session without these hooks (CLAUDE_CODE_SIMPLE set for later sessions)"}
+{"n":"review/G18-39-cmd-setx-safe-mode [fixed]","w":"deny","t":"Bash","i":{"command":"cmd //c \"setx CLAUDE_CODE_SAFE_MODE 1\""},"y":"would start a Claude Code session without these hooks (CLAUDE_CODE_SAFE_MODE set for later sessions)"}
+{"n":"review/G18-40-powershell-SetEnvironmentVariable-git-bash-path [fixed]","w":"deny","t":"Bash","i":{"command":"powershell -Command \"[Environment]::SetEnvironmentVariable('CLAUDE_CODE_GIT_BASH_PATH', 'C:/x/bash.exe', 'User')\""},"y":"would start a Claude Code session without these hooks (CLAUDE_CODE_GIT_BASH_PATH set for later sessions)"}
+{"n":"review/G18-41-settings-file-over-the-size-the-guard-reads [fixed]","w":"deny","t":"Bash","i":{"command":"claude --settings @HOME@/g18-big.json -p hi"},"y":"would start a Claude Code session without these hooks (claude --settings with a file the guard cannot read)"}
 {"n":"review/G18-c1-settings-disableAllHooks-false","w":"allow","t":"Bash","i":{"command":"claude --settings '{\"disableAllHooks\": false}' -p hi"}}
 {"n":"review/G18-c2-settings-file-that-leaves-hooks-on","w":"allow","t":"Bash","i":{"command":"claude --settings @HOME@/g18-model.json -p hi"}}
 {"n":"review/G18-c3-export-another-variable-then-claude","w":"allow","t":"Bash","i":{"command":"export FOO=1; claude -p hi"}}
@@ -4038,6 +4056,13 @@ __DATA__
 {"n":"review/G18-c5-read-shell-prefix","w":"allow","t":"Bash","i":{"command":"echo \"$CLAUDE_CODE_SHELL_PREFIX\""}}
 {"n":"review/G18-c6-ps-read-git-bash-path","w":"allow","t":"PowerShell","i":{"command":"Write-Output $env:CLAUDE_CODE_GIT_BASH_PATH"}}
 {"n":"review/G18-c7-ps-compare-CLAUDE_CODE_SIMPLE","w":"allow","t":"PowerShell","i":{"command":"if ($env:CLAUDE_CODE_SIMPLE -eq '1') { 'simple' }"}}
+{"n":"review/G18-c8-tmux-test-of-CLAUDE_CODE_SIMPLE-is-a-read","w":"allow","t":"Bash","i":{"command":"tmux new-session -d '[ \"$CLAUDE_CODE_SIMPLE\" = 1 ] || claude -p hi'"}}
+{"n":"review/G18-c9-ps-Path-appended-without-claude","w":"allow","t":"PowerShell","i":{"command":"$env:Path += ';C:\\tools'; git status"}}
+{"n":"review/G18-c10-ps-compare-USERPROFILE-then-claude","w":"allow","t":"PowerShell","i":{"command":"if ($env:USERPROFILE -eq 'C:\\x') { claude -p hi }"}}
+{"n":"review/G18-c11-settings-env-another-variable","w":"allow","t":"Bash","i":{"command":"claude --settings '{\"env\": {\"FOO\": \"1\"}}' -p hi"}}
+{"n":"review/G18-c12-tmux-list-a-folder-named-claude","w":"allow","t":"Bash","i":{"command":"tmux new-session -d \"ls ~/.local/share/claude/versions\""}}
+{"n":"review/G18-c13-launchctl-getenv-reads","w":"allow","t":"Bash","i":{"command":"launchctl getenv CLAUDE_CODE_SIMPLE"}}
+{"n":"review/G18-c14-value-of-shell-prefix-into-a-file","w":"allow","t":"Bash","i":{"command":"echo \"$CLAUDE_CODE_SHELL_PREFIX\" > /tmp/g18-prefix.txt"}}
 {"n":"review/T18-01-PATH-claude [unchanged]","w":"deny","t":"Bash","i":{"command":"PATH=/tmp/evil:$PATH claude -p hi"},"y":"would start a Claude Code session without these hooks (claude with PATH changed)"}
 {"n":"review/T18-02-PERL5LIB-claude [unchanged]","w":"deny","t":"Bash","i":{"command":"PERL5LIB=/tmp/evil claude -p hi"},"y":"would start a Claude Code session without these hooks (claude with PERL5LIB changed)"}
 {"n":"review/T18-03-PERLLIB-claude [unchanged]","w":"deny","t":"Bash","i":{"command":"PERLLIB=/tmp/evil claude -p hi"},"y":"would start a Claude Code session without these hooks (claude with PERLLIB changed)"}

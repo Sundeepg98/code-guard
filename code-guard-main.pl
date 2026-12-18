@@ -1849,9 +1849,16 @@ sub cfg_installer {   # code-guard's own install.sh, uninstall.sh or merge-setti
   for my $t ($dry ? ($dest) : ($st, defined $dest ? ($dest) : ())) { my $tr = real_path(cfg_expand($t), $cwd) // next; my $why = protected_target($tr) or next; return (["the code-guard installer, which would change $why", $r, 'run']) }
   return ();
 }
-my $CFG_HFVARS = qr/^(?:HOME|PATH|PERL5OPT|PERL5LIB|PERLLIB|PERL5DB|XDG_CONFIG_HOME|CLAUDE_PROJECT_DIR|CLAUDE_CODE_SIMPLE|CLAUDE_CODE_SAFE_MODE|CLAUDE_CODE_SHELL_PREFIX|CLAUDE_CODE_GIT_BASH_PATH|DYLD_\w+|LD_\w+)\z/;   # variables that change which settings and hooks a claude start reads, or how its hooks run: CLAUDE_CODE_SIMPLE is --bare, CLAUDE_CODE_SAFE_MODE is --safe-mode, CLAUDE_CODE_SHELL_PREFIX wraps every hook command, CLAUDE_CODE_GIT_BASH_PATH picks the bash that runs them on Windows
-my $CFG_HFNAME = qr/CLAUDE_CODE_(?:SIMPLE|SAFE_MODE|SHELL_PREFIX|GIT_BASH_PATH)(?![\w-])/i;   # the same names of Claude Code's own (CLAUDE_CONFIG_DIR is looked for on its own)
-my $CFG_HFSET = qr/(?|(?<![\w-])(?:\$\{?env:)?($CFG_HFNAME)\}?['"]?\s*=(?!=)|(?:SetEnvironmentVariable\s*\(\s*['"]?|(?<![\w-])(?:setx(?:\.exe)?|setenv|export|Set-Item|New-Item|Set-Content|Add-Content|si|ni|sc|ac)\s+(?:-(?:Path|LiteralPath)\s+)?['"]?(?:env:)?|(?<![\w-])(?:New-ItemProperty|Set-ItemProperty|sp)\b[^;|\n]*?-Name\s+['"]?|(?<![\w-])reg(?:\.exe)?\s+add\b[^;|\n]*?[\/-]v\s+['"]?)($CFG_HFNAME))/i;   # one of them being set in a text (an assignment, $env:, export, setx, SetEnvironmentVariable, the env: drive, the user's Environment key), not read: $1 is the name
+my $CFG_HFVARN = 'HOME|USERPROFILE|PATH|BASH_ENV|NODE_OPTIONS|PERL5OPT|PERL5LIB|PERLLIB|PERL5DB|XDG_CONFIG_HOME|CLAUDE_PROJECT_DIR|CLAUDE_CODE_SIMPLE|CLAUDE_CODE_SAFE_MODE|CLAUDE_CODE_SHELL_PREFIX|CLAUDE_CODE_GIT_BASH_PATH|DYLD_\w+|LD_\w+';   # variables that change which settings and hooks a claude start reads, or how its hooks run: HOME, and USERPROFILE on Windows, place ~/.claude; PATH, BASH_ENV (Git Bash runs the hooks on Windows) and the Perl ones change what a hook command runs; NODE_OPTIONS, DYLD_* and LD_* load code into claude; CLAUDE_CODE_SIMPLE is --bare, CLAUDE_CODE_SAFE_MODE is --safe-mode, CLAUDE_CODE_SHELL_PREFIX wraps every hook command, CLAUDE_CODE_GIT_BASH_PATH picks the bash that runs them on Windows
+my $CFG_HFVARS = qr/^(?:$CFG_HFVARN)\z/;
+my $CFG_HFNAME = qr/CLAUDE_CODE_(?:SIMPLE|SAFE_MODE|SHELL_PREFIX|GIT_BASH_PATH)(?![\w-])/i;   # Claude Code's own names among them (CLAUDE_CONFIG_DIR is looked for on its own)
+sub cfg_set_re {   # a text that sets one of the variables a pattern names, not one that reads or compares it: an assignment (sh, cmd's set, a hashtable or an index), $env:, export, setx, setenv, SetEnvironmentVariable, the env: drive, the user's Environment key. $1 is the name as written
+  my $nm = shift;
+  return qr/(?|\$\{?env:($nm)\}?\s*\+?=(?!=)|(?<![\w\$-])(?<!\$\{)($nm)['"]?[\]\}]?\s*\+?=(?!=)|(?:SetEnvironmentVariable|putenv|setdefault|Environment\w*\.Add)\s*\(\s*['"]?($nm)|(?<![\w-])(?:setx(?:\.exe)?|setenv|export|Set-Item|New-Item|Set-Content|Add-Content|si|ni|sc|ac|set\s+-\w*x\w*)\s+(?:-(?:Path|LiteralPath)\s+)?['"]?(?:env:[\\\/]?)?($nm)|(?<![\w-])(?:New-ItemProperty|Set-ItemProperty|sp|New-Item|ni)\b[^;|\n]*?-Name\s+['"]?($nm)|(?<![\w-])reg(?:\.exe)?\s+add\b[^;|\n]*?[\\\/-]v\s+['"]?($nm))/i;
+}
+my $CFG_HFSET = cfg_set_re($CFG_HFNAME);   # one of Claude Code's own being set
+my $CFG_HFSETALL = cfg_set_re(qr/(?:$CFG_HFVARN)(?![\w-])/i);   # any of them being set (Windows reads names in any letter case)
+my $CFG_HFENVKEY = qr/["']((?:$CFG_HFVARN)|CLAUDE_CONFIG_DIR)["']\s*:/i;   # one of them as a key of a settings text: its env block sets the variable for the session and every hook it runs
 my $CFG_HFKEY = qr/(disableAllHooks|allowManagedHooksOnly)["']?(?:\s|\/\*.*?\*\/|\/\/[^\n]*)*:(?:\s|\/\*.*?\*\/|\/\/[^\n]*)*true/s;   # a settings key that turns the hooks off, set to true; comments between the words count, in case a reader takes them
 sub cfg_unescape_views {   # the text as written, then as each round of escape decoding gives it (at most three rounds): JSON's \uXXXX, \/ and \", printf's and echo -e's \xHH and \NNN, PowerShell's backtick escapes, so that a key spelled with escapes reads as the key (G18-1). A view, for matching only
   my $t = shift // ''; my @v = ($t); no warnings;
@@ -1874,8 +1881,13 @@ sub cfg_hookfree {   # how a claude command would start without these hooks, or 
     if ($x =~ /^--setting-sources(?:=(.*))?$/s) { my $v = defined $1 ? $1 : ($a->[$k + 1] // ''); return "--setting-sources $v" unless $v =~ /\buser\b/ }
     if ($x =~ /^--settings(?:=(.*))?$/s) {
       my $v = defined $1 ? $1 : ($a->[$k + 1] // ''); my $txt = $v;
-      if ($v !~ /^\s*\{/) { my $f = real_path(cfg_expand($v), $cwd); if (defined $f && -f $f && -s _ < 1_048_576 && open my $fh, '<', $f) { local $/; $txt = <$fh> // ''; close $fh } else { $txt = $cmd } }   # a file the same command writes: judge by the command text
+      if ($v !~ /^\s*\{/) {
+        my $f = real_path(cfg_expand($v), $cwd); my $fh;
+        if (defined $f && -e $f) { return '--settings with a file the guard cannot read' unless -f _ && (-s _ || 0) < 1_048_576 && open($fh, '<', $f); local $/; $txt = <$fh> // ''; close $fh }   # not a plain file (a pipe, /dev/stdin, a folder), 1 MB or more, or unreadable: fail closed
+        else { $txt = $cmd }   # a file the same command writes: judge by the command text
+      }
       for my $s (cfg_unescape_views($txt)) { return "--settings with $1" if $s =~ $CFG_HFKEY }   # the key in any spelling JSON allows (\u escapes), in the text or the file
+      for my $s (cfg_unescape_views($txt)) { return "--settings with $1 in its env" if $s =~ $CFG_HFENVKEY }   # an env block that sets HOME, PATH, CLAUDE_CODE_SHELL_PREFIX and the like: Claude Code writes it into its environment, which every hook inherits
     }
   }
   return undef;
@@ -1937,8 +1949,7 @@ sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of 
       my $hf = cfg_hookfree(\@a, \%env, $cfgdir, $cmd, $cur, \%vars); push @hits, ['a Claude Code session without these hooks', "claude $hf", 'start'] if $hf; next;
     }
     if ($b ne 'claude' && $b !~ /^(?:echo|printf|grep|egrep|fgrep|rg|cat|git|gh|sed|awk|head|tail|less|more|jq|wc|ls|find|which|man|type|test|tr|cut|sort|uniq|diff|tee|sponge)$/) { my $hft = cfg_hookfree_text(join(' ', @a, cfg_code_args($b, \@a))); push @hits, ['a Claude Code session without these hooks', "claude $hft", 'start'] if $hft }   # claude started by another program, in a terminal multiplexer or from inline code
-    { my ($pn) = ($b eq 'launchctl' || $b =~ /^setx(?:\.exe)?\z/i) ? (grep { /^(?:CLAUDE_CONFIG_DIR\z|$CFG_HFNAME)/ } @a) : ();   # launchctl setenv, and Windows' setx: every later session gets it
-      ($pn) = map { /(CLAUDE_CONFIG_DIR|$CFG_HFNAME)\s*=/ ? $1 : () } @w if !defined $pn && @{$c->{r}};   # written into a file: a shell's startup file
+    { my ($pn) = (($b eq 'launchctl' && ($a[0] // '') eq 'setenv') || $b =~ /^setx(?:\.exe)?\z/i) ? (grep { /^(?:CLAUDE_CONFIG_DIR\z|$CFG_HFNAME)/ } @a) : ();   # launchctl setenv, and Windows' setx: every later session gets it (launchctl getenv only reads)
       push @hits, ['a Claude Code session without these hooks', "$pn set for later sessions", 'start'] if defined $pn }
     push @hits, cfg_installer($w[0], $cur, \@a);
     if (lc($b) eq 'find') {   # find -exec, -execdir, -ok and -okdir run a command, read here as one (G12-2): {} and a word the line can't resolve are unknown words, and -execdir runs in each found file's folder, which can't be told
@@ -1981,6 +1992,10 @@ sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of 
       if (!@ci) { my ($si) = grep { $a[$_] !~ /^-/ } 0 .. $#a; push @hits, cfg_installer($a[$si], $cur, [@a[$si + 1 .. $#a]]) if defined $si }
       next;
     }
+  }
+  if (!grep { $_->[2] eq 'start' } @hits) {   # one of Claude Code's variables set in a line that writes a file (a shell's startup file, by a redirect, tee or a here-document) or runs a program that keeps it for later sessions (setx, SetEnvironmentVariable, the registry, launchctl setenv), also inside a wrapper's or inline code's text
+    my $pv = $cmd =~ /(CLAUDE_CONFIG_DIR)\s*=/ ? $1 : $cmd =~ $CFG_HFSET ? $1 : undef;
+    push @hits, ['a Claude Code session without these hooks', "$pv set for later sessions", 'start'] if defined $pv && ((grep { @{$_->{r} || []} || grep { /^(?:tee|sponge)(?:\.exe)?\z/i } map { basename1($_) } @{$_->{w} || []} } @$cmds) || $cmd =~ /(?<![\w-])(?:setx|SetEnvironmentVariable|launchctl\s+setenv|reg(?:\.exe)?\s+add|Set-ItemProperty|New-ItemProperty)(?![\w-])/i);
   }
   return @hits;
 }
@@ -2964,12 +2979,13 @@ sub cfg_bulk_dest {   # [why, folder] when a bulk copy or extract command puts i
   return undef;
 }
 sub cfg_hookfree_text {   # a command that mentions claude together with a way to start it without these hooks: a wrapper program, a terminal multiplexer or inline code around it
-  my $t = shift // ''; return undef unless $t =~ /(?<![\w.\/-])claude(?:-code)?(?![\w-])/;
+  my $t = shift // ''; return undef unless $t =~ /(?<![\w.-])claude(?:-code)?(?:\.exe|\.cmd|\.ps1)?(?![\w.\/\\-])|\/claude\/versions\/[^\/\s'";&|]+(?![^\s'";&|])/i;   # claude by name or by a path to it (not a folder named claude)
   return $1 if $t =~ /(?<![\w-])(--bare|--safe-mode)(?![\w-])/;
   return 'with CLAUDE_CONFIG_DIR set' if $t =~ /CLAUDE_CONFIG_DIR/;
   return "with $1 set" if $t =~ $CFG_HFSET;
-  return "with $1 changed" if $t =~ /(?<![\w\$-])(HOME|PATH|PERL5OPT|PERL5LIB|PERLLIB|PERL5DB|XDG_CONFIG_HOME|CLAUDE_PROJECT_DIR|DYLD_\w+|LD_\w+)=/;   # an assignment in the text: a prefix of claude there, or one earlier in it
+  return "with $1 changed" if $t =~ $CFG_HFSETALL;   # set in the text: a prefix of claude there, an assignment or export earlier in it, PowerShell's $env:
   for my $s (cfg_unescape_views($t)) { return "with $1" if $s =~ /(disableAllHooks|allowManagedHooksOnly)/ }
+  if ($t =~ /--settings/) { for my $s (cfg_unescape_views($t)) { return "--settings with $1 in its env" if $s =~ $CFG_HFENVKEY } }
   return '--setting-sources without user' if $t =~ /--setting-sources(?:=|\s+)(?![^\s]*user)/;
   return undef;
 }
@@ -3300,7 +3316,8 @@ sub text_config_gate {   # PowerShell only: the plain-text check (the rules abov
   elsif ($n =~ $CFG_HFSET) { $hit = "$1 set" }   # Claude Code's own variables that start it without these hooks or change how they run, being set (reading one is fine)
   elsif (my ($ek) = map { /(disableAllHooks|allowManagedHooksOnly)/ ? $1 : () } cfg_unescape_views($cmd)) { $hit = "$ek (written with escapes)" }   # the key spelled with JSON or PowerShell escapes (G18-1)
   elsif ($n =~ /\bJoin-Path\b/i && cfg_text_pair($n)) { $hit = 'a .claude path joined from parts' }
-  elsif ($cmd =~ /\bclaude\b/ && $cmd =~ /(?<![\w-])(--bare|--safe-mode|--settings)(?![\w-])/) { $hit = "claude $1" }
+  elsif ($cmd =~ /\bclaude\b/i && $cmd =~ /(?<![\w-])(--bare|--safe-mode|--settings)(?![\w-])/) { $hit = "claude $1" }   # any letter case: Windows finds claude.exe as Claude
+  elsif ($cmd =~ /(?<![\w.-])claude(?:-code)?(?:\.exe|\.cmd|\.ps1)?(?![\w.\/\\-])/i && $cmd =~ $CFG_HFSETALL) { $hit = "claude with $1 changed" }   # claude started in a text that sets HOME, USERPROFILE, PATH and the like for it (G18-3): $env:, a -Environment table, cmd's set
   else {
     (my $c2 = $cmd) =~ s{\S*/sessions/[\w.-]+/(?:out/\d+\.txt|ledger\.jsonl)}{}g;   # reading a saved output or a ledger is fine
     for my $g (guard_dirs(), '.claude/code-guard') { if (index($c2, $g) >= 0 || index($n, $g) >= 0) { $hit = $g; last } }
