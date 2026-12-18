@@ -147,7 +147,8 @@ why (see "If the guard breaks").
   A command that moves to the background (a shell command run from the REPL that passes its timeout, one
   sent there with Ctrl+B, or one started with run_in_background) gets its post hook when it moves, with the
   task's id, no output and, except for run_in_background, its output file (when the hook names none, the
-  guard looks for the file under /private/tmp). It counts as still running until its output file ends with Claude Code's closing line
+  guard looks for it in the session's tasks folder: beside the hook's scratchpad_dir, under CLAUDE_CODE_TMPDIR when it
+  is set, or under /private/tmp). It counts as still running until its output file ends with Claude Code's closing line
   ("[exited with code N]" or "[killed]"), its task notification names it (the task id and the call's
   tool-use id must both match), or a TaskStop stops its task, and for an hour at most. Meanwhile the same
   call gets the in-flight hint naming the task and its output file; once it has ended, the repeat hint
@@ -515,7 +516,7 @@ session id.
 | pending/* | A call between its pre and post hooks | after 24 hours |
 | workflows/active.json, history.jsonl | Workflow launches and their state | kept |
 | log/guard-YYYYMMDD.log | One line per decision, where the decision is `allow` or `deny`, or `allow+note` (an external call that went through with a note), `recorded` (the post-hook row of such a call, or a workflow launch), `block` (the Stop hook refused a report) or `violation-logged` (a Stop row that only logs the missing line); a call or stop by an agent ends its line with agent_id=ID (the first 64 characters). Before a hook's own line come lines for what it settled on its way, with "verdict" (a message's verdict voids its flags) or "bg-end" (a call that ran in the background ended, and how) where the decision goes and "-" where the milliseconds go | after 7 days, by the date in the name |
-| log/errors.log | Internal errors, ignored state files, every time a waste rule let a call through because the guard's own lock, ledger or state failed, an option in the hook commands that code-guard doesn't know (once a day; the marker is log/unknown-options), and a line of external-tools that can't be used (once a day for the same lines; the marker is log/external-tools-errors) | 7 days after its last write |
+| log/errors.log | Internal errors, ignored state files, every time a waste rule let a call through because the guard's own lock, ledger or state failed, an option in the hook commands that code-guard doesn't know (once a day; the marker is log/unknown-options), a line of external-tools that can't be used (once a day for the same lines; the marker is log/external-tools-errors), a Workflow launch whose result has no "launched" status with a runId (the run is then not tracked), and a TaskStop of a workflow task judged with no tasks folder of the session found | 7 days after its last write |
 | .pruned | Time of the last clean-up | kept |
 
 Clean-up runs at most once an hour, when a prompt is submitted, and removes only session
@@ -696,7 +697,8 @@ to leave a session that is already running.
   blocks the call. The list of runs is the one exception: a workflow list (state/workflows/active.json) that
   is missing, empty or damaged reads as "no runs". A launch is then still denied while a journal or agent file
   of this session was written in the last 300 s (this session only), and TaskStop of a running workflow task
-  is still denied while its output file in /private/tmp/claude-*/.../tasks/ is empty. A write of the list that
+  is still denied while its output file in the session's tasks folder (as above: /private/tmp/claude-*/.../tasks/
+  by default) is empty, and when no tasks folder of the session can be found at all (errors.log says so). A write of the list that
   fails (a full disk) never replaces it with an empty file, and the old list stays: the launch is denied, as one
   at a time when a run is listed as busy, otherwise with the internal-error message. Still open: a list
   emptied or removed by anything other than a failed write, or a lost post hook, when no journal or agent

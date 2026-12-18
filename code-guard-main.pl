@@ -450,11 +450,27 @@ sub inflight_msg {   # the closing hint sentence is added by the caller
 # session a task notification (an agent's own tasks notify the agent, and no hook sees that). Until one of these, or a TaskStop of the task, the call counts as in
 # flight, for an hour at most.
 our $BG_CAP = 3600;
-sub bg_out_path {   # the output file of a call that moved to the background: the path Claude Code gave when it is that task's .output file, else the one in this session's tasks folder
-  my ($in, $resp, $task) = @_; my $bp = $resp->{backgroundOutputPath};
-  return $bp if defined $bp && !ref $bp && $bp =~ m{\A/} && $bp =~ m{/\Q$task\E\.output\z} && $bp !~ m{/\.\.?/};
+sub task_dirs {   # this session's tasks folders, where Claude Code writes each background task's output file (TASK.output): each one that exists, once, in the order they are tried (W3). On macOS first /private/tmp/claude-*/PROJECT/SESSION/tasks, as before; then the tasks folder beside scratchpad_dir (hook input since 2.1.257: .../SESSION/scratchpad); then SESSION/tasks in Claude Code's temporary folder: under CLAUDE_CODE_TMPDIR when it is set, and under the system's own (macOS /tmp, which is /private/tmp; Linux TMPDIR, TMP, TEMP or /tmp; Windows TEMP, TMP or TMPDIR), below claude-UID/PROJECT on macOS and Linux and below claude/PROJECT on Windows. On Windows a path's \ counts as /, and a drive path is also tried as Git Bash spells it (/d/...)
+  my $in = shift; my $sid = $in->{session_id}; return () unless defined $sid && !ref $sid && $sid =~ /\A[\w.-]+\z/;
+  my $os = cg_os(); my $sl = sub { my $p = shift; $p =~ tr{\\}{/} if $os eq 'windows'; return $p };
+  my @d;
+  if ($os eq 'darwin') { (my $projname = sess_dir($in)) =~ s{^.*/([^/]+)/[^/]+$}{$1}; push @d, bglob('/private/tmp/claude-*/' . gq($projname) . '/' . gq($sid) . '/tasks') }
+  my $sp = $in->{scratchpad_dir};
+  if (defined $sp && !ref $sp && length $sp) { $sp = $sl->($sp); push @d, "$1/tasks" if $sp =~ m{\A(.*/\Q$sid\E)/+scratchpad/*\z} }
+  my @base = ($ENV{CLAUDE_CODE_TMPDIR}, $os eq 'darwin' ? ('/private/tmp') : $os eq 'windows' ? ($ENV{TEMP}, $ENV{TMP}, $ENV{TMPDIR}) : ($ENV{TMPDIR}, $ENV{TMP}, $ENV{TEMP}, '/tmp'));
+  for my $b (grep { defined && !ref && length } @base) {
+    (my $x = $sl->($b)) =~ s{/+\z}{};
+    for my $y ($x, ($os eq 'windows' && $x =~ m{\A([A-Za-z]):(/.*)?\z}) ? ('/' . lc($1) . ($2 // '')) : ()) { push @d, bglob(gq($y) . ($os eq 'windows' ? '/claude/*/' : '/claude-*/*/') . gq($sid) . '/tasks') }
+  }
+  my %seen; return grep { -d $_ && !$seen{cg_path_key($_) // ''}++ } @d;
+}
+sub bg_out_path {   # the output file of a call that moved to the background: the path Claude Code gave when it is that task's .output file (on Windows also a drive path, its \ read as /), else the one in this session's tasks folder
+  my ($in, $resp, $task) = @_; my $bp = $resp->{backgroundOutputPath}; my $win = cg_os() eq 'windows';
+  if (defined $bp && !ref $bp) { my $p = $bp; $p =~ tr{\\}{/} if $win; return $p if ($p =~ m{\A/} || ($win && $p =~ m{\A[A-Za-z]:/})) && $p =~ m{/\Q$task\E\.output\z} && $p !~ m{/\.\.?/} }
   my $sid = $in->{session_id}; return undef unless defined $sid && !ref $sid && $sid =~ /\A[\w.-]+\z/;
-  my ($f) = bglob('/private/tmp/claude-*/*/' . gq($sid) . '/tasks/' . gq($task) . '.output'); return $f;
+  if (cg_os() eq 'darwin') { my ($f) = bglob('/private/tmp/claude-*/*/' . gq($sid) . '/tasks/' . gq($task) . '.output'); return $f if $f }
+  for my $d (task_dirs($in)) { my $f = "$d/$task.output"; return $f if -e $f }
+  return undef;
 }
 sub bg_tail {   # the closing line at the end of a background task's output file: ('done' or 'failed', the file's time) for "[exited with code N]" (N 0 or not) or "[killed]"; () while there is none
   my $f = shift; return () unless defined $f && !ref $f && length $f && -f $f;
@@ -1211,8 +1227,7 @@ sub workflow_post {
     if ($MODE eq 'post' && ref $resp eq 'HASH' && ($resp->{status} // '') =~ /launched/ && $resp->{runId}) {
       unless ($r) { $r = {tool_use_id => $in->{tool_use_id}, session_id => $in->{session_id}, pid => cpid(), lstart => proc_start(cpid()), ts => now()}; push @{$st->{runs}}, $r }
       my $rid = $resp->{runId};
-      (my $projname = $sd) =~ s{^.*/([^/]+)/[^/]+$}{$1};
-      my ($tasks) = bglob('/private/tmp/claude-*/' . gq($projname) . '/' . gq($in->{session_id} // '') . '/tasks');
+      my ($tasks) = task_dirs($in);
       %$r = (%$r, status => 'running', runId => $rid, taskId => $resp->{taskId}, workflowName => $resp->{workflowName},
              summary => "$sd/workflows/$rid.json", journal => (($resp->{transcriptDir} // "$sd/subagents/workflows/$rid") . '/journal.jsonl'),
              output => ($tasks && $resp->{taskId} ? "$tasks/$resp->{taskId}.output" : undef));
@@ -1222,6 +1237,11 @@ sub workflow_post {
       close $hf;
       $LOG{decision} = 'recorded'; $LOG{why} = "workflow $rid running";
     } else {
+      if ($MODE eq 'post') {   # the launch went through, but its result is not the shape read above: the run goes untracked, and one Workflow at a time then rests on the 300 s journal check alone, so errors.log names the result's keys (P2)
+        my $shape = ref $resp eq 'HASH' ? (%$resp ? 'its keys are ' . join(', ', sort keys %$resp) : 'it has no keys') . ((defined $resp->{status} && !ref $resp->{status}) ? "; status: $resp->{status}" : '')   # "its keys are", not "keys:": clip masks the word after a name such as keys and a colon, as it would a secret's value
+          : ref $resp ? 'a JSON value that is no object' : defined $resp ? 'text that is no JSON object' : 'none';
+        note_error('workflow list: a Workflow launch went through, but its result has no "launched" status with a runId (' . clip($shape, 200) . '), so the run is not tracked: Claude Code may have changed that result');
+      }
       $st->{runs} = [grep { ($_->{tool_use_id} // '') ne ($in->{tool_use_id} // '') } @{$st->{runs}}];
       $LOG{decision} = 'recorded'; $LOG{why} = 'workflow launch failed; reservation released';
     }
@@ -1259,11 +1279,14 @@ sub find_workflow_task {
   return undef unless $id =~ /^w[a-z0-9]{6,}$/;
   my $sd = sess_dir($in);
   return {taskId => $id, running => 0, summary => summary_for_task($sd, $id)} if summary_for_task($sd, $id);   # finished, even if untracked (E3)
-  (my $projname = $sd) =~ s{^.*/([^/]+)/[^/]+$}{$1};
-  my ($f) = bglob('/private/tmp/claude-*/' . gq($projname) . '/' . gq($in->{session_id} // '') . '/tasks/' . gq($id) . '.output');
-  return {taskId => $id, output_file => $f, running => (-s $f ? 0 : 1)} if $f;
+  my @td = task_dirs($in);
+  for my $d (@td) { my $f = "$d/$id.output"; return {taskId => $id, output_file => $f, running => (-s $f ? 0 : 1)} if -e $f }
   my @u = untracked_running($in, {});   # a guess only while a workflow journal in this session is live, and only for ids shaped like workflow task ids (E3)
   return {taskId => $id, running => 1, guessed => 1, journal => $u[0]{journal}} if @u && $id =~ /^w[a-z0-9]{8}$/;
+  if (!@td) {   # no tasks folder of this session anywhere code-guard looks: it cannot tell, so the task counts as running rather than letting the stop through unseen (W3)
+    note_error('workflow TaskStop: no tasks folder of session ' . substr($in->{session_id} // '', 0, 8) . " was found (beside scratchpad_dir, under CLAUDE_CODE_TMPDIR or the system's temporary folder), so task $id counts as a running workflow");
+    return {taskId => $id, running => 1, unknown => 1};
+  }
   return undef;
 }
 sub taskstop_pre {
@@ -1279,7 +1302,7 @@ sub taskstop_pre {
   my $ji = journal_info($wf->{journal});
   my $agent = (defined $in->{agent_id} && length $in->{agent_id}) ? 1 : 0;   # an agent can't reply to the user
   my $vo = $src eq 'none' ? approval_void($in, 'stop', 'stop_approved') : undef;   # a stop request the transcript does not show the user typed: the refusal says so, not that the message does not ask (F26)
-  return {deny => "task $id is a running workflow" . ($wf->{runId} ? " (run $wf->{runId})" : '')
+  return {deny => "task $id " . ($wf->{unknown} ? 'may be a running workflow (code-guard finds no tasks folder of this session, so it cannot tell)' : 'is a running workflow') . ($wf->{runId} ? " (run $wf->{runId})" : '')
     . (defined $vo ? ', and the latest message would count, but ' . void_why($vo) . ', so it allows no stop' . (!$agent && $vo ne 'other' ? ' (if the user did type it, ask them to send it again as a short message of its own)' : '') . '.'
                    : ", and the user's latest message " . ($u->{ts} ? "(at $u->{ts})" : '(none recorded)') . ' does not ask to stop it.')
     . " Rule: never stop a running workflow unless the user's latest message says to. Let it run"

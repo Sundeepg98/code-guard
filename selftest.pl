@@ -2217,6 +2217,113 @@ EOD
     } else { skip_section('W2 windows: a claude process that only ps -W lists', 'there is one only on Windows (Git Bash)') }
   }
 
+  # 5.6c the tasks folder (W3, P2): Claude Code writes a background task's output file to the session's tasks folder: beside scratchpad_dir (hook input), under CLAUDE_CODE_TMPDIR when it is set, else under the system's temporary folder (/private/tmp on macOS, TMPDIR or /tmp on Linux, TEMP on Windows, there below claude/ and with Windows paths). A TaskStop of a workflow task the guard did not see start is judged by that file; when no tasks folder of the session is found at all, the task counts as running (a stop is never let through unseen). A Workflow result of a shape the guard does not read is named in errors.log. A child loads the guard and forces each system for the folder lookups
+  {
+    my $w3 = "$t/w3"; require File::Path;
+    my $iswin = ($^O eq 'msys' || $^O eq 'cygwin') ? 1 : 0;
+    my $winp = sub { my $p = shift; return $p unless $iswin; my $x = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $y = qx(cygpath -w \Q$p\E 2>/dev/null) // ''; chomp $y; $y }; return length($x // '') ? $x : $p };   # a path as Claude Code gives it on this system
+    my $bs = sub { (my $p = shift) =~ tr{/}{\\}; return $p };   # the same path with \ (forced windows reads \ as /)
+    my $mkf = sub { my ($f, $text) = @_; (my $d = $f) =~ s{/[^/]+\z}{}; File::Path::make_path($d); open(my $fh, '>', $f) or die "$f: $!"; print $fh $text // ''; close $fh };
+    my %L = (cc => "$w3/cct/claude-1001/-p-proj/s-cc/tasks", lin => "$w3/lin/claude-1001/-p-proj/s-lin/tasks", win => "$w3/win/claude/0123456789abcdef/s-win/tasks",
+             ccw => "$w3/cctw/claude/0123456789abcdef/s-ccw/tasks", sp => "$w3/sp/claude-1001/-p-proj/s-sp/tasks");
+    File::Path::make_path(values %L, "$w3/sp/claude-1001/-p-proj/s-sp/scratchpad", "$w3/none"); $mkf->("$L{cc}/b2x.output", "line\n");
+    my $spd = "$w3/sp/claude-1001/-p-proj/s-sp/scratchpad";
+    my @td = (   # [system, environment, hook input, the folders wanted]
+      ['linux', {CLAUDE_CODE_TMPDIR => "$w3/cct"}, {session_id => 's-cc'}, [$L{cc}]],
+      ['darwin', {CLAUDE_CODE_TMPDIR => "$w3/cct/"}, {session_id => 's-cc'}, [$L{cc}]],
+      ['linux', {TMPDIR => "$w3/lin"}, {session_id => 's-lin'}, [$L{lin}]],
+      ['windows', {TEMP => "$w3/win"}, {session_id => 's-win'}, [$L{win}]],
+      ['windows', {TEMP => $bs->("$w3/win")}, {session_id => 's-win'}, [$L{win}]],
+      ['windows', {CLAUDE_CODE_TMPDIR => $bs->("$w3/cctw")}, {session_id => 's-ccw'}, [$L{ccw}]],
+      ['linux', {CLAUDE_CODE_TMPDIR => "$w3/cctw"}, {session_id => 's-ccw'}, []],   # the Windows layout is not looked for on Linux
+      ['darwin', {}, {session_id => 's-sp', scratchpad_dir => $spd}, [$L{sp}]],
+      ['windows', {}, {session_id => 's-sp', scratchpad_dir => $bs->($spd)}, [$L{sp}]],
+      ['linux', {}, {session_id => 's-other', scratchpad_dir => $spd}, []],   # another session's scratchpad
+      ['linux', {CLAUDE_CODE_TMPDIR => "$w3/cct"}, {session_id => 's-cc/../s-cc'}, []],   # a session id that is no name
+    );
+    my $wsp = 'C:\Users\me\AppData\Local\Temp\claude\0123456789abcdef\s1\tasks';
+    my @bg = (   # [system, environment, hook input, tool_response, task, the output file wanted]
+      ['windows', {}, {session_id => 's1'}, {backgroundOutputPath => "$wsp\\b1x.output"}, 'b1x', 'C:/Users/me/AppData/Local/Temp/claude/0123456789abcdef/s1/tasks/b1x.output'],
+      ['darwin', {}, {session_id => 's1'}, {backgroundOutputPath => "$wsp\\b1x.output"}, 'b1x', undef],   # a drive path counts only on Windows
+      ['windows', {}, {session_id => 's1'}, {backgroundOutputPath => "$wsp\\..\\x\\b1x.output"}, 'b1x', undef],
+      ['windows', {}, {session_id => 's1'}, {backgroundOutputPath => "$wsp\\other.output"}, 'b1x', undef],
+      ['linux', {}, {session_id => 's1'}, {backgroundOutputPath => "$w3/bgo/b1x.output"}, 'b1x', "$w3/bgo/b1x.output"],   # as before
+      ['linux', {CLAUDE_CODE_TMPDIR => "$w3/cct"}, {session_id => 's-cc'}, {}, 'b2x', "$L{cc}/b2x.output"],   # no path given: the file in the tasks folder
+    );
+    my $qf = "$t/w3-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode({dirs => [map { [@$_[0 .. 2]] } @td], bg => [map { [@$_[0 .. 4]] } @bg]}); close $qh;
+    my $drv = "$t/w3-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
+    print $fh <<'EOD'; close $fh;
+use strict; use warnings; no warnings 'once'; use JSON::PP ();
+my ($dir) = @ARGV;
+do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
+my $q = JSON::PP->new->decode(do { local $/; <STDIN> }); my %r = (dirs => [], bg => []);
+for my $c (@{$q->{bg}}) {
+  my ($os, $env, $in, $resp, $task) = @$c; local $CodeGuard::OSNAME = $os eq 'windows' ? 'msys' : $os;   # cg_os() reads a $^O value: msys (the perl of Git Bash) stands for Windows
+  delete local @ENV{qw(CLAUDE_CODE_TMPDIR TMPDIR TMP TEMP)}; @ENV{keys %$env} = values %$env;
+  push @{$r{bg}}, CodeGuard::bg_out_path($in, $resp, $task);
+}
+for my $c (@{$q->{dirs}}) {
+  my ($os, $env, $in) = @$c; local $CodeGuard::OSNAME = $os eq 'windows' ? 'msys' : $os;   # cg_os() reads a $^O value: msys (the perl of Git Bash) stands for Windows
+  delete local @ENV{qw(CLAUDE_CODE_TMPDIR TMPDIR TMP TEMP)}; @ENV{keys %$env} = values %$env;
+  push @{$r{dirs}}, [CodeGuard::task_dirs($in)];
+}
+print JSON::PP->new->canonical->encode(\%r), "\n";
+EOD
+    my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
+    my ($line) = grep { /\A\{/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
+    my $nores = ref $res eq 'HASH' ? '' : 'the child that loads the guard gave no answer: ' . substr($out, 0, 200);
+    my (@bbad, @dbad);
+    my $bgr = $nores ? undef : $res->{bg};
+    if (ref $bgr eq 'ARRAY' && @$bgr == @bg) { for my $i (0 .. $#bg) { my ($g, $w) = ($bgr->[$i], $bg[$i][5]); push @bbad, "$bg[$i][0] case " . ($i + 1) . ': got ' . ($g // 'none') . ', wanted ' . ($w // 'none') unless defined $w ? (defined $g && $g eq $w) : !defined $g } } else { push @bbad, $nores || 'no answer for bg' }
+    check('W3: the output file of a call that moved to the background: the path Claude Code gives, also a Windows drive path on Windows (read with / for \\), never one with a .. step or another task\'s name; with no path given, the file in the session\'s tasks folder (here under CLAUDE_CODE_TMPDIR)', !@bbad, join(' | ', @bbad));
+    my $dg = $nores ? undef : $res->{dirs};
+    if (ref $dg eq 'ARRAY' && @$dg == @td) { for my $i (0 .. $#td) { my $g = join(', ', @{ref $dg->[$i] eq 'ARRAY' ? $dg->[$i] : []}); my $w = join(', ', @{$td[$i][3]}); push @dbad, "$td[$i][0] case " . ($i + 1) . ": got [$g], wanted [$w]" unless $g eq $w } } else { push @dbad, $nores || 'no answer for dirs' }
+    check('W3, P2: the tasks folders of a session, each system forced: under CLAUDE_CODE_TMPDIR (below claude-UID/PROJECT on macOS and Linux, below claude/PROJECT on Windows, where a path is read with / for \\), under TMPDIR on Linux and TEMP on Windows, and beside scratchpad_dir when that is the session\'s own; none for another session\'s scratchpad, another system\'s layout or a session id that is no name', !@dbad, join(' | ', @dbad));
+
+    # the same lookups as the hook runs them on this system
+    my $rd = "$w3/real";
+    my $tdl = sub { my ($base, $s) = @_; return $iswin ? "$base/claude/0123456789abcdef/$s/tasks" : "$base/claude-1001/-p-proj/$s/tasks" };   # a tasks folder below a temporary folder, laid out as this system does
+    my $ts = sub { my ($s, $tid, $task, %x) = @_; return $h4->('pre', $s, {hook_event_name => 'PreToolUse', tool_name => 'TaskStop', tool_input => {task_id => $task}, tool_use_id => $tid, %{$x{in} // {}}}) };
+    my $sid = 'w3-sp'; $says->($sid, 'self-test turn');
+    File::Path::make_path("$rd/sp/$sid/scratchpad"); $mkf->("$rd/sp/$sid/tasks/wtaskw3sp01.output", '');
+    my %spin = (in => {scratchpad_dir => $winp->("$rd/sp/$sid/scratchpad")});
+    ($o, $rc) = $ts->($sid, 'w3-sp-a', 'wtaskw3sp01', %spin); my $a1 = (denied($o) && $reason->($o) =~ /is a running workflow/) ? 'denied' : "allowed: $o";
+    $mkf->("$rd/sp/$sid/tasks/wtaskw3sp01.output", "{\"result\":\"done\"}\n");
+    ($o, $rc) = $ts->($sid, 'w3-sp-b', 'wtaskw3sp01', %spin); my $a2 = ($rc == 0 && !denied($o)) ? 'allowed' : 'denied: ' . $reason->($o);
+    ($o, $rc) = $ts->($sid, 'w3-sp-c', 'wtaskw3sp09', %spin); my $a3 = ($rc == 0 && !denied($o)) ? 'allowed' : 'denied: ' . $reason->($o);
+    check('W3, TaskStop of a workflow task the guard did not see start, its output file beside scratchpad_dir' . ($iswin ? ' (given as a Windows path)' : '') . ': denied while the file is empty (the run goes on), allowed once it holds the result; a task with no file in that folder is not one of this session\'s and is allowed',
+      "$a1 | $a2 | $a3" eq 'denied | allowed | allowed', "$a1 | $a2 | $a3");
+    $sid = 'w3-cc'; $says->($sid, 'self-test turn'); $mkf->($tdl->("$rd/cct", $sid) . '/wtaskw3cc01.output', '');
+    { local $ENV{CLAUDE_CODE_TMPDIR} = $winp->("$rd/cct"); ($o, $rc) = $ts->($sid, 'w3-cc-a', 'wtaskw3cc01') }
+    check('W3, P2: ... its output file under CLAUDE_CODE_TMPDIR' . ($iswin ? ' (a Windows path, below claude/)' : ' (below claude-UID/PROJECT)') . ': denied while it is empty', denied($o) && $reason->($o) =~ /is a running workflow/, $o);
+    $sid = 'w3-none'; $says->($sid, 'self-test turn'); my $e0 = $esize->();
+    { local $ENV{CLAUDE_CODE_TMPDIR} = $winp->("$w3/none"); ($o, $rc) = $ts->($sid, 'w3-none-a', 'wtaskw3no01') }
+    my $et = $etail->($e0);
+    check('W3: a TaskStop of a workflow-shaped task when no tasks folder of the session is found anywhere is denied as maybe running (code-guard cannot tell), and errors.log says where it looked',
+      denied($o) && $reason->($o) =~ /may be a running workflow \(code-guard finds no tasks folder of this session/ && $et =~ /workflow TaskStop: no tasks folder of session w3-none was found .*so task wtaskw3no01 counts as a running workflow/, $reason->($o) . " | $et");
+    my $af = "$state/workflows/active.json"; my $saved = -e $af ? do { open(my $ah, '<', $af) or die "$af: $!"; local $/; my $x = <$ah>; close $ah; $x } : undef; unlink $af;   # the earlier runs that look alive stay out of this launch, and come back after it
+    $sid = 'w3-p2'; $says->($sid, 'self-test turn'); my @p2;
+    ($o, $rc) = $wf->($sid, 'w3-p2-1', script => 'return "p2"'); push @p2, 'launch ' . (($rc == 0 && !denied($o)) ? 'allowed' : 'denied: ' . $reason->($o));
+    $e0 = $esize->();
+    $h4->('post', $sid, {hook_event_name => 'PostToolUse', tool_name => 'Workflow', tool_input => {script => 'return "p2"'}, tool_response => {status => 'started', run_id => 'wf_p2x', task_id => 'wtaskp2x01'}, tool_use_id => 'w3-p2-1'});
+    my $l1 = $etail->($e0);
+    ($o, $rc) = $wf->($sid, 'w3-p2-2', script => 'return "p2, the second"'); push @p2, 'next launch ' . (($rc == 0 && !denied($o)) ? 'allowed' : 'denied: ' . $reason->($o));
+    $e0 = $esize->();
+    $h4->('postfail', $sid, {hook_event_name => 'PostToolUseFailure', tool_name => 'Workflow', tool_input => {script => 'return "p2, the second"'}, error => 'failed', tool_use_id => 'w3-p2-2'});
+    my $l2 = $etail->($e0);
+    if (defined $saved) { open(my $ah, '>', $af) or die "$af: $!"; print $ah $saved; close $ah } else { unlink $af }
+    check('P2: a Workflow launch whose result has no "launched" status with a runId (a changed shape) puts a line in errors.log naming the result\'s keys and status; a launch that failed (PostToolUseFailure) puts none',
+      join(' | ', @p2) eq 'launch allowed | next launch allowed' && $l1 =~ /workflow list: a Workflow launch went through, but its result has no "launched" status with a runId \(its keys are run_id, status, task_id; status: started\), so the run is not tracked/ && $l2 !~ /\S/,
+      join(' | ', @p2) . " | 1: $l1 | 2: $l2");
+    if ($iswin) {   # Claude Code names a background call's output file with a Windows path there
+      $sid = 'w3-bg'; my $bof = "$rd/bg/bgw3x01.output"; $mkf->($bof, "first line\n"); my $wbof = $winp->($bof); (my $shown = $wbof) =~ tr{\\}{/};
+      $call->($sid, $R1, 'w3-bg-a');
+      $h4->('post', $sid, {hook_event_name => 'PostToolUse', tool_name => 'Bash', tool_input => {command => $R1}, tool_response => {stdout => '', stderr => '', interrupted => JSON::PP::false, isImage => JSON::PP::false, noOutputExpected => JSON::PP::false, backgroundTaskId => 'bgw3x01', backgroundOutputPath => $wbof, timedOutAfterMs => 5000}, tool_use_id => 'w3-bg-a'});
+      ($o, $rc) = $call->($sid, $R1, 'w3-bg-b'); my $m = $reason->($o);
+      check('W3, windows: a call that moved to the background, whose post names its output file with a Windows path, stays in flight, and the hint names that file', denied($o) && index($m, "still running in the background as task bgw3x01, writing its output to $shown") >= 0, "$shown | $m");
+    } else { skip_section('W3 windows: a background output file named with a Windows path', 'Claude Code gives a Windows path only on Windows') }
+  }
+
   # 5.8 an open ask survives task notifications and empty replies; a reply with other text drops it; a reply that ends with its line records it again; the next user message uses it up
   {
     my $note = '<task-notification><task-id>t9</task-id><status>completed</status></task-notification>';
