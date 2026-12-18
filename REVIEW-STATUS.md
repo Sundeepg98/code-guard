@@ -18,6 +18,7 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 5 adds F11, F19, F20 and F26. Their lane run (50320087287): macOS and Linux 1111 passed, 0 failed; the red-check failed exactly F26's six new cases. F19 and F20 add tests for behaviour the guard already had, so their proof is a run against a copy with that behaviour removed (Linux and Windows), where exactly their new checks fail.
 - Batch 6 adds F47, F48 and the Windows run to the end. Its lane run (50319134469, the same patches before rebasing): Linux 1096 passed, 0 failed, 0 skipped. Windows 1062 passed, 12 failed, 11 skipped: the 12 failures are the installer, render and options checks, which fail on Windows until the installer port lands; they are product failures, so they are not skipped.
 - Batch 7 adds the shared Windows path helper and the docs fixes. Lane runs: the helper (50332913212) Linux 1115 passed, 0 failed, 0 skipped, Windows 1081 passed, 12 failed, 11 skipped; the docs (50331607463) Linux 1111 passed, 0 failed, 0 skipped, Windows 1077 passed, 12 failed, 11 skipped. The 12 Windows failures are the installer, render and options checks that the installer port fixes.
+- Batch 8 adds F13 to F16 and F22 (GitHub reads and network calls). Lane run 50335532150: Linux 1181 passed, 0 failed, 0 skipped; Windows 1147 passed, 12 failed (the installer, render and options checks the installer port fixes), 11 skipped.
 
 ## How to check
 
@@ -29,7 +30,7 @@ perl selftest.pl .
 
 Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check that passes there and fails here is a regression. Each commit message says what it fixes and why.
 
-## Fixed on this branch (20 findings and P1, plus 1 found while fixing, plus 1 from the macOS review)
+## Fixed on this branch (25 findings and P1, plus 1 found while fixing, plus 1 from the macOS review)
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
@@ -56,6 +57,11 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | F32 | low | DesignSync and McpTaskCheck are gated, but no Claude Code doc describes them. | 5e9d048a2f42 |
 | P1 | likely, unconfirmed | A project's own .claude/settings.json can switch off every code-guard hook. The owner decided to document it as a known limit, with no managed settings; README and INSTALL.md now say so. | 5e9d048a2f42 |
 | R4 | low | INSTALL.md says how the guard reads a lone surrogate escape (macOS review). | 5e9d048a2f42 |
+| F13 | medium | Some spellings of gh api reads at a pinned SHA are missed. | 3e1ddfc9c0b5 |
+| F14 | medium | A literal SHA read is only noted, not blocked, when its URL arrives indirectly or is spelled unusually. | a6427f213710 |
+| F15 | medium | PowerShell network cmdlets are neither stopped nor recorded. | 23c04d67e9ae |
+| F16 | medium | GitHub-call output is not saved when the call text contains a word such as token, secret or cookie (a repo named tokenizer, say), yet the hint says it was saved. | 6c468c730004 |
+| F22 | low | Some download and object-read forms at a pinned SHA are only noted, not blocked. | d3b99051fb6e |
 
 ## Other work on this branch
 
@@ -68,17 +74,13 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - Lane branches run the self-test on Linux and Windows; macOS runs on this branch after each merge.
 - A shared Windows path helper: cg_path_walk turns any Windows spelling of a path (a drive with either slash, /d/x, /cygdrive/d/x, \\?\ and \\.\ forms, UNC) into one Perl can open, with .. stopping at the root; cg_path_root gives the root it starts from. macOS and Linux are unchanged.
 
-## Pending in this round (8, plus 4 from the macOS review)
+## Pending in this round (4, plus 4 from the macOS review)
 
 Code fixes, one commit each, each with self-test cases that fail before the fix and pass after it:
 
 | Item | Severity | What is wrong |
 |---|---|---|
 | F12 | medium | git commands that rewrite the working tree (checkout, reset --hard, stash, merge and others) can replace a tracked .claude/settings.json without the settings rule seeing it. |
-| F13 | medium | Some spellings of gh api reads at a pinned SHA are missed. |
-| F14 | medium | A literal SHA read is only noted, not blocked, when its URL arrives indirectly or is spelled unusually. |
-| F15 | medium | PowerShell network cmdlets are neither stopped nor recorded. |
-| F16 | medium | GitHub-call output is not saved when the call text contains a word such as token, secret or cookie (a repo named tokenizer, say), yet the hint says it was saved. |
 | F18 | medium | Self-test gap: it cannot tell which rule refuses a hook-disabling `claude --settings` call. |
 | F21 | medium | Self-test gap: the snippet's matcher, timeouts, onFailure and event wiring are never asserted. |
 
@@ -104,14 +106,13 @@ From the macOS review of F1 to F6, one commit each:
 | F30 | low | Settings files that start with a byte-order mark are not handled. |
 | P2 | likely, unconfirmed | Rule set 2 depends on undocumented Workflow output shapes and on /private/tmp, and a mismatch fails open. |
 
-## Added to this round on 2026-12-18 (16)
+## Added to this round on 2026-12-18 (15)
 
 These run in parallel lanes, each item with its own test, on GitHub. P1 would change what the README promises, so it is a question for the owner, to be confirmed on a Mac with Claude Code running.
 
 | Item | Severity | What is wrong | Lane |
 |---|---|---|---|
 | F9 | medium | uninstall.sh --purge deletes the guard folder even when hooks remain in another settings file, which then blocks every gated tool. Needs an uninstaller run to test. | I |
-| F22 | low | Some download and object-read forms at a pinned SHA are only noted, not blocked. | B |
 | F23 | low | Some wrapper commands are not looked through, which gives a silent allow with no log entry. | G |
 | F25 | low | Three small mismatches with INSTALL.md: the External calls line check, the known-reader list, and the guard's own dry-run and render commands. | E: docs done (batch 7); code items 1 and 2 next |
 | F27 | low | A workflow-list entry with a non-numeric pid crashes the check and blocks every Workflow launch; INSTALL.md says a damaged list reads as no runs. | P |
