@@ -43,11 +43,52 @@ sub check($$;$) { my ($name, $ok, $detail) = @_; if ($ok) { $pass++; print "ok  
 sub denied { return $_[0] =~ /"permissionDecision"\s*:\s*"deny"/ }
 # A section this system cannot run is skipped: the reason is printed as "skip NAME: WHY", the section is counted, and it is never counted as passed.
 sub skip_section { my ($name, $why) = @_; $skipped++; push @skipped_names, $name; print "skip $name: $why\n" }
-# The last lines of every run: the skipped sections, when there are any, and then the totals.
+# What this system can do is found by trying it once, not guessed from the user or the name of the system. A setup that needs something the system
+# cannot do is skipped with the reason found here (skip_section), even where the guard's answer would be the same without the setup: that check
+# would pass without testing what it names. cannot(WHAT) is '' when the system can, and else the reason it cannot.
+my %CAN;
+sub cannot { my ($what) = @_; return $CAN{$what} //= probe($what) }
+sub probe {
+  my ($what) = @_;
+  my $d = tempdir('probe.XXXXXX', DIR => $t, CLEANUP => 1);
+  my $put = sub { my ($f, $body) = @_; open(my $fh, '>', $f) or return 0; print $fh $body; return close($fh) ? 1 : 0 };
+  my $mode = 'running as root or as an administrator, or a file system that ignores the mode';
+  if ($what eq 'readonly folder') {   # a new file in a folder that is set read-only
+    mkdir "$d/ro" or return "no folder can be made here ($!)";
+    chmod 0500, "$d/ro"; my $made = $put->("$d/ro/f", "x\n"); chmod 0700, "$d/ro";
+    return $made ? "a new file can still be made in a folder that is set read-only here ($mode)" : '';
+  }
+  if ($what eq 'readonly file') {   # a write to a file that is set read-only
+    $put->("$d/f", "x\n") or return "no file can be made here ($!)";
+    chmod 0400, "$d/f"; my $wrote = $put->("$d/f", "y\n"); chmod 0600, "$d/f";
+    return $wrote ? "a file that is set read-only can still be written here ($mode)" : '';
+  }
+  if ($what eq 'unreadable file') {   # a read of a file that is set unreadable
+    $put->("$d/f", "x\n") or return "no file can be made here ($!)";
+    chmod 0000, "$d/f"; my $read = open(my $rh, '<', "$d/f"); close $rh if $read; chmod 0600, "$d/f";
+    return $read ? "a file that is set unreadable can still be read here ($mode)" : '';
+  }
+  if ($what eq 'full disk') {   # a write that grows a file, under the limit hook() sets for nofile
+    my $f = "$d/full.txt"; my $cmd = '/bin/sh -c ' . quotemeta('trap "" XFSZ; ulimit -f 0; echo x > ' . quotemeta($f)) . ' 2>&1'; my $out = qx($cmd);
+    return 'the limit could not be tried (no /bin/sh, or it cannot make a file here)' unless -e $f;
+    return -s $f ? 'a write still goes through under ulimit -f 0 here, so a full disk cannot be made' : '';
+  }
+  if ($what eq 'symlinks') {   # a link to a file and a link to a folder, each leading back to what it names
+    $put->("$d/target", "x\n") or return "no file can be made here ($!)"; mkdir "$d/folder" or return "no folder can be made here ($!)";
+    for my $p (['target', 'file'], ['folder', 'folder']) {
+      my ($to, $kind) = @$p; my $link = "$d/link-$to";
+      symlink("$d/$to", $link) or return "this system cannot make a symbolic link to a $kind ($!)";
+      return "a symbolic link to a $kind is a copy of it here, not a link" unless -l $link && (Cwd::abs_path($link) // '') eq (Cwd::abs_path("$d/$to") // '-');
+    }
+    return '';
+  }
+  die "no probe for '$what'\n";
+}
+# The last lines of every run: the skipped sections, when there are any, and then the totals: "N passed, M failed, K skipped" (K counts the skip lines above it).
 sub finish {
   $finished = 1;
   print "\n$skipped section" . ($skipped == 1 ? '' : 's') . " skipped, none of them counted as passed: " . join('; ', @skipped_names) . "\n" if $skipped;
-  print "\n$pass passed, $fail failed\n";
+  print "\n$pass passed, $fail failed, $skipped skipped\n";
 }
 # A die that nothing catches (a setup call this system cannot do) must not end the run without its totals: the stop is counted as a failure, and the exit status is 1.
 END {
@@ -245,14 +286,14 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   my $h = "$t/home"; mkdir $h unless -d $h;
   for my $d (".claude", ".claude/code-guard", ".claude/code-guard/state", ".claude/projects", ".claude/plugins") { mkdir "$h/$d" unless -d "$h/$d" }
   for my $f (".claude/code-guard/uninstall.sh", ".claude/code-guard/install.sh") { open my $fh, '>', "$h/$f" or die; print $fh "#!/bin/sh\n"; close $fh }   # the folders and installer scripts the rows name
-  symlink($root, "$h/Code") unless -e "$h/Code";   # ~/Code is the root, as on the real machine
+  symlink($root, "$h/Code") unless -e "$h/Code" || cannot('symlinks');   # ~/Code is the root, as on the real machine
   local $ENV{HOME} = $h;
   hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn'});
   my $gtop = ((Cwd::abs_path($dir) // $dir) =~ m{^(/[^/]+)}) ? $1 : '/';   # the top folder above the guard folder under test: a find over it reaches that folder wherever it is
   my $map; $map = sub { my $v = shift; return { map { $_ => $map->($v->{$_}) } keys %$v } if ref $v eq 'HASH'; return [ map { $map->($_) } @$v ] if ref $v eq 'ARRAY'; if (defined $v && !ref $v && (B::svref_2object(\$v)->FLAGS & B::SVp_POK)) { $v =~ s/\@ROOT\@/$root/g; $v =~ s/\@HOME\@/$h/g; $v =~ s/\@GUARDTOP\@/$gtop/g } return $v };   # only strings are rewritten: a number or a boolean in a row stays one
-  my ($k, $good, $total, $nk, @badk) = (0, 0, 0, 0);
+  my ($k, $good, $total, $nk, $nlink, @badk) = (0, 0, 0, 0, 0);
   while (my $l = <DATA>) {
-    next unless $l =~ /^\{/; my $r = $J->decode($l); $total++;
+    next unless $l =~ /^\{/; if ($l =~ m{(?:~|\$HOME|\@HOME\@)/Code\b} && cannot('symlinks')) { $nlink++; next } my $r = $J->decode($l); $total++;
     my %in = (hook_event_name => 'PreToolUse', tool_name => $r->{t}, (exists $r->{i} ? (tool_input => $map->($r->{i})) : ()), tool_use_id => 'fd-' . ++$k);   # a row without "i" sends no tool_input at all
     $in{cwd} = $map->($r->{c}) if defined $r->{c};
     ($o, $rc) = hook('pre', \%in);
@@ -265,6 +306,7 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
       push @badk, "$r->{n}: denied=" . (denied($o) ? 1 : 0) . " message=$in_msg log=$in_log (log line: $last)" unless denied($o) && $in_msg && $in_log;
     }
   }
+  skip_section('findings: the cases that reach the root through ~/Code, a link to it', "$nlink cases are not run: " . cannot('symlinks')) if $nlink;
   $pass += $good; print "ok   findings: $good of $total attack and false-positive cases give the wanted decision\n";
   check("findings: each of the $nk denies for a tool_input that is not an object says what it is, in the message and in the log reason", $nk > 0 && !@badk, join(' | ', @badk[0 .. ($#badk < 2 ? $#badk : 2)]));
   my ($nd, @nor) = (0);   # every PreToolUse deny in the log so far carries a reason
@@ -398,11 +440,11 @@ EOD
 # session of its own. "deny" wants a block (a pinned SHA) that names the local command, and the repeat blocked too; "hint" wants the once-per-repo hint (the clone has
 # it at a branch, tag or HEAD) with the local command, then the repeat allowed and recorded; "soft" wants the missing-object hint (the object or branch is not in the
 # clone), then the repeat allowed and recorded; "allow" wants the call to pass and be recorded. Sequences run several calls in one session. Skipped, with a line
-# saying so, when there is no /usr/bin/git.
+# saying so, when there is no git at /usr/bin/git or on the PATH.
 {
   local $ENV{HOME} = "$t/home";
-  my $gitbin = -x '/usr/bin/git' ? '/usr/bin/git' : '';
-  if (!$gitbin) { skip_section('rule 1 families', 'no /usr/bin/git') }
+  my $gitbin = -x '/usr/bin/git' ? '/usr/bin/git' : (system('git --version >/dev/null 2>&1') == 0 ? 'git' : '');   # the guard's own choice: /usr/bin/git when there is one, else the git on the PATH
+  if (!$gitbin) { skip_section('rule 1 families', 'no git at /usr/bin/git or on the PATH') }
   else {
     my $org = "$root/repos/github.com/example-org"; my $cl = "$org/fam-repo"; my %id;
     system('mkdir', '-p', $org) == 0 or die "mkdir $org\n";
@@ -895,7 +937,7 @@ EOD
     $put->("$B/hostcfg.js", "const keys = ['host', 'port'];\nconsole.log(keys);\n");
     $put->("$Wk/q.json", qq({"q":"one"}\n));
     $put->("$Wk/credentials.json", "{}\n");
-    symlink("$B/lookup.js", "$B/lk.js") or die; copy("$B/lookup.js", "$B/lookup-copy.js") or die;
+    symlink("$B/lookup.js", "$B/lk.js") or die unless cannot('symlinks'); copy("$B/lookup.js", "$B/lookup-copy.js") or die;
     $put->("$xd/gd/external-tools", "# the list\ndns $B/lookup.js\nnrql $B/query.py state files=1 env=WHO,MODE   # a comment after the options\nsync $B/sync.sh state\ndb $B/writer.js write\nlater $B/not-written-yet.js state\n");
     $put->("$xd/gdhome/external-tools", "dns ~/bin/lookup.js\n");
     my $xcl = sub {   # classify a list of commands with a guard folder: one decoded answer each
@@ -926,8 +968,9 @@ EOD
     my $nitems = sub { my $r = $R{$_[0]}; return $r ? scalar @{$r->{items}} : -1 };
     my $flags = sub { my $i = $it->($_[0]) or return 'none'; return join(',', $i->{kind}, map { $i->{$_} ? $_ : () } qw(state nodedupe mutation save)) };
     my @bad;
-    push @bad, "$_: " . $flags->($_) for grep { $nitems->($_) != 1 || $key->($_) ne $key->('base') || $it->($_)->{kind} ne 'dns' } qw(base cd envp bashc time tmo alarm sudo link ahead perlm);
+    push @bad, "$_: " . $flags->($_) for grep { $nitems->($_) != 1 || $key->($_) ne $key->('base') || $it->($_)->{kind} ne 'dns' } grep { !(cannot('symlinks') && $_ eq 'link') } qw(base cd envp bashc time tmo alarm sudo link ahead perlm);
     check('listed scripts: a run of a listed script is one counted call of its kind, whichever way the command spells it (path, cd, env prefix, bash -c, time, timeout, the perl alarm timeout, sudo, a symlink to it, a command ahead) and with the same key', !@bad, join(' | ', @bad));
+    skip_section('listed scripts: a symbolic link to a listed script', cannot('symlinks')) if cannot('symlinks');
     check('listed scripts: a copy of the script is not the script, a listed path that is no file yet counts nothing, and perl running other code is not the timeout idiom', $nitems->('copy') == 0 && $nitems->('later') == 0 && $nitems->('alarmno') == 0, join(' / ', map { $flags->($_) } qw(copy later alarmno)));
     @bad = grep { $nitems->($_) != 0 } qw(help h ver check checkc bashn perlc);
     check('listed scripts: a run that only asks for usage (--help, -h, --version) or only checks the syntax (node --check, node -c, bash -n, perl -c) is not a call', !@bad, join(' ', @bad));
@@ -1319,25 +1362,31 @@ EOD
     $sid = 'ap-n4o'; $r_human->($sid, $KW); $says->($sid, $KW); $call->($sid, 'ls /tmp', 'ap-n4o-a'); $r_human->('ap-n4o-other', 'carry on with the next step', 10);   # the main thread's call settles the record as the user's (as the Agent launch does in use)
     ($o, $rc) = $awrite->($sid, 'agN4o', 'ap-n4o-w', transcript_path => "$proj/ap-n4o-other/subagents/agent-agN4o.jsonl");
     check('stale approval: ... but a path under another session\'s folder is not read as that session\'s main transcript', $rc == 0 && !denied($o), $o);
-    if ($> == 0) { skip_section('stale approval', 'a read-only session folder (running as root)') }
+    if (my $why = cannot('readonly folder')) { skip_section('stale approval: a read-only session folder', $why) }
     else {
       $sid = 'ap-b1g'; $says->($sid, $KW); $launch->($sid, 'toolu_B1g');
       chmod 0500, $sp->($sid); $says->($sid, 'carry on with the next step'); chmod 0700, $sp->($sid);   # the prompt hook of the next message can't write its record
       ($o, $rc) = $swrite->($sid, 'ap-b1g-w'); $launch->($sid, 'toolu_B1h');
       check('stale approval: approve, then a message whose prompt hook fails (the session folder is read-only), then a settings write: denied, and an Agent launch records no grant', denied($o) && -e $gfile->($sid, 'toolu_B1g') && !-e $gfile->($sid, 'toolu_B1h') && !$pj->($sid)->{cfg}, $o . ' | ' . $J->encode($pj->($sid)));
+    }
+    if (my $why = cannot('readonly file') || cannot('full disk')) { skip_section('stale approval: a read-only record on a full disk', $why) }
+    else {
       $sid = 'ap-b1i'; $says->($sid, $KW); $launch->($sid, 'toolu_B1k');
       chmod 0400, $sp->($sid) . '/prompt.json'; $h4->('prompt', $sid, {hook_event_name => 'UserPromptSubmit', prompt => 'carry on with the next step'}, nofile => 1); chmod 0600, $sp->($sid) . '/prompt.json';   # the old record can't be emptied (it is read-only) and the new one can't be written (the disk is full)
       ($o, $rc) = $swrite->($sid, 'ap-b1i-w'); $launch->($sid, 'toolu_B1l');
       check('stale approval: ... and when the old record can\'t be emptied in place (it is read-only) and the new one can\'t be written, the old record is taken away: the settings write is denied and no grant is recorded', denied($o) && !-e $sp->($sid) . '/prompt.json' && !-e $gfile->($sid, 'toolu_B1l'), $o);
     }
-    $sid = 'ap-b1h'; $says->($sid, $KW); $launch->($sid, 'toolu_B1i');
-    $h4->('prompt', $sid, {hook_event_name => 'UserPromptSubmit', prompt => 'carry on with the next step'}, nofile => 1);   # the disk is full: the new record can't be written
-    ($o, $rc) = $swrite->($sid, 'ap-b1h-w'); $launch->($sid, 'toolu_B1j');
-    check('stale approval: ... and when the new record can\'t be written because the disk is full, the old record is taken away: the settings write is denied and no grant is recorded', denied($o) && !-e $sp->($sid) . '/prompt.json' && !-e $gfile->($sid, 'toolu_B1j'), $o);
+    if (my $why = cannot('full disk')) { skip_section('stale approval: a full disk', $why) }
+    else {
+      $sid = 'ap-b1h'; $says->($sid, $KW); $launch->($sid, 'toolu_B1i');
+      $h4->('prompt', $sid, {hook_event_name => 'UserPromptSubmit', prompt => 'carry on with the next step'}, nofile => 1);   # the disk is full: the new record can't be written
+      ($o, $rc) = $swrite->($sid, 'ap-b1h-w'); $launch->($sid, 'toolu_B1j');
+      check('stale approval: ... and when the new record can\'t be written because the disk is full, the old record is taken away: the settings write is denied and no grant is recorded', denied($o) && !-e $sp->($sid) . '/prompt.json' && !-e $gfile->($sid, 'toolu_B1j'), $o);
+    }
   }
   {
     my ($sid, $ok, $pid, $got);
-    if ($> == 0) { skip_section('held end', 'a read-only session folder or grants folder (running as root)') }
+    if (my $why = cannot('readonly folder')) { skip_section('held end: a read-only session, grants or agents folder', $why) }
     else {
       $sid = 'he-ro'; $ok = $ready->($sid, 'toolu_HE1', 'agHE1'); chmod 0500, $sp->($sid); $says->($sid, 'stop what you are doing'); chmod 0700, $sp->($sid);
       ($o, $rc) = $awrite->($sid, 'agHE1', 'he-ro-w');
@@ -1345,21 +1394,27 @@ EOD
       $sid = 'he-rog'; $ok = $ready->($sid, 'toolu_HE2', 'agHE2'); chmod 0500, "$state/sessions/$sid/grants"; $substop->($sid, 'agHE2', "Done.\nExternal calls: none"); chmod 0700, "$state/sessions/$sid/grants";
       ($o, $rc) = $awrite->($sid, 'agHE2', 'he-rog-w');
       check('held end: an agent that stops while its grants folder is read-only is marked ended (a file by agent id): its next call is denied', $ok && denied($o), "agent had its grant: $ok; after: $o");
-      $sid = 'he-roa'; $ok = $ready->($sid, 'toolu_HE6', 'agHE6'); chmod 0500, "$state/sessions/$sid/agents";
-      $h4->('substop', $sid, {hook_event_name => 'SubagentStop', agent_id => 'agHE6', agent_type => 'general-purpose', last_assistant_message => 'Done.'}, nofile => 1); chmod 0700, "$state/sessions/$sid/agents";   # no marker can be made (the agents folder is read-only) and the grant can't be rewritten (the disk is full)
-      ($o, $rc) = $awrite->($sid, 'agHE6', 'he-roa-w');
-      check('held end: an agent that stops when no marker can be made (the agents folder is read-only) and its grant can\'t be rewritten (the disk is full) has its grant file taken away: its next call is denied', $ok && denied($o) && !-e $gfile->($sid, 'toolu_HE6'), "agent had its grant: $ok; after: $o");
+      if (my $why2 = cannot('full disk')) { skip_section('held end: a read-only agents folder on a full disk', $why2) }
+      else {
+        $sid = 'he-roa'; $ok = $ready->($sid, 'toolu_HE6', 'agHE6'); chmod 0500, "$state/sessions/$sid/agents";
+        $h4->('substop', $sid, {hook_event_name => 'SubagentStop', agent_id => 'agHE6', agent_type => 'general-purpose', last_assistant_message => 'Done.'}, nofile => 1); chmod 0700, "$state/sessions/$sid/agents";   # no marker can be made (the agents folder is read-only) and the grant can't be rewritten (the disk is full)
+        ($o, $rc) = $awrite->($sid, 'agHE6', 'he-roa-w');
+        check('held end: an agent that stops when no marker can be made (the agents folder is read-only) and its grant can\'t be rewritten (the disk is full) has its grant file taken away: its next call is denied', $ok && denied($o) && !-e $gfile->($sid, 'toolu_HE6'), "agent had its grant: $ok; after: $o");
+      }
     }
     $sid = 'he-lock'; $ok = $ready->($sid, 'toolu_HE3', 'agHE3'); ($pid, $got) = $holdlock->("$state/sessions/$sid/.lock", 9);
     my $t0 = time; $substop->($sid, 'agHE3', "Done.\nExternal calls: none"); my $dt = time - $t0; kill 'TERM', $pid; waitpid($pid, 0);
     ($o, $rc) = $awrite->($sid, 'agHE3', 'he-lock-w');
     check('held end: an agent that stops while the session lock is held past the 5 s wait is marked ended without the lock: its next call is denied', defined $got && $ok && $dt >= 4 && denied($o), "locked " . ($got // 'undef') . "; agent had its grant: $ok; seconds $dt; after: $o");
-    $sid = 'he-full'; $ok = $ready->($sid, 'toolu_HE4', 'agHE4'); $h4->('prompt', $sid, {hook_event_name => 'UserPromptSubmit', prompt => 'stop what you are doing'}, nofile => 1);
-    ($o, $rc) = $awrite->($sid, 'agHE4', 'he-full-w');
-    check('held end: a stop message on a full disk (no record can be written) takes each grant away: the agent is denied afterwards', $ok && denied($o), "agent had its grant: $ok; after: $o");
-    $sid = 'he-full2'; $ok = $ready->($sid, 'toolu_HE5', 'agHE5'); $h4->('substop', $sid, {hook_event_name => 'SubagentStop', agent_id => 'agHE5', agent_type => 'general-purpose', last_assistant_message => 'Done.'}, nofile => 1);
-    ($o, $rc) = $awrite->($sid, 'agHE5', 'he-full2-w');
-    check('held end: an agent that stops on a full disk is marked ended by an empty file: its next call is denied', $ok && denied($o), "agent had its grant: $ok; after: $o");
+    if (my $why = cannot('full disk')) { skip_section('held end: a full disk', $why) }
+    else {
+      $sid = 'he-full'; $ok = $ready->($sid, 'toolu_HE4', 'agHE4'); $h4->('prompt', $sid, {hook_event_name => 'UserPromptSubmit', prompt => 'stop what you are doing'}, nofile => 1);
+      ($o, $rc) = $awrite->($sid, 'agHE4', 'he-full-w');
+      check('held end: a stop message on a full disk (no record can be written) takes each grant away: the agent is denied afterwards', $ok && denied($o), "agent had its grant: $ok; after: $o");
+      $sid = 'he-full2'; $ok = $ready->($sid, 'toolu_HE5', 'agHE5'); $h4->('substop', $sid, {hook_event_name => 'SubagentStop', agent_id => 'agHE5', agent_type => 'general-purpose', last_assistant_message => 'Done.'}, nofile => 1);
+      ($o, $rc) = $awrite->($sid, 'agHE5', 'he-full2-w');
+      check('held end: an agent that stops on a full disk is marked ended by an empty file: its next call is denied', $ok && denied($o), "agent had its grant: $ok; after: $o");
+    }
     $sid = 'he-ctl'; $ok = $ready->($sid, 'toolu_HE6', 'agHE6'); ($o, $rc) = $awrite->($sid, 'agHE6', 'he-ctl-w');
     check('held end: ... while an agent whose grant nobody ended keeps it (the control)', $ok && $rc == 0 && !denied($o), "agent had its grant: $ok; $o");
   }
@@ -1445,7 +1500,7 @@ EOD
     check('fail closed: a transcript with rows but no prompt row at the record\'s time: denied, no grant', $none->($sid, 'FCO'), $o);
     $sid = 'fc-garbled'; $trow->($sid, "\x01\x02 not json at all \xff\xfe"); $trow->($sid, '{"type":"user","origin":{"kind":"human"},"promptSource":"typed","timestamp":"' . $tiso->(0) . '","message":{"role":"user","content":"' . $KW); $says->($sid, $KW, row => 'none');
     check('fail closed: a garbled transcript (junk, and a typed row cut short, so not one whole object): denied, no grant', $none->($sid, 'FCG'), $o);
-    if ($> == 0) { skip_section('fail closed', 'an unreadable transcript (running as root)') }
+    if (my $why = cannot('unreadable file')) { skip_section('fail closed: an unreadable transcript', $why) }
     else {
       $sid = 'fc-unread'; $says->($sid, $KW); chmod 0000, "$proj/$sid.jsonl"; my $nr = $none->($sid, 'FCU'); chmod 0600, "$proj/$sid.jsonl";
       check('fail closed: a transcript that can\'t be read: denied, no grant', $nr, $o);
@@ -1764,7 +1819,7 @@ EOD
     check('fail closed: ... but a write to a settings file in that state is still denied', denied($o), $o);
     ($o, $rc) = $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "echo '{}' > $root/.claude/settings.local.json"}, tool_use_id => 'fo-file-bw'});
     check('fail closed: ... and so is a Bash write to one', denied($o), $o);
-    if ($> == 0) { skip_section('fail open', 'a read-only session folder (running as root)') }
+    if (my $why = cannot('readonly folder')) { skip_section('fail open: a read-only session folder', $why) }
     else {
       $sid = 'fo-ro'; $says->($sid, 'self-test turn'); chmod 0500, "$state/sessions/$sid";
       $e0 = $esize->(); ($o, $rc) = $call->($sid, $R1, 'fo-ro-a');
@@ -2099,13 +2154,14 @@ EOD
     my $wfx = sub { my ($s, $tid, %x) = @_; return $h4->('pre', $s, {hook_event_name => 'PreToolUse', tool_name => 'Workflow', tool_input => {script => 'return await agent("b3")'}, tool_use_id => $tid}, %x) };
     $says->('wf-b3', 'self-test turn'); ($o, $rc) = $wfx->('wf-b3', 'wf-b3-1'); $wfpost->('wf-b3', 'wf-b3-1', 'wf_b3a', 'wtaskb301');
     check('workflow list: a healthy first launch goes through and is listed', $rc == 0 && !denied($o) && -s "$state/workflows/active.json", $o);
-    ($o, $rc) = $wfx->('wf-b3b', 'wf-b3-2', nofile => 1);
-    check('workflow list: a second launch on a full disk is denied as one at a time, and the list the failed rewrite left behind is not empty', denied($o) && $reason->($o) =~ /one Workflow at a time/ && -s "$state/workflows/active.json", $o . ' | size ' . (-s "$state/workflows/active.json"));
-    ($o, $rc) = $wfx->('wf-b3b', 'wf-b3-3');
-    check('workflow list: ... and with room again the next launch is still denied as one at a time (the run is still listed)', denied($o) && $reason->($o) =~ /one Workflow at a time/, $o);
+    my $nofull = cannot('full disk'); skip_section('workflow list: a launch on a full disk', $nofull) if $nofull;
+    ($o, $rc) = $wfx->('wf-b3b', 'wf-b3-2', nofile => 1) unless $nofull;
+    check('workflow list: a second launch on a full disk is denied as one at a time, and the list the failed rewrite left behind is not empty', denied($o) && $reason->($o) =~ /one Workflow at a time/ && -s "$state/workflows/active.json", $o . ' | size ' . (-s "$state/workflows/active.json")) unless $nofull;
+    ($o, $rc) = $wfx->('wf-b3b', 'wf-b3-3') unless $nofull;
+    check('workflow list: ... and with room again the next launch is still denied as one at a time (the run is still listed)', denied($o) && $reason->($o) =~ /one Workflow at a time/, $o) unless $nofull;
     $wfend->('wf-b3', 'wf_b3a'); unlink "$state/workflows/active.json";
-    ($o, $rc) = $wfx->('wf-b3c', 'wf-b3-4', nofile => 1);
-    check('workflow list: a first launch on a full disk can\'t record itself, and is denied as an internal error (fail closed), not let through', denied($o) && $reason->($o) =~ /internal error, so this call is blocked \(fail closed\)/, $o);
+    ($o, $rc) = $wfx->('wf-b3c', 'wf-b3-4', nofile => 1) unless $nofull;
+    check('workflow list: a first launch on a full disk can\'t record itself, and is denied as an internal error (fail closed), not let through', denied($o) && $reason->($o) =~ /internal error, so this call is blocked \(fail closed\)/, $o) unless $nofull;
     unlink "$state/workflows/active.json";
   }
 }
