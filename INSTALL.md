@@ -147,9 +147,13 @@ why (see "If the guard breaks").
   end of the turn (next bullet) covers the listing.
 - **The "External calls:" line.** Claude's final reply to you is blocked once per session when real
   external calls were made since the last checked reply and the reply has no "External calls:" line, or
-  says "none"; the block lists the calls. A reply after a turn with no real call needs no line. Later
-  replies go through (the guard log marks them as violations). A subagent's report, a subagent's hand-back
-  message and a workflow agent's result are never blocked: Claude's own report lists their calls.
+  says "none"; the block lists the calls. The line is the label "External calls" (also "External API
+  calls" and the like, in any letter case, after a list number, quote or heading mark) with a colon
+  after it (a short note may stand between, as in "External calls made:"), or alone on its line as a
+  heading; a sentence that only starts with those words is not the line. A reply after a turn with no
+  real call needs no line. Later replies go through (the guard log marks them as violations). A
+  subagent's report, a subagent's hand-back message and a workflow agent's result are never blocked:
+  Claude's own report lists their calls.
 - **Repeats and calls in flight.** The first time a call repeats inside its window (24 hours for a content
   call; 10 minutes, or until a push or PR change, for a state call), it is denied with where the earlier
   result is (or why it was not saved) and when it ran. The same call sent again while its first run is still going (up to 5 minutes)
@@ -374,7 +378,8 @@ text, more than 300 relative or wildcard path literals in inline code) and the t
 clearly innocent, the command counts as a change: it fails closed.
 
 The deny message for case 2 says the command runs code the guard can't inspect or isn't a known
-reader, names the path, and says what to do: to read, use cat, grep, jq, head or wc, plain; to
+reader, names the path, and says what to do: to read, use cat, head, tail, grep, rg, jq, wc, sed -n,
+awk, sort, ls, tree, stat, diff or sha256sum, plain (the known readers above have the rest); to
 change it, tell you what and why, end the reply with the approval line (below) as its last line,
 and wait for your answer. An agent's deny message says instead that it can't ask you and must
 report to the main thread what it wanted to change. Every decision, allowed or denied, is recorded

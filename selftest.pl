@@ -221,6 +221,10 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
     ['archive extractor into the guard folder', 'tar -xf /tmp/a.tar -C ~/.claude/code-guard', 'deny'],
     ['rsync into the guard folder', 'rsync -a /tmp/x/ ~/.claude/code-guard/', 'deny'],
     ['an unknown tool', "mytool $st", 'deny'],
+    ['yq, which is not a known reader', "yq . $st", 'deny'],
+    ['ag, which is not a known reader', "ag hooks $st", 'deny'],
+    ['fd, which is not a known reader', "fd . $st", 'deny'],
+    ['bat, which is not a known reader', "bat $st", 'deny'],
     ['a redirect to a glob that matches the settings file', 'echo x > ~/.claude/set*.json', 'deny'],
     ['rg --pre (a reader that runs a program)', "rg --pre 'sh -c x' foo $st", 'deny'],
     ['rg with RIPGREP_CONFIG_PATH', "RIPGREP_CONFIG_PATH=/tmp/rc rg foo $st", 'deny'],
@@ -279,8 +283,27 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
     check("known readers: $name", $good, "wanted $want, got: $o");
   }
   ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "python3 -c 'import sys; print(1)' $st"}, tool_use_id => 'kr-msg'});
-  check('known readers: the deny message says what to do instead', denied($o) && $o =~ /isn't a known reader/ && $o =~ /use cat, grep, jq, head or wc/ && $o =~ /mentions settings, hooks, permissions or code-guard/, $o);
+  check('known readers: the deny message says what to do instead', denied($o) && $o =~ /isn't a known reader/ && $o =~ /To read the file, use cat, [^"]*, plain, with no inline code, environment prefix or option that runs another program/ && $o =~ /mentions settings, hooks, permissions or code-guard/, $o);
   check('known readers: ... and both places in it that list the words also name the spellings "code guard" and "codeguard"', denied($o) && (() = $o =~ /permissions or code-guard, also written code guard or codeguard/g) == 2, $o);
+  # F25: the refusal just above names the tools to use: more than five, the ones the review found passing among them, and each of them passes the rule when used plain, so the text cannot name a tool the rule refuses
+  {
+    my $msg = $o; my ($list) = $msg =~ /To read the file, use (.+?), plain, with no inline code/;
+    my @named = defined $list ? split(/,\s+|\s+or\s+/, $list) : ();
+    my %is = map { $_ => 1 } @named;
+    check('known readers: the deny message names more than five tools to use instead', @named > 5, 'named: ' . join('|', @named) . " in $msg");
+    for my $want (qw(cat head tail grep rg jq wc awk tree sha256sum), 'sed -n') {
+      check("known readers: ... and it names $want", $is{$want} ? 1 : 0, 'named: ' . join('|', @named));
+    }
+    my %plain = ('sed -n' => "sed -n 1p $st", awk => "awk '{print}' $st", jq => "jq . $st", grep => "grep -n hooks $st", rg => "rg -n hooks $st", head => "head -n 5 $st", tail => "tail -n 20 $st", wc => "wc -c $st",
+      ls => 'ls -la ~/.claude/code-guard', tree => 'tree ~/.claude/code-guard', diff => "diff $st /tmp/x");
+    my (@bad, $nk);
+    for my $tool (@named) {
+      my $cmd = $plain{$tool} // "$tool $st";
+      ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_use_id => 'kr-named-' . ++$nk});
+      push @bad, "$cmd => $o" unless $rc == 0 && !denied($o);
+    }
+    check('known readers: ... and every tool it names passes the rule when used plain, so the message cannot name one the rule refuses', @named > 5 && !@bad, @bad ? 'refused: ' . join(' ;; ', @bad) : 'named: ' . join('|', @named));
+  }
   hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'please update the hooks in the settings file'});
   ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "python3 -c 'import sys; print(1)' $st"}, tool_use_id => 'kr-ok'});
   my $logged = 0; for my $lf (glob("$state/log/guard-*.log")) { open my $lh, '<', $lf or next; while (<$lh>) { $logged = 1 if /settings\/guard change allowed/ } close $lh }
@@ -1252,6 +1275,39 @@ EOD
     $sid = 'rl-4'; $call->($sid, $R1, 'rl-4-a'); $done->($sid, $R1, 'rl-4-a');
     ($o) = $stop->($sid, "Done.\nExternal calls:\n- $R1");
     check('report line: a reply that lists the call passes', !$blocked->($o) && $o !~ /\S/, $o);
+    # F25: the line is the label (a colon after it, or the label alone on its line) or one of the "none" forms; a sentence that only starts with those words is not the line
+    {
+      my $nf = 0;
+      for my $r (
+        ['a sentence that starts with the words "External call" and goes on', "Done.\nExternal call budget is unchanged.", 'noline'],
+        ['a sentence that starts with the words "External calls were"', "Done.\nExternal calls were reviewed and look fine.", 'noline'],
+        ['a bullet that starts with the words "External API calls are"', "Done.\n- External API calls are listed in the ledger.", 'noline'],
+        ['a bold phrase that goes on as a sentence', "Done.\n**External calls** were minimal.", 'noline'],
+        ['a numbered sentence that starts with the words "External call count"', "Done.\n1. External call count is unchanged.", 'noline'],
+        ['a sentence that ends before a colon later on the line', "Done.\nExternal calls checked. Details: see the ledger.", 'noline'],
+        ['a "no external calls" sentence with an exception, which is not a none form', "Done.\nNo external calls except the ones in the ledger.", 'noline'],
+        ['the label with a colon, then the call', "Done.\nExternal calls: $R1", 'pass'],
+        ['the label in bold with the colon inside it', "Done.\n**External calls:** $R1", 'pass'],
+        ['the label in bold with the colon after it', "Done.\n**External calls**: $R1", 'pass'],
+        ['a heading with the list below it', "Done.\n## External calls\n- $R1", 'pass'],
+        ['the label with a count in brackets and a colon', "Done.\nExternal calls (1):\n- $R1", 'pass'],
+        ['the label with a short note before the colon', "Done.\nExternal calls made:\n- $R1", 'pass'],
+        ['the label with a word in it, in capitals', "Done.\nEXTERNAL API CALLS: $R1", 'pass'],
+        ['the label with a hyphen', "Done.\nExternal-calls: $R1", 'pass'],
+        ['a numbered label inside a quote', "Done.\n> 1. External calls: $R1", 'pass'],
+        ['the label and its list with CRLF line ends', "Done.\r\nExternal calls:\r\n- $R1\r\n", 'pass'],
+        ['a heading alone on its line with CRLF line ends', "Done.\r\n## External calls\r\n- $R1\r\n", 'pass'],
+        ['"No external calls were made."', "Done.\nNo external calls were made.", 'none'],
+        ['"External calls - none"', "Done.\nExternal calls - none", 'none'],
+      ) {
+        my ($name, $text, $want) = @$r; my $sid = 'rl-f25-' . ++$nf;
+        $call->($sid, $R1, "$sid-a"); $done->($sid, $R1, "$sid-a"); ($o) = $stop->($sid, $text); my $m = $reason->($o);
+        my $good = $want eq 'noline' ? ($blocked->($o) && $m =~ /no 'External calls:' line/ ? 1 : 0)
+                 : $want eq 'none'   ? ($blocked->($o) && $m =~ /says there were no external calls, but the ledger records 1/ ? 1 : 0)
+                 :                     (!$blocked->($o) && $o !~ /\S/ ? 1 : 0);
+        check("report line: $name " . ($want eq 'noline' ? 'is not the line: the reply is blocked for having none' : $want eq 'none' ? 'is a none form: with a call in the ledger it is blocked as wrong' : 'is the line: the reply passes'), $good, $want eq 'pass' ? $o : $m);
+      }
+    }
   }
 
   # ---- 3. an exact repeat is a hint: the first repeat of a call in a session is denied, the same call again goes through ----

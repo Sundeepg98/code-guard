@@ -610,7 +610,11 @@ sub ledger_entries {   # $from: byte offset to start at (the main Stop reads onl
   for my $e (@calls) { if (my $s = $st{$e->{n} // 0}) { $e->{status} = $s->{status}; $e->{out} = $s->{out} } }
   return grep { $filter->($_) } @calls;
 }
-sub report_has_line { my $t = shift // ''; return $t =~ /^[ \t>*_#-]*(?:\d+[.)][ \t]*)?[*_]*(?:no[ \t]+)?external(?:[ -]\w+)?[ -]calls?\b/im ? 1 : 0 }
+sub report_has_line {   # the label "External calls" (also "External API calls", "External-calls", "External call"; any letter case; after a list number, quote or heading mark), followed by a colon after at most a short note without sentence punctuation, or alone on its line (a heading, with at most a note in brackets), or one of the "none" forms; a sentence that only starts with those words is not the line (F25)
+  my $t = shift // '';
+  return 1 if report_says_none($t);
+  return $t =~ /^[ \t>*_#-]*(?:\d+[.)][ \t]*)?[*_]*(?:no[ \t]+)?external(?:[ -]\w+)?[ -]calls?\b(?:[^\n:.!?]{0,24}:|[*_]*(?:[ \t]*\([^()\n]{0,20}\))?[*_]*[ \t\r]*$)/im ? 1 : 0;
+}
 sub report_says_none {
   my $t = shift // '';
   my $but = qr/(?![^\n]{0,24}?\b(?:beyond|except|other than|apart from|besides|outside|but)\b)/i;
@@ -1469,7 +1473,7 @@ sub config_gate {
     : '. The latest message would count, but ' . void_why($vo) . ', so it approves nothing.' . (!$agent && $vo ne 'other' ? ' If the user did type it, ask them to send the approval again as a short message of its own.' : '');
   if ($opaque) {
     return {deny => 'this ' . ($in->{tool_name} // 'call') . " runs code the guard can't inspect, or isn't a known reader (" . clip($who // 'command', 60) . "), and it names $why (" . clip($what, 300) . '), so it is treated as a change. That can switch off or alter the hooks that enforce the ' . root_show() . ' rules, so code-guard allows it only when the '
-      . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt To read the file, use cat, grep, jq, head or wc, plain, with no inline code, environment prefix or option that runs another program. $how", why => "config-guard: $detail"};
+      . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt To read the file, use cat, head, tail, grep, rg, jq, wc, sed -n, awk, sort, ls, tree, stat, diff or sha256sum, plain, with no inline code, environment prefix or option that runs another program (for sed and awk, a script that only prints or selects). $how", why => "config-guard: $detail"};
   }
   my $risk = $why =~ /code-guard reads/ ? 'code-guard reads that file to tell which messages the user typed, which agent holds an approval and whether a workflow still runs, and a change to it could make the guard misread them (reading it is fine: cat, grep, jq, python3 and the like)'
                                        : 'That can switch off or alter the hooks that enforce the ' . root_show() . ' rules';
