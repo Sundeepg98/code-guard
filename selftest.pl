@@ -826,26 +826,44 @@ EOD
     ['windows', '/etc/claude-code/managed-settings.json', undef, 1],
     ['windows', '/private/etc/claude-code/managed-settings.json', undef, 1],
   );
-  my $qf = "$t/x2-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode([map { [@$_[0 .. 2]] } @mc]); close $qh;
+  my @mw = (   # [system, a word with a wildcard in a shell command, 1 when it names a managed settings location]: the wildcard check matches a word against the managed folders as text
+    ['windows', '/c/Prog*/ClaudeCode/managed-settings.json', 1],
+    ['windows', '/c/Program Files/Claude*/managed-mcp.json', 1],
+    ['windows', '/c/Prog*/ClaudeCodeX/managed-settings.json', 0],
+    ['linux', '/etc/claude-*/managed-settings.json', 1],
+    ['darwin', '/Library/Application Support/Claude*/managed-settings.json', 1],
+    ['linux', '/Library/Application Support/Claude*/managed-settings.json', 1],   # another system's folder, on every system (fail closed by class)
+    ['darwin', '/c/Prog*/ClaudeCode/managed-settings.json', 1],
+    ['windows', '/etc/claude-*/managed-settings.json', 1],
+  );
+  my $qf = "$t/x2-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode({paths => [map { [@$_[0 .. 2]] } @mc], words => [map { [@$_[0 .. 1]] } @mw]}); close $qh;
   my $drv = "$t/x2-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
   print $fh <<'EOD'; close $fh;
 use strict; use warnings; no warnings 'once'; use JSON::PP ();
 my ($dir) = @ARGV;
 do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
-my $q = JSON::PP->new->decode(do { local $/; <STDIN> }); my @r;
-for my $c (@$q) {
+my $q = JSON::PP->new->decode(do { local $/; <STDIN> }); my %r = (paths => [], words => []);
+for my $c (@{$q->{paths}}) {
   my ($os, $p, $pf) = @$c; local $CodeGuard::OSNAME = $os eq 'windows' ? 'msys' : $os;   # cg_os() reads a $^O value: msys (the perl of Git Bash) stands for Windows
   delete local @ENV{qw(ProgramFiles PROGRAMFILES)}; $ENV{ProgramFiles} = $pf if defined $pf;
-  my $w = CodeGuard::protected_target($p); push @r, (defined $w && $w =~ /managed settings/) ? 1 : 0;
+  my $w = CodeGuard::protected_target($p); push @{$r{paths}}, (defined $w && $w =~ /managed settings/) ? 1 : 0;
 }
-print JSON::PP->new->encode(\@r), "\n";
+for my $c (@{$q->{words}}) {   # as the shell rule asks about a word with a wildcard
+  my ($os, $e) = @$c; local $CodeGuard::OSNAME = $os eq 'windows' ? 'msys' : $os; delete local @ENV{qw(ProgramFiles PROGRAMFILES)};
+  my $g = CodeGuard::cfg_glob_names($e, '/'); push @{$r{words}}, (ref $g eq 'ARRAY' && defined $g->[0] && $g->[0] =~ /managed settings/) ? 1 : 0;
+}
+print JSON::PP->new->canonical->encode(\%r), "\n";
 EOD
   my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
-  my ($line) = grep { /\A\[/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
-  my @bad;
-  if (ref $res eq 'ARRAY' && @$res == @mc) { for my $i (0 .. $#mc) { push @bad, "$mc[$i][0] $mc[$i][1]" . (defined $mc[$i][2] ? " (ProgramFiles $mc[$i][2])" : '') . ': ' . ($res->[$i] ? 'protected' : 'free') unless $res->[$i] == $mc[$i][3] } }
-  else { push @bad, 'the child that loads the guard gave no answer: ' . substr($out, 0, 200) }
+  my ($line) = grep { /\A\{/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
+  my $nores = ref $res eq 'HASH' ? '' : 'the child that loads the guard gave no answer: ' . substr($out, 0, 200);
+  my (@bad, @gbad); my ($pr, $wr) = $nores ? () : @$res{qw(paths words)};
+  if (ref $pr eq 'ARRAY' && @$pr == @mc) { for my $i (0 .. $#mc) { push @bad, "$mc[$i][0] $mc[$i][1]" . (defined $mc[$i][2] ? " (ProgramFiles $mc[$i][2])" : '') . ': ' . ($pr->[$i] ? 'protected' : 'free') unless $pr->[$i] == $mc[$i][3] } }
+  else { push @bad, $nores || 'no answer for the paths' }
   check('X2, managed settings by system (forced): macOS as before (its folders in any letter case, with or without /System/Volumes/Data, and the MDM plists); Linux /etc/claude-code in its own letter case only; Windows C:\Program Files\ClaudeCode as Windows and Git Bash spell it, in any letter case, under its short name and under the ProgramFiles folder; every system\'s folders on every system too, each in its own system\'s rule (fail closed by class); a folder whose name only starts the same is free', !@bad, join(' | ', @bad));
+  if (ref $wr eq 'ARRAY' && @$wr == @mw) { for my $i (0 .. $#mw) { push @gbad, "$mw[$i][0] $mw[$i][1]: " . ($wr->[$i] ? 'refused' : 'free') unless $wr->[$i] == $mw[$i][2] } }
+  else { push @gbad, $nores || 'no answer for the words' }
+  check('X2, a word with a wildcard for a managed settings file (forced): on Windows /c/Prog*/ClaudeCode/managed-settings.json and /c/Program Files/Claude*/managed-mcp.json, as Git Bash spells them, name the managed settings folder, on Linux /etc/claude-*/managed-settings.json, on macOS /Library/Application Support/Claude*/managed-settings.json, and each of them on another system too (fail closed by class); a folder whose name only starts the same is free', !@gbad, join(' | ', @gbad));
   my $os = ($^O eq 'msys' || $^O eq 'cygwin') ? 'windows' : $^O eq 'darwin' ? 'darwin' : 'linux';
   my %own = (darwin => ['/Library/Application Support/ClaudeCode/managed-settings.json', '/LIBRARY/application support/claudecode/managed-settings.json', 'deny', '/c/Program Files/ClaudeCode/managed-settings.json'],
              linux => ['/etc/claude-code/managed-settings.json', '/ETC/Claude-Code/managed-settings.json', 'allow', '/Library/Application Support/ClaudeCode/managed-settings.json'],
@@ -2819,9 +2837,12 @@ EOD
     my $wsp = 'C:\Users\me\AppData\Local\Temp\claude\0123456789abcdef\s1\tasks';
     my @bg = (   # [system, environment, hook input, tool_response, task, the output file wanted]
       ['windows', {}, {session_id => 's1'}, {backgroundOutputPath => "$wsp\\b1x.output"}, 'b1x', 'C:/Users/me/AppData/Local/Temp/claude/0123456789abcdef/s1/tasks/b1x.output'],
+      ['windows', {}, {session_id => 's1'}, {backgroundOutputPath => "\\\\?\\$wsp\\b1x.output"}, 'b1x', 'C:/Users/me/AppData/Local/Temp/claude/0123456789abcdef/s1/tasks/b1x.output'],   # \\?\ before the drive goes (cg_path_walk)
       ['darwin', {}, {session_id => 's1'}, {backgroundOutputPath => "$wsp\\b1x.output"}, 'b1x', undef],   # a drive path counts only on Windows
       ['windows', {}, {session_id => 's1'}, {backgroundOutputPath => "$wsp\\..\\x\\b1x.output"}, 'b1x', undef],
       ['windows', {}, {session_id => 's1'}, {backgroundOutputPath => "$wsp\\other.output"}, 'b1x', undef],
+      ['windows', {}, {session_id => 's1'}, {backgroundOutputPath => '/d/w3x/s1/tasks/b1x.output'}, 'b1x', '/d/w3x/s1/tasks/b1x.output'],   # a Git Bash path stays as given
+      ['windows', {}, {session_id => 's1'}, {backgroundOutputPath => '\d\w3x\s1\tasks\b1x.output'}, 'b1x', '/d/w3x/s1/tasks/b1x.output'],   # the same with \ for /
       ['linux', {}, {session_id => 's1'}, {backgroundOutputPath => "$w3/bgo/b1x.output"}, 'b1x', "$w3/bgo/b1x.output"],   # as before
       ['linux', {CLAUDE_CODE_TMPDIR => "$w3/cct"}, {session_id => 's-cc'}, {}, 'b2x', "$L{cc}/b2x.output"],   # no path given: the file in the tasks folder
     );
@@ -2850,7 +2871,7 @@ EOD
     my (@bbad, @dbad);
     my $bgr = $nores ? undef : $res->{bg};
     if (ref $bgr eq 'ARRAY' && @$bgr == @bg) { for my $i (0 .. $#bg) { my ($g, $w) = ($bgr->[$i], $bg[$i][5]); push @bbad, "$bg[$i][0] case " . ($i + 1) . ': got ' . ($g // 'none') . ', wanted ' . ($w // 'none') unless defined $w ? (defined $g && $g eq $w) : !defined $g } } else { push @bbad, $nores || 'no answer for bg' }
-    check('W3: the output file of a call that moved to the background: the path Claude Code gives, also a Windows drive path on Windows (read with / for \\), never one with a .. step or another task\'s name; with no path given, the file in the session\'s tasks folder (here under CLAUDE_CODE_TMPDIR)', !@bbad, join(' | ', @bbad));
+    check('W3: the output file of a call that moved to the background: the path Claude Code gives, also a Windows drive path on Windows, \\\\?\\ before it or not (read with / for \\), and a Git Bash path there as given, never one with a .. step or another task\'s name; with no path given, the file in the session\'s tasks folder (here under CLAUDE_CODE_TMPDIR)', !@bbad, join(' | ', @bbad));
     my $dg = $nores ? undef : $res->{dirs};
     if (ref $dg eq 'ARRAY' && @$dg == @td) { for my $i (0 .. $#td) { my $g = join(', ', @{ref $dg->[$i] eq 'ARRAY' ? $dg->[$i] : []}); my $w = join(', ', @{$td[$i][3]}); push @dbad, "$td[$i][0] case " . ($i + 1) . ": got [$g], wanted [$w]" unless $g eq $w } } else { push @dbad, $nores || 'no answer for dirs' }
     check('W3, P2: the tasks folders of a session, each system forced: under CLAUDE_CODE_TMPDIR (below claude-UID/PROJECT on macOS and Linux, below claude/PROJECT on Windows, where a path is read with / for \\), under TMPDIR on Linux and TEMP on Windows, and beside scratchpad_dir when that is the session\'s own; none for another session\'s scratchpad, another system\'s layout or a session id that is no name', !@dbad, join(' | ', @dbad));

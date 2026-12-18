@@ -450,23 +450,28 @@ sub inflight_msg {   # the closing hint sentence is added by the caller
 # session a task notification (an agent's own tasks notify the agent, and no hook sees that). Until one of these, or a TaskStop of the task, the call counts as in
 # flight, for an hour at most.
 our $BG_CAP = 3600;
-sub task_dirs {   # this session's tasks folders, where Claude Code writes each background task's output file (TASK.output): each one that exists, once, in the order they are tried (W3). On macOS first /private/tmp/claude-*/PROJECT/SESSION/tasks, as before; then the tasks folder beside scratchpad_dir (hook input since 2.1.257: .../SESSION/scratchpad); then SESSION/tasks in Claude Code's temporary folder: under CLAUDE_CODE_TMPDIR when it is set, and under the system's own (macOS /tmp, which is /private/tmp; Linux TMPDIR, TMP, TEMP or /tmp; Windows TEMP, TMP or TMPDIR), below claude-UID/PROJECT on macOS and Linux and below claude/PROJECT on Windows. On Windows a path's \ counts as /, and a drive path is also tried as Git Bash spells it (/d/...)
+sub path_given {   # a path from the hook input or the environment as the guard keeps, opens and shows it (W3): on Windows its \ read as /, and then one that starts with a single / (a Git Bash path such as /d/x or /tmp/x) stays as given while any other (a drive, UNC or \\?\ path) takes its walk form (cg_path_walk); on macOS and Linux as given. undef for no path
+  my $p = shift; return undef unless defined $p && !ref $p && length $p;
+  return $p unless cg_os() eq 'windows';
+  (my $s = $p) =~ tr{\\}{/}; return $s =~ m{\A/(?!/)} ? $s : cg_path_walk($p);
+}
+sub task_dirs {   # this session's tasks folders, where Claude Code writes each background task's output file (TASK.output): each one that exists, once, in the order they are tried (W3). On macOS first /private/tmp/claude-*/PROJECT/SESSION/tasks, as before; then the tasks folder beside scratchpad_dir (hook input since 2.1.257: .../SESSION/scratchpad); then SESSION/tasks in Claude Code's temporary folder: under CLAUDE_CODE_TMPDIR when it is set, and under the system's own (macOS /tmp, which is /private/tmp; Linux TMPDIR, TMP, TEMP or /tmp; Windows TEMP, TMP or TMPDIR), below claude-UID/PROJECT on macOS and Linux and below claude/PROJECT on Windows. Each path is read by path_given: on Windows \ separates, a drive path in a Windows spelling (D:\x, d:/x, \\?\D:\x) is D:/x, and a Git Bash path (/d/x) stays as given
   my $in = shift; my $sid = $in->{session_id}; return () unless defined $sid && !ref $sid && $sid =~ /\A[\w.-]+\z/;
-  my $os = cg_os(); my $sl = sub { my $p = shift; $p =~ tr{\\}{/} if $os eq 'windows'; return $p };
+  my $os = cg_os();
   my @d;
   if ($os eq 'darwin') { (my $projname = sess_dir($in)) =~ s{^.*/([^/]+)/[^/]+$}{$1}; push @d, bglob('/private/tmp/claude-*/' . gq($projname) . '/' . gq($sid) . '/tasks') }
-  my $sp = $in->{scratchpad_dir};
-  if (defined $sp && !ref $sp && length $sp) { $sp = $sl->($sp); push @d, "$1/tasks" if $sp =~ m{\A(.*/\Q$sid\E)/+scratchpad/*\z} }
+  my $sp = path_given($in->{scratchpad_dir});
+  push @d, "$1/tasks" if defined $sp && $sp =~ m{\A(.*/\Q$sid\E)/+scratchpad/*\z};
   my @base = ($ENV{CLAUDE_CODE_TMPDIR}, $os eq 'darwin' ? ('/private/tmp') : $os eq 'windows' ? ($ENV{TEMP}, $ENV{TMP}, $ENV{TMPDIR}) : ($ENV{TMPDIR}, $ENV{TMP}, $ENV{TEMP}, '/tmp'));
   for my $b (grep { defined && !ref && length } @base) {
-    (my $x = $sl->($b)) =~ s{/+\z}{};
-    for my $y ($x, ($os eq 'windows' && $x =~ m{\A([A-Za-z]):(/.*)?\z}) ? ('/' . lc($1) . ($2 // '')) : ()) { push @d, bglob(gq($y) . ($os eq 'windows' ? '/claude/*/' : '/claude-*/*/') . gq($sid) . '/tasks') }
+    (my $x = path_given($b)) =~ s{/+\z}{};
+    push @d, bglob(gq($x) . ($os eq 'windows' ? '/claude/*/' : '/claude-*/*/') . gq($sid) . '/tasks');
   }
   my %seen; return grep { -d $_ && !$seen{cg_path_key($_) // ''}++ } @d;
 }
-sub bg_out_path {   # the output file of a call that moved to the background: the path Claude Code gave when it is that task's .output file (on Windows also a drive path, its \ read as /), else the one in this session's tasks folder
-  my ($in, $resp, $task) = @_; my $bp = $resp->{backgroundOutputPath}; my $win = cg_os() eq 'windows';
-  if (defined $bp && !ref $bp) { my $p = $bp; $p =~ tr{\\}{/} if $win; return $p if ($p =~ m{\A/} || ($win && $p =~ m{\A[A-Za-z]:/})) && $p =~ m{/\Q$task\E\.output\z} && $p !~ m{/\.\.?/} }
+sub bg_out_path {   # the output file of a call that moved to the background: the path Claude Code gave, as path_given keeps it (on Windows a drive, UNC or \\?\ path too, in its walk form; a Git Bash path as given), when it is absolute (cg_path_root) and that task's .output file with no . or .. step; else the one in this session's tasks folder
+  my ($in, $resp, $task) = @_; my $p = path_given($resp->{backgroundOutputPath});
+  return $p if defined $p && length(cg_path_root($p) // '') && $p =~ m{/\Q$task\E\.output\z} && $p !~ m{/\.\.?/};
   my $sid = $in->{session_id}; return undef unless defined $sid && !ref $sid && $sid =~ /\A[\w.-]+\z/;
   if (cg_os() eq 'darwin') { my ($f) = bglob('/private/tmp/claude-*/*/' . gq($sid) . '/tasks/' . gq($task) . '.output'); return $f if $f }
   for my $d (task_dirs($in)) { my $f = "$d/$task.output"; return $f if -e $f }
@@ -1382,12 +1387,16 @@ my %PT;   # what protected_target compares with: lower-cased homes, roots and gu
 sub managed_key {   # pt_key($p) as the system $os (darwin, linux or windows) compares paths: cg_os() answers $os while the key is made, so another system's managed settings folder keeps its own letter-case rule on every system (X2)
   my ($p, $os) = @_; local $OSNAME = $os eq 'windows' ? 'msys' : $os; return pt_key($p);
 }
-sub managed_dirs {   # the folders where Claude Code reads managed settings on a system (the argument, one of cg_os()'s answers, else cg_os()): managed-settings.json, managed-settings.d/ and managed-mcp.json, in lower case (X2). macOS: /Library/Application Support/ClaudeCode, and /etc/claude-code with its /private/etc form (strings of claude 2.1.340); Linux and WSL: /etc/claude-code, whose letter case counts there; Windows: C:\Program Files\ClaudeCode, also under its short name PROGRA~1 and under the ProgramFiles folder this system names, each as Windows and as Git Bash spell it (c:/x and /c/x). pt_init protects every system's folders on every system
+sub managed_dirs {   # the folders where Claude Code reads managed settings on a system (the argument, one of cg_os()'s answers, else cg_os()): managed-settings.json, managed-settings.d/ and managed-mcp.json, in lower case (X2). macOS: /Library/Application Support/ClaudeCode, and /etc/claude-code with its /private/etc form (strings of claude 2.1.340); Linux and WSL: /etc/claude-code, whose letter case counts there; Windows: C:\Program Files\ClaudeCode, also under its short name PROGRA~1 and under the ProgramFiles folder this system names: each folder on a drive in its walk form (cg_path_walk, c:/x) and as Git Bash spells it (/c/x), in lower case. The wildcard check matches a word against these strings as text, and it reads a Git Bash word such as /c/Prog*/ClaudeCode/... as written, so that spelling is listed too. pt_init protects every system's folders on every system
   my $os = shift // cg_os();
   return ('/library/application support/claudecode', '/etc/claude-code', '/private/etc/claude-code') if $os eq 'darwin';
   return ('/etc/claude-code') if $os eq 'linux';
-  my @k = grep { defined && m{\A[a-z]:/} } map { managed_key("$_/ClaudeCode", 'windows') } 'C:/Program Files', 'C:/PROGRA~1', grep { defined && !ref && length } $ENV{ProgramFiles}, $ENV{PROGRAMFILES};
-  return uniq(map { ($_, '/' . substr($_, 0, 1) . substr($_, 2)) } @k);
+  my @r;
+  for my $w (map { cg_path_walk("$_/ClaudeCode", 'windows') } 'C:/Program Files', 'C:/PROGRA~1', grep { defined && !ref && length } $ENV{ProgramFiles}, $ENV{PROGRAMFILES}) {
+    my $rt = cg_path_root($w, 'windows') // ''; next unless $rt =~ m{\A[A-Za-z]:/\z};   # a folder on a drive, not on a UNC share
+    push @r, fc($w), fc('/' . substr($rt, 0, 1) . '/' . substr($w, length $rt));
+  }
+  return uniq(@r);
 }
 sub pt_key { my $k = cg_path_key($_[0]); $k =~ s{^/system/volumes/data(?=/|$)}{}i if defined $k; return $k }   # the form protected paths are compared in: cg_path_key (case folded on darwin and windows, kept on linux), with macOS's /System/Volumes/Data firmlink taken off; undef for no path (W1)
 sub pt_init {
