@@ -260,7 +260,7 @@ sub classify_call {
     my $cmd = $ti->{command} // '';
     local ($R1_END, $R1_OVER) = (Time::HiRes::time() + ($O{rule1_secs} // 8), 0);
     my $ps = $tool eq 'PowerShell' ? 1 : 0;   # PowerShell's text is rewritten into the form the sh reader takes, and its names are read in any case
-    my $ctx = {cwd => $cwd, vars => {}, xenv => {}, budget => 400, r => $r, infile => 0, ps => $ps};
+    my $ctx = {cwd => $cwd, vars => {}, hash => {}, xenv => {}, budget => 400, r => $r, infile => 0, ps => $ps};
     analyze_script($ps ? ps_text($cmd) : $cmd, $ctx, 0);
     ps_net_scan($cmd, $ctx) if $ps;   # .NET, COM and transfer cmdlets: a possible call (review G15-1)
     $r->{refresh} = $1 if $cmd =~ /#\s*refresh:\s*(\S[^\n]{7,}?)\s*$/;
@@ -3685,7 +3685,7 @@ sub ps_net_scan {   # PowerShell text that reaches the network through .NET, COM
 my %BITS_PARAM = ((map { $_ => 1 } qw(source destination transfertype displayname description priority credential authentication proxyusage proxylist proxybypass proxycredential retryinterval retrytimeout transferpolicy customheaders customheaderswriteonly notifyflags notifycmdline maxdownloadtime certstorelocation certstorename certhash usestoredcredential)),
   (map { $_ => 0 } qw(asynchronous suspended dynamic whatif confirm verbose debug)));   # Start-BitsTransfer's parameters: 1 takes a value
 sub ps_bits {   # Start-BitsTransfer: a web read like Invoke-WebRequest; -Source (or the first plain word) is the URL list, and -TransferType Upload or UploadReply sends a file (review G15-1)
-  my ($w, $ctx) = @_; my @a = @$w[1 .. $#$w]; my ($src, $up, @pos);
+  my ($w, $ctx) = @_; my @a = ps_splat($ctx, @$w[1 .. $#$w]); my ($src, $up, @pos);
   for (my $i = 0; $i < @a; $i++) {
     if ($a[$i] =~ /\A-([A-Za-z]+)(?::(.*))?\z/s) {
       my ($n, $v) = (lc $1, $2); my @m = grep { index($_, $n) == 0 } keys %BITS_PARAM; my $p = exists $BITS_PARAM{$n} ? $n : @m == 1 ? $m[0] : undef;
@@ -4274,7 +4274,7 @@ sub analyze_file {
   }
   $lang = 'ps' if $lang =~ /\A(?:pwsh|powershell)(?:\.exe)?\z/i;
   $lang =~ s/[\d.]+$// if $lang =~ /^(?:python|ruby|perl|node)\d/;
-  if ($lang eq 'ps') { ps_net_scan($t, $ctx, "PowerShell script $p"); return analyze_script(ps_text($t), {%$ctx, vars => {}, multi => {}, infile => 1, ps => 1}, $depth + 1) }
+  if ($lang eq 'ps') { ps_net_scan($t, $ctx, "PowerShell script $p"); return analyze_script(ps_text($t), {%$ctx, vars => {}, hash => {}, multi => {}, infile => 1, ps => 1}, $depth + 1) }
   if ($SHELL{$lang} || $lang eq 'sh') { return analyze_script($t, {%$ctx, vars => {%{$ctx->{vars}}}, multi => {}, infile => 1, ps => 0}, $depth + 1) }
   return code_scan($t, "$lang script $p", $ctx);
 }
@@ -4320,8 +4320,10 @@ sub ps_param {   # the parameter that -NAME stands for (PowerShell takes any pre
   my @m = grep { index($_, $n) == 0 } keys %PS_PARAM;
   return @m == 1 ? $m[0] : undef;
 }
+sub ps_splat { my ($ctx, @a) = @_; my $h = $ctx->{hash} || {}; return map { (/\A\@([A-Za-z_]\w*)\z/ && defined $h->{lc $1}) ? ps_hash_args($h->{lc $1}) : $_ } @a }   # PowerShell's splat: @name passes the keys and values of the table in $name as -KEY VALUE (review G15-2)
+sub ps_hash_args { my $t = shift // ''; my @a; while ($t =~ /([A-Za-z_][\w-]*)\s*=\s*([^\s;}]+)/g) { push @a, "-$1", $2 } return @a }
 sub ps_web {   # Invoke-WebRequest or Invoke-RestMethod ($k): the URL is -Uri or the first plain word; a call that sends data (a -Method other than GET or HEAD, -CustomMethod, -Body, -InFile or -Form) is a write
-  my ($k, $w, $ctx) = @_; my @a = @$w[1 .. $#$w];
+  my ($k, $w, $ctx) = @_; my @a = ps_splat($ctx, @$w[1 .. $#$w]);
   my ($uri, $wr, $body, @pos);
   for (my $i = 0; $i < @a; $i++) {
     if ($a[$i] =~ /\A-([A-Za-z][\w-]*)(?::(.*))?\z/s) {
@@ -4358,7 +4360,7 @@ sub ps_host {   # pwsh or powershell: the PowerShell its -Command, -EncodedComma
     my ($t, $dy) = @_;
     add_possible($ctx, 'dynamic-script', 'PowerShell with a script built at run time: ' . head(join(' ', @$w))) if $dy && !$ctx->{infile};
     ps_net_scan($t, $ctx);
-    return analyze_script(ps_text($t), {%$ctx, ps => 1, vars => {}, xenv => {%{$ctx->{xenv} || {}}}, multi => {}}, $depth + 1);
+    return analyze_script(ps_text($t), {%$ctx, ps => 1, vars => {}, hash => {}, xenv => {%{$ctx->{xenv} || {}}}, multi => {}}, $depth + 1);
   };
   for (my $i = 1; $i < @$w; $i++) {
     my $x = $w->[$i];
@@ -4389,7 +4391,11 @@ sub ps_stmt {   # PowerShell: $name = value sets the variable when the value is 
   if ($rest eq '' && @$raw > 1 && $raw->[1] =~ /\A(?:[-+*\/%]|\?\?)?=\z/) { $op = $raw->[1]; @vw = @$w[2 .. $#$w]; @vd = @$d[2 .. $#$d] }
   elsif ($rest =~ /\A((?:[-+*\/%]|\?\?)?=)(.*)\z/s) { $op = $1; my $v1 = $2; my ($v, $dy) = resolve($v1, $ctx); @vw = ((length $v1 ? $v : ()), @$w[1 .. $#$w]); @vd = ((length $v1 ? $dy : ()), @$d[1 .. $#$d]) }
   else { return 0 }
-  delete $ctx->{vars}{$n};
+  delete $ctx->{vars}{$n}; delete $ctx->{hash}{$n} if $ctx->{hash};
+  if ($op eq '=' && @vw && $vw[0] =~ /\A\@\{/) {   # a hashtable, kept for a splat of it (@name) later (review G15-2)
+    my $t = join(' ', @vw);
+    if (($t =~ tr/{//) == ($t =~ tr/}//) && $t =~ /\}\z/) { ($ctx->{hash} //= {})->{$n} = $t; return 0 }
+  }
   if (@vw == 1) { $ctx->{vars}{$n} = $vw[0] if $op eq '=' && !$vd[0]; return 0 }
   return 0 unless @vw;
   @$w = @vw; @$d = @vd; return 1;
