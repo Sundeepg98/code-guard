@@ -2267,7 +2267,11 @@ sub cfg_git_rel {   # true when a repository at this folder can hold a protected
   return 1 if cfg_inside_root($T) || protected_target("$T/x") || protected_target("$T/settings.json") || protected_target("$T/.claude/settings.json");
   my $k = cg_path_key($T); return 0 unless defined $k; $k .= '/' unless $k =~ m{/\z};
   pt_init();
-  for my $d ((map { ($_, real_path($_, '/')) } grep { defined && length } $ENV{CLAUDE_CONFIG_DIR}, $ENV{CLAUDE_PROJECT_DIR}), @{$PT{managed_dirs}}) { my $dk = cg_path_key($d); return 1 if defined $dk && index($dk, $k) == 0 }
+  for my $d (map { ($_, real_path($_, '/')) } grep { defined && length } $ENV{CLAUDE_CONFIG_DIR}, $ENV{CLAUDE_PROJECT_DIR}) { my $dk = cg_path_key($d); return 1 if defined $dk && index($dk, $k) == 0 }
+  for my $set (@{$PT{managed}}) {   # above a managed settings folder of any system, each system's folders compared in the letter-case rule of that system, as protected_target compares them (X2)
+    my ($s, $keys) = @$set; my $tk = managed_key($T, $s) // next; $tk .= '/' unless $tk =~ m{/\z};
+    for my $m (@$keys) { return 1 if index("$m/", $tk) == 0 }
+  }
   return 0;
 }
 sub cfg_git_q {   # (exit code, output) of one question to git, asked in $dir with the command's own repository options; dies when git can't start, takes too long or says too much

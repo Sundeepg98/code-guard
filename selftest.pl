@@ -884,13 +884,17 @@ eval {{
     ['darwin', '/c/Prog*/ClaudeCode/managed-settings.json', 1],
     ['windows', '/etc/claude-*/managed-settings.json', 1],
   );
-  my $qf = "$t/x2-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode({paths => [map { [@$_[0 .. 2]] } @mc], words => [map { [@$_[0 .. 1]] } @mw]}); close $qh;
+  my @mr = (   # [system, the top folder of a repository, 1 when the settings rule says a repository there can hold a protected file]: one above a managed settings folder of any system, in that system's letter-case rule
+    ['linux', '/Library', 1], ['linux', '/library/APPLICATION SUPPORT', 1], ['linux', '/c/PROGRAM FILES', 1], ['linux', '/etc', 1], ['darwin', '/LIBRARY', 1], ['windows', 'C:/Program Files', 1],
+    ['linux', '/ETC', 0], ['linux', '/opt/tools', 0],
+  );
+  my $qf = "$t/x2-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode({paths => [map { [@$_[0 .. 2]] } @mc], words => [map { [@$_[0 .. 1]] } @mw], rel => [map { [@$_[0 .. 1]] } @mr]}); close $qh;
   my $drv = "$t/x2-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
   print $fh <<'EOD'; close $fh;
 use strict; use warnings; no warnings 'once'; use JSON::PP ();
 my ($dir) = @ARGV;
 do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
-my $q = JSON::PP->new->decode(do { local $/; <STDIN> }); my %r = (paths => [], words => []);
+my $q = JSON::PP->new->decode(do { local $/; <STDIN> }); my %r = (paths => [], words => [], rel => []);
 for my $c (@{$q->{paths}}) {
   my ($os, $p, $pf) = @$c; local $CodeGuard::OSNAME = $os eq 'windows' ? 'msys' : $os;   # cg_os() reads a $^O value: msys (the perl of Git Bash) stands for Windows
   delete local @ENV{qw(ProgramFiles PROGRAMFILES)}; $ENV{ProgramFiles} = $pf if defined $pf;
@@ -899,6 +903,10 @@ for my $c (@{$q->{paths}}) {
 for my $c (@{$q->{words}}) {   # as the shell rule asks about a word with a wildcard
   my ($os, $e) = @$c; local $CodeGuard::OSNAME = $os eq 'windows' ? 'msys' : $os; delete local @ENV{qw(ProgramFiles PROGRAMFILES)};
   my $g = CodeGuard::cfg_glob_names($e, '/'); push @{$r{words}}, (ref $g eq 'ARRAY' && defined $g->[0] && $g->[0] =~ /managed settings/) ? 1 : 0;
+}
+for my $c (@{$q->{rel} || []}) {   # as the settings rule asks whether a repository at the folder can hold a protected file
+  my ($os, $p) = @$c; local $CodeGuard::OSNAME = $os eq 'windows' ? 'msys' : $os; delete local @ENV{qw(ProgramFiles PROGRAMFILES CLAUDE_CONFIG_DIR CLAUDE_PROJECT_DIR)};
+  push @{$r{rel}}, CodeGuard::cfg_git_rel($p) ? 1 : 0;
 }
 print JSON::PP->new->canonical->encode(\%r), "\n";
 EOD
@@ -911,6 +919,10 @@ EOD
   check('X2, managed settings by system (forced): macOS as before (its folders in any letter case, with or without /System/Volumes/Data, and the MDM plists); Linux /etc/claude-code in its own letter case only; Windows C:\Program Files\ClaudeCode as Windows and Git Bash spell it, in any letter case, under its short name and under the ProgramFiles folder; every system\'s folders on every system too, each in its own system\'s rule (fail closed by class); a folder whose name only starts the same is free', !@bad, join(' | ', @bad));
   if (ref $wr eq 'ARRAY' && @$wr == @mw) { for my $i (0 .. $#mw) { push @gbad, "$mw[$i][0] $mw[$i][1]: " . ($wr->[$i] ? 'refused' : 'free') unless $wr->[$i] == $mw[$i][2] } }
   else { push @gbad, $nores || 'no answer for the words' }
+  my @rbad; my $rr = $nores ? undef : $res->{rel};
+  if (ref $rr eq 'ARRAY' && @$rr == @mr) { for my $i (0 .. $#mr) { push @rbad, "$mr[$i][0] $mr[$i][1]: " . ($rr->[$i] ? 'can hold one' : 'cannot') unless $rr->[$i] == $mr[$i][2] } }
+  else { push @rbad, $nores || 'no answer for the folders' }
+  check('X2, a repository above a managed settings folder (forced): the settings rule asks git about a repository at /Library or /c/PROGRAM FILES on Linux, each system\'s folders compared in that system\'s letter-case rule; Linux /etc in its own letter case only', !@rbad, join(' | ', @rbad));
   check('X2, a word with a wildcard for a managed settings file (forced): on Windows /c/Prog*/ClaudeCode/managed-settings.json and /c/Program Files/Claude*/managed-mcp.json, as Git Bash spells them, name the managed settings folder, on Linux /etc/claude-*/managed-settings.json, on macOS /Library/Application Support/Claude*/managed-settings.json, and each of them on another system too (fail closed by class); a folder whose name only starts the same is free', !@gbad, join(' | ', @gbad));
   my $os = ($^O eq 'msys' || $^O eq 'cygwin') ? 'windows' : $^O eq 'darwin' ? 'darwin' : 'linux';
   my %own = (darwin => ['/Library/Application Support/ClaudeCode/managed-settings.json', '/LIBRARY/application support/claudecode/managed-settings.json', 'deny', '/c/Program Files/ClaudeCode/managed-settings.json'],
