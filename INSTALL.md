@@ -59,8 +59,9 @@ The script:
    about to be goes into ~/.claude/code-guard/backup-before-install-YYYYmmdd-HHMMSS (with -2, -3 and so on when that
    name is taken; mode 0700); the output names that folder, and a first install replaces nothing and makes none. Then each file is
    renamed into place, so no file is ever half written;
-4. makes the hook commands from settings.snippet.json, with the guard folder, the root and the perl filled in (letters, digits,
-   . _ - and / only, symbolic links resolved; anything else is refused). The perl is /usr/bin/perl, or else the first perl on
+4. makes the hook commands from settings.snippet.json, with the guard folder, the root and the perl filled in, each in single
+   quotes (letters A-Z and a-z, digits, spaces and . _ - + , ( ) @ ~ / only, symbolic links resolved; anything else, such as a
+   quote, $ or a letter outside A-Z, is refused and named). The perl is /usr/bin/perl, or else the first perl on
    PATH, found when install.sh starts (it is also the perl that compiles the files in step 1 and runs the self-test in step 2).
    It then backs up the settings file (~/.claude/settings.json, or $CLAUDE_CONFIG_DIR/settings.json when CLAUDE_CONFIG_DIR is set;
    uninstall.sh takes the same default) as

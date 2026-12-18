@@ -9,9 +9,11 @@
 SNIPPET (settings.snippet.json) is a template: its hook commands hold the placeholders @GUARD_DIR@ (the
 guard folder), @ROOT@ (the folder the guard acts in) and @PERL@ (the perl that runs the guard). DEST is
 the guard folder (default ~/.claude/code-guard) and --root the other (default ~/Code); both are made
-absolute first, and may hold only letters, digits, . _ - and /. --perl is the absolute path, of the same
-characters, of a file named perl or perl5.34 and the like (default /usr/bin/perl; install.sh gives the
-perl it found). render prints the snippet with the three filled in, by plain text substitution, and
+absolute first, and may hold only letters A-Z and a-z, digits, spaces, . _ - + , ( ) @ ~ and /: the hook
+commands hold each path in single quotes, which carry these as they are, and anything else (a quote, $, a
+backslash, a letter outside A-Z) is refused and named. --perl is the absolute path, of the same characters,
+of a file named perl or perl5.34 and the like (default /usr/bin/perl; install.sh gives the perl it found).
+render prints the snippet with the three filled in, by plain text substitution in one pass, and
 writes nothing; --os windows, darwin or linux makes that check of the root for the hooks of that system
 (by default the one it runs on), to see or test it. Each mode that renders first checks the options in the
 code-guard commands: a name code-guard does not know, or a word that is no --NAME VALUE, stops it.
@@ -48,14 +50,21 @@ PLACEHOLDER_ROOT_KEY = '@ROOT_KEY@'
 DEFAULT_DEST = '~/.claude/code-guard'
 DEFAULT_ROOT = '~/Code'
 DEFAULT_PERL = '/usr/bin/perl'
-SAFE_PATH = re.compile(r'^/[A-Za-z0-9._/-]+$')   # the paths go into shell command strings unquoted
-PERL_PATH = re.compile(r'^/(?:[A-Za-z0-9._-]+/)*perl[A-Za-z0-9._-]*$')   # the same characters, and a file named perl... (GUARD_RUN finds the commands by it)
+# The characters a path in the hook commands may hold. Each path stands there in single quotes, which carry all of these as they are; a quote,
+# a backslash or a control character would end the quotes or the JSON of the hook's answer, and $, `, ; and the like are refused with them,
+# as is a letter outside A-Z: the check for a missing launcher folds the letter case of A-Z only
+PATH_CHARS = 'A-Za-z0-9 ._+,()@~/-'
+PATH_SAYS = 'letters A-Z and a-z, digits, spaces, . _ - + , ( ) @ ~ and /'
+SAFE_PATH = re.compile(r'^/[%s]+$' % PATH_CHARS)
+PERL_PATH = re.compile(r'^/(?:[%s]+/)*perl[A-Za-z0-9._-]*$' % PATH_CHARS.replace('/', ''))   # the same characters, and a file named perl... (GUARD_RUN finds the commands by it)
 DRIVE_PATH = re.compile(r'^[A-Za-z]:[/\\]')   # a path on a Windows drive: C:/x or C:\x
-SAFE_WIN_PATH = re.compile(r'^[A-Z]:/[A-Za-z0-9._-][A-Za-z0-9._/-]*$')   # one as the hook commands hold it: C:/x, not the drive itself
+SAFE_WIN_PATH = re.compile(r'^[A-Z]:/[%s][%s]*$' % (PATH_CHARS.replace('/', ''), PATH_CHARS))   # one as the hook commands hold it: C:/x, not the drive itself
 # Every option code-guard reads (code-guard-main.pl holds the same list as %OPT_KNOWN, and the self-test compares the two).
 KNOWN_OPTIONS = ('root', 'state', 'guard-dir', 'ttl-hours', 'state-minutes', 'allow-refresh', 'local-mcp', 'main-stop', 'max-out-kb', 'wf-many',
                  'held-grants', 'held-minutes', 'clones', 'git', 'rule1-secs', 'probe-secs', 'clone-birth', 'presence', 'probe-lib')
-GUARD_RUN = re.compile(r'\bperl[\w.-]*\s+"?[^"\s;]*code-guard\.pl"?\s+([A-Za-z]+)([^;]*)')   # PERL ".../code-guard.pl" MODE OPTIONS, up to the end of that command
+# PERL ".../code-guard.pl" MODE OPTIONS, up to the end of that command: the perl bare or in quotes ('/usr/bin/perl', as the hook commands hold
+# it, or /usr/bin/perl, as those of an older install do), the launcher's path bare, in quotes or in parts, and the options up to a ; outside quotes
+GUARD_RUN = re.compile(r'''\bperl[\w.-]*['"]?\s+(?:"[^"]*"|'[^']*'|[^"'\s;])*?(?:code-guard\.pl|"[^"]*code-guard\.pl"|'[^']*code-guard\.pl')\s+([A-Za-z]+)((?:"[^"]*"|'[^']*'|[^"';])*)''')
 
 
 def option_problems(text):
@@ -127,8 +136,13 @@ def guard_form(dest):
     return '/' + d[0].lower() + d[2:] if (os.name == 'nt' or DRIVE_PATH.match(d)) else d
 
 
-GUARD_SET = re.compile(r'(?:^|[\s;&|])G=([^;\s]+);')   # G=FOLDER; as the hook commands set the guard folder
-GUARD_AT = re.compile(r'(?:^|[\s"\'=])([^\s"\'=;]+)[/\\]code-guard\.pl\b')   # FOLDER/code-guard.pl
+GUARD_SET = re.compile(r'''(?:^|[\s;&|])G=(?:'([^']*)'|"([^"]*)"|([^;\s'"]+));''')   # G='FOLDER'; as the hook commands set the guard folder (G=FOLDER; in an older install's)
+GUARD_AT = re.compile(r'''"([^"]*?)[/\\]code-guard\.pl"|'([^']*?)[/\\]code-guard\.pl'|(?:^|[\s"'=])([^\s"'=;]+)[/\\]code-guard\.pl\b''')   # FOLDER/code-guard.pl, in quotes or bare
+
+
+def folders(regex, text):
+    """The folder each match of REGEX (GUARD_SET or GUARD_AT) names in TEXT: the one group of its alternatives that took part."""
+    return [next(g for g in m.groups() if g is not None) for m in regex.finditer(text)]
 
 
 def guard_key(dest):
@@ -143,7 +157,7 @@ def runs_guard_in(hook, system, key):
     if not isinstance(hook, dict):
         return False
     words = [str(hook.get('command', ''))] + [str(a) for a in (hook.get('args') or [])]
-    return any(path_key(f, system) == key for w in words for f in GUARD_SET.findall(w) + GUARD_AT.findall(w))
+    return any(path_key(f, system) == key for w in words for f in folders(GUARD_SET, w) + folders(GUARD_AT, w))
 
 
 def guard_hooks(st, system, key):
@@ -245,26 +259,27 @@ def render(text, dest, root, perl=DEFAULT_PERL, system=None):
     root = real_path(root)
     win = os.name == 'nt' or bool(DRIVE_PATH.match(dest) or DRIVE_PATH.match(root))
     for name, p in (('DEST', dest), ('--root', root)):
+        odd = ' '.join(sorted(set(ascii(c) for c in (p[2:] if DRIVE_PATH.match(p) else p) if not re.match('[%s]' % PATH_CHARS, c))))
+        if odd:   # each named as Python writes it, so that one no terminal shows is named too
+            sys.exit('%s %r has characters the hook commands cannot carry: %s (a path may hold %s; the hook commands hold it in '
+                     'single quotes)' % (name, p, odd, PATH_SAYS))
         if win and not SAFE_WIN_PATH.match(p):
-            sys.exit('%s %r has characters the hook commands cannot carry, or is not on a drive (on Windows the guard folder and the root '
-                     'are both paths such as C:/x/y, with letters, digits, . _ - and /)' % (name, p))
+            sys.exit('%s %r is not a folder on a drive: on Windows the guard folder and the root are both paths such as C:/x/y' % (name, p))
         if not win and not SAFE_PATH.match(p):
-            sys.exit('%s %r has characters the hook commands cannot carry (use letters, digits, . _ - and /)' % (name, p))
+            sys.exit('%s %r is not a folder below / (a path such as /x/y)' % (name, p))
     if not PERL_PATH.match(perl):
-        sys.exit('--perl %r must be the absolute path of a file named perl (or perl5.34 and the like) whose path holds only letters, digits, . _ - and /: it goes into the hook commands unquoted' % perl)
+        sys.exit('--perl %r must be the absolute path of a file named perl (or perl5.34 and the like) whose path holds only %s: it goes '
+                 'into the hook commands in single quotes' % (perl, PATH_SAYS))
     for ph in (PLACEHOLDER_DEST, PLACEHOLDER_ROOT, PLACEHOLDER_PERL, PLACEHOLDER_KEY, PLACEHOLDER_ROOT_KEY):
         if ph not in text:
             sys.exit('the snippet has no %s placeholder: it must be the template that ships with code-guard, not a copy with the paths already filled in' % ph)
     system = system or ('windows' if win else host_os())
     key = path_key(root, system)   # the root as the check for a missing launcher compares it
-    if win:   # the guard folder as Git Bash writes it, the root as Claude Code sends it (with /)
-        values = ((PLACEHOLDER_DEST, guard_form(dest)), (PLACEHOLDER_ROOT, root), (PLACEHOLDER_PERL, perl))
-    else:
-        values = ((PLACEHOLDER_DEST, dest), (PLACEHOLDER_ROOT, root), (PLACEHOLDER_PERL, perl))
-    values += ((PLACEHOLDER_KEY, KEY_FILTERS[system]), (PLACEHOLDER_ROOT_KEY, key.rstrip('/')))
-    out = text
-    for ph, value in values:
-        out = out.replace(ph, json.dumps(value)[1:-1])   # into the text of a JSON string: a backslash or a quote is escaped
+    values = {PLACEHOLDER_DEST: guard_form(dest) if win else dest,   # on Windows the guard folder as Git Bash writes it, the root as Claude Code sends it (with /)
+              PLACEHOLDER_ROOT: root, PLACEHOLDER_PERL: perl, PLACEHOLDER_KEY: KEY_FILTERS[system], PLACEHOLDER_ROOT_KEY: key.rstrip('/')}
+    # in one pass, so that a placeholder's name inside a value (a folder called @PERL@) is never filled in; into the text of a JSON string,
+    # with a backslash or a quote escaped
+    out = re.sub('|'.join(re.escape(ph) for ph in values), lambda m: json.dumps(values[m.group(0)])[1:-1], text)
     bad = option_problems(out)
     if bad:
         sys.exit('the code-guard commands in the snippet have words code-guard does not take as options: %s. Each option is --NAME VALUE, '

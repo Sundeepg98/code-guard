@@ -42,4 +42,4 @@ if [ "$purge" = 1 ]; then
   pyrun "$(topy "$here/merge-settings.py")" inuse "$(topy "$dest")" "$(topy "$settings")" "$(topy "${cfg:-$home/.claude}/settings.json")" ||
     { echo "kept $dest: take those hooks out first (bash uninstall.sh --settings FILE), then run uninstall.sh --purge again" >&2; exit 1; }
   rm -rf "$dest"; echo "removed $dest"
-else echo "kept $dest (ledgers and saved outputs); remove it with: rm -rf $dest"; fi
+else printf 'kept %s (ledgers and saved outputs); remove it with: rm -rf %q\n' "$dest" "$dest"; fi   # %q: the folder as one word, with a space in its path too
