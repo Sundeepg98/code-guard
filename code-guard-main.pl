@@ -3158,6 +3158,7 @@ sub bash_config_gate {   # D2 for Bash and Monitor: writes to settings files or 
   my $ti = tin($in);
   my $cmd = $ti->{command}; return undef unless defined $cmd && !ref $cmd && length $cmd;
   $cmd =~ tr/\0//d;   # a NUL byte cannot reach a program argument; dropping it keeps '~/.cla<NUL>ude/settings.json' protected and keeps Perl from warning about NUL in a path
+  if (my $rk = reg_policy_text($cmd, 0)) { return config_gate($in, "command text $rk", 'a managed settings location of Claude Code') }   # Windows' policy registry keys of Claude Code: the plain-text check the PowerShell tool gets, for reg, regedit, regini, .NET and a powershell run
   if (length($cmd) > 262_144) { my $c2 = $cmd =~ /\.claude\/projects/i ? cfg_strip_projects($cmd) : $cmd; return config_gate($in, 'a command longer than 256 KB', 'Claude Code settings or the code-guard files (too long to check)') if $c2 =~ /\.claude\/settings|disableAllHooks|CLAUDE_CONFIG_DIR|code-guard/ }
   my $cwd = $in->{cwd}; $cwd = '/' unless defined $cwd && !ref $cwd && length $cwd;
   %CFG_FLAG = (); %CFG_B = (); %CFG_LINKS = (); %PT_STATC = (); %CFG_LIVE = (); $CFG_UNKCWD = 0; $CFG_GDIRTY = 0; $CFG_GITEND = undef; $CFG_DOTS = ($cmd =~ /g_*l_*o_*b_*d_*o_*t_*s|d_*o_*t_*g_*l_*o_*b|\((?:#q)?[A-Za-z.^\/=@*+<>0-9-]*D[A-Za-z.^\/=@*+<>0-9-]*\)/i) ? 1 : 0;
@@ -3173,8 +3174,38 @@ sub bash_config_gate {   # D2 for Bash and Monitor: writes to settings files or 
   return config_gate($in, $h->[1], $h->[0], $h->[2], $h->[3]);
 }
 
+sub reg_policy_text {   # plain text: what a command that writes Claude Code's policy registry keys on Windows (the Settings value under HKLM or HKCU SOFTWARE\Policies\ClaudeCode, a managed settings location) uses to write them, or undef. A writer: reg add, delete, copy, restore or load; .NET's Microsoft.Win32.Registry, Python's winreg, WMI's StdRegProv and the Group Policy cmdlets that set registry values; and, in PowerShell text (the PowerShell tool, or a line that runs powershell or pwsh) that names a registry drive, the provider's cmdlets and their aliases. Its target: that key, a key below it, a key that holds it (a hive, SOFTWARE, Policies, also WOW6432Node and a user's hive under HKU), the names Policies and ClaudeCode both in the text (a key named in pieces). A program that applies a file of changes the guard can't read (reg import, regedit, regini, LGPO) counts whatever the text names, where the text runs it (a search for its name or a message that mentions it does not). Any letter case; PowerShell's backtick escapes are dropped first. Fail closed by class: parsed words can replace this text match
+  my ($t, $ps) = @_; return undef unless defined $t && !ref $t && length $t;
+  (my $n = $t) =~ tr{\\}{/};
+  $ps = 1 if $n =~ /(?<![\w.-])(?:powershell|pwsh)(?:\.exe)?(?![\w.-])/i;
+  $n =~ s/\x60//g if $ps;   # PowerShell's escape character (in sh a backtick runs a command: kept)
+  my $at = qr{(?:\A|[;&|(\{\n\x60]|\$\(|(?<![\w-])(?:then|do|else|exec|command|sudo|nohup|start|winpty|xargs|call|Start-Process|saps|-c\w*|/[ck]|-FilePath))\s*['"]?(?:[^\s'";&|]*/)?}i;   # where the text runs a program: at its start, after ; & | ( { $( or a backtick, or after a word that runs the next one (bash -c, cmd /c, Start-Process), the program's folder allowed
+  my ($w, $file);
+  if ($n =~ /$at(regedit|regedt32|regini|lgpo)(?:\.exe)?(?![\w.-])/i) { ($w, $file) = ($1, 1) }
+  elsif ($n =~ /$at(?:reg(?:\.exe)?['"]?\s+(?:-Arg\w*\s+)?(?:@\(\s*)?['"]?import)(?![\w.-])/i) { ($w, $file) = ('reg import', 1) }
+  elsif ($n =~ /(?<![\w.\$-])reg(?:\.exe)?['"]?\s+(?:-Arg\w*\s+)?(?:@\(\s*)?['"]?(add|delete|copy|restore|load)(?![\w.-])/i) { $w = 'reg ' . lc $1 }   # also as Start-Process's argument list
+  elsif ($n =~ /(Microsoft\.Win32\.Registry|\[(?:Microsoft\.Win32\.)?Registry(?:Key)?\]|\.(?:CreateSubKey|DeleteSubKey(?:Tree)?|DeleteValue|SetValue|OpenSubKey|OpenBaseKey|OpenRemoteBaseKey)\s*\(|(?<![\w.-])_?winreg(?![\w-])|StdRegProv|(?:Set|Remove)-GP(?:Pref)?RegistryValue|(?:Set|Remove)-PolicyFileEntry)/i) { $w = $1 }
+  elsif ($ps && $n =~ m{(?<![\w.-])(?:HKLM|HKCU|HKU|HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|HKEY_USERS):|Registry::|PSProvider\W+Registry}i
+         && $n =~ /(?<![\w.\$-])(Set-ItemProperty|New-ItemProperty|New-Item|Remove-Item|Remove-ItemProperty|Copy-Item|Rename-Item|Move-Item|Set-Item|Clear-Item|Clear-ItemProperty|Rename-ItemProperty|Copy-ItemProperty|Move-ItemProperty|sp|ni|ri|rp|rm|rmdir|rd|del|erase|cpi|cp|copy|rni|ren|mi|mv|move|si|cli|clp|rnp|cpp|mp|mkdir|md)(?![\w.-])/i) { $w = $1 }
+  return undef unless defined $w;
+  my @want = qw(software policies claudecode);
+  my $under = sub {   # 1 when the key path parts (after the hive) are that key, a key below it or a key that holds it; a part may hold * or ?
+    my ($k, @c) = (0, @_);
+    for my $x (@c) { last if $k >= @want; next if $k == 1 && $x =~ /^wow6432node\z/i; (my $re = quotemeta $x) =~ s/\\\*/.*/g; $re =~ s/\\\?/./g; return 0 unless $want[$k] =~ /^$re\z/i; $k++ }
+    return 1;
+  };
+  while ($n =~ m{(?<![\w.-])(?:(?:Microsoft\.PowerShell\.Core/)?Registry::)?(HKLM|HKCU|HKU|HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|HKEY_USERS)(?=[:/\s'";,)|]|\z)(?::)?((?:/[^\s'";,)|]*)?)}gi) {
+    my ($hv, $rest) = (uc $1, $2); my @c = grep { length } split m{/+}, $rest; shift @c if $hv eq 'HKU' || $hv eq 'HKEY_USERS';   # a user's hive: its SID
+    return "$w, on $hv" . (@c ? '/' . join('/', @c) : '') if $under->(@c);
+  }
+  while ($n =~ m{(?<![^\s'"(,=])(SOFTWARE(?:/+[^\s'"/;,)|]+)*)}gi) { my $k = $1; return "$w, on $k" if $under->(grep { length } split m{/+}, $k) }   # a key named without its hive, as .NET, winreg and WMI take it (a word of its own: C:/Software is a folder)
+  return "$w, with Policies and ClaudeCode in the text" if $n =~ /(?<![\w.-])Policies(?![\w.-])/i && $n =~ /(?<![\w.-])ClaudeCode(?![\w.-])/i;
+  return "$w, a file of changes the guard can't read" if $file;
+  return undef;
+}
 sub text_config_gate {   # PowerShell only: the plain-text check (the rules above read sh syntax): backslashes, $HOME, $env:USERPROFILE and Join-Path are normalized; indirect routes (variables, scripts, encodings) are not seen
   my $in = shift; my $cmd = tin($in)->{command} // ''; return undef unless length $cmd && !ref $cmd;
+  if (my $rk = reg_policy_text($cmd, 1)) { return config_gate($in, "command text $rk", 'a managed settings location of Claude Code') }   # Windows' policy registry keys of Claude Code
   my $hit; my $home = $ENV{HOME} // '';
   (my $n = $cmd) =~ tr{\\}{/};
   $n =~ s{\$env:(?:USERPROFILE|HOME)\b|\$\{env:(?:USERPROFILE|HOME)\}|\$HOME\b|\$\{HOME\}}{$home}g if length $home;

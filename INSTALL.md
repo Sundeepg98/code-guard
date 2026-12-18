@@ -314,8 +314,18 @@ with Join-Path, or a `claude` start with `--bare` or `--settings`. A command tha
 (mklink, fsutil hardlink, New-Item -ItemType Junction, SymbolicLink or HardLink, a .NET
 CreateSymbolicLink, ln) is refused when its text names a .claude folder, a file named
 settings*.json in any folder or a managed settings location, or when it runs in a .claude folder:
-the text doesn't say which word is the link and which its target, so both count. Variables, scripts
-and encoded commands are not seen.
+the text doesn't say which word is the link and which its target, so both count. On Windows, Claude
+Code also reads managed settings from the registry (the Settings value under HKLM and HKCU
+SOFTWARE\Policies\ClaudeCode), and a command that writes there is refused as a change to a managed
+settings location. The writers: reg add, delete, copy, restore and load; .NET's
+Microsoft.Win32.Registry, Python's winreg, WMI's StdRegProv and the Group Policy cmdlets that set
+registry values; and, in a command that names a registry drive, the registry provider's cmdlets and
+their aliases (Set-ItemProperty, New-Item, mkdir, Remove-Item and the like). One is refused when the
+text names that key, a key below it or a key that holds it (a hive, SOFTWARE, Policies), or both of
+the names Policies and ClaudeCode. A program that applies a file of changes (reg import, regedit,
+regini, LGPO) is refused whatever the text names, where the text runs it; a search for its name or a
+message that mentions it is not a run. Bash and Monitor commands get the same check, the provider's
+cmdlets only in a powershell or pwsh run. Variables, scripts and encoded commands are not seen.
 
 Bash and Monitor commands get three checks:
 1. **Writers.** A redirection, tee, cp, mv, ln, rm, chmod, sed -i, or inline python, perl or
