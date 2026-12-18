@@ -26,6 +26,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - name: Run the self-test
         run: |
           set -eu
@@ -33,4 +35,24 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then rt="$(cygpath -u "$RUNNER_TEMP")"; fi
           home="$(mktemp -d "$rt/home.XXXXXX")"
           tmp="$(mktemp -d "$rt/tmp.XXXXXX")"
+          HOME="$home" TMPDIR="$tmp" perl selftest.pl "$PWD"
+      - name: red-check
+        if: ${{ !cancelled() && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/fix/review-2026-12-18' }}
+        continue-on-error: true
+        run: |
+          set -eu
+          rt="$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then rt="$(cygpath -u "$RUNNER_TEMP")"; fi
+          git fetch --no-tags origin fix/review-2026-12-18
+          base="$(git merge-base HEAD FETCH_HEAD)"
+          if [ "$base" = "$(git rev-parse HEAD)" ]; then
+            echo "red-check: nothing to compare"
+            exit 0
+          fi
+          git worktree add --detach "$rt/red-base" "$base"
+          git show HEAD:selftest.pl > "$rt/red-base/selftest.pl"
+          echo "red-check: this commit's selftest.pl against the code at $(printf '%s' "$base" | cut -c1-12)"
+          home="$(mktemp -d "$rt/home.XXXXXX")"
+          tmp="$(mktemp -d "$rt/tmp.XXXXXX")"
+          cd "$rt/red-base"
           HOME="$home" TMPDIR="$tmp" perl selftest.pl "$PWD"
