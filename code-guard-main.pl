@@ -180,6 +180,7 @@ sub read_json {   # a state file that is not a JSON object counts as missing, an
 sub note_error { my $m = shift; eval { my $d = "$O{state}/log"; mkp($d); open my $fh, '>>', "$d/errors.log" or return; print $fh iso(now()) . " $m\n"; close $fh } }
 sub write_json {
   my ($p, $v) = @_; my $tmp = "$p.tmp$$";
+  mkp($1) if $p =~ m{\A(.+)/[^/]+\z}s;   # its folder too: another session's clean-up may have taken it since this hook made it (G8-2)
   open my $fh, '>', $tmp or die "write $tmp: $!\n"; chmod 0600, $tmp;
   my $ok = print $fh $J->encode($v); $ok = close($fh) && $ok;   # a write that fails (no room, no quota) must not rename an empty file over a good one
   unless ($ok) { my $e = "$!"; unlink $tmp; die "write $tmp: $e\n" }

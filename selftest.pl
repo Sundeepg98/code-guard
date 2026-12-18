@@ -3563,6 +3563,21 @@ EOD
   my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E \Q$root\E \Q$state\E \Q$t/e2.jsonl\E 2>&1);
   check('prompt record: its time is taken when the prompt hook starts, not after the clean-up that runs first (a clean-up that takes 10 s leaves the record at the start time)', $out =~ /^epoch=1800000000 ts=2027-01-15T08:00:00Z$/m, $out);
 }}; part_end();
+# ---- The prompt record outlives another session's clean-up taking this session's folder while the prompt hook runs (G8-2): a clean-up checks a folder and then removes it, with no lock, so it can take the folder of a session idle for 7 days whose message has just come, after the hook made the folder again and before the hook writes its record ----
+eval {{
+  my $drv = "$t/g82-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
+  print $fh <<'EOD'; close $fh;
+use strict; use warnings; use JSON::PP ();
+my ($dir, $root, $state, $tp) = @ARGV;
+do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
+{ no warnings qw(redefine once); *CodeGuard::prune_state = sub { }; *CodeGuard::wf_drop_reserved = sub { require File::Path; File::Path::remove_tree("$state/sessions/g82-1") } }   # another session's clean-up takes this session's folder right after the hook made it again
+my $ok = eval { CodeGuard::run('prompt', JSON::PP->new->encode({hook_event_name => 'UserPromptSubmit', session_id => 'g82-1', transcript_path => $tp, cwd => $root, prompt => 'please update the settings'}), {root => $root, state => $state}); 1 } ? 1 : 0;
+my $f = "$state/sessions/g82-1/prompt.json"; my $r = -e $f ? eval { open(my $rh, '<', $f) or die "$!\n"; local $/; JSON::PP->new->decode(scalar <$rh>) } : undef;
+print 'record=' . (ref $r eq 'HASH' ? ($r->{cfg} ? 'cfg' : 'no-cfg') : 'none') . " ended=$ok\n";
+EOD
+  my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E \Q$root\E \Q$t/state-g82\E \Q$t/g82.jsonl\E 2>&1);
+  check('prompt record (G8-2): when another session\'s clean-up takes this session\'s folder after the prompt hook made it again and before the hook writes its record, the record is still written, with the message\'s settings flag (a state file\'s write makes its folder)', $out =~ /^record=cfg ended=1$/m, $out);
+}}; part_end();
 # ---- A TaskStop of a workflow the guard did not see start: only a run summary (wf_*.json) shows that it finished, not another file saved beside the summaries ----
 eval {{
   my $sj = "$t/proj-sf"; my $ssid = 'sf-1';
