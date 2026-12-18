@@ -404,7 +404,7 @@ Bash and Monitor commands get three checks:
    SetEnvironmentVariable, the registry, or a line that writes a file, such as a shell startup file
    through a redirect, tee or a here-document);
    a git command that rewrites the working tree (checkout, switch, restore, reset
-   --hard, stash, merge, rebase, cherry-pick, revert, am, apply, clean, read-tree -u, worktree add, rm;
+   --hard, stash, merge, rebase, cherry-pick, revert, am, apply, clean, read-tree -u, worktree add or move, rm;
    also gh pr checkout, and a gh alias or extension, whose changes can't be told beforehand; git or gh
    in any letter case or with .exe, and git-NAME, which runs as git NAME; git run by env -C, env -S or
    find -exec, or started from inline code such as python3 -c or node -e, whose words count as words

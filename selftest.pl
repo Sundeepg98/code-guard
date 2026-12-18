@@ -485,6 +485,7 @@ eval {{
       $g->($gn, 'checkout', '-q', '-b', 'adds'); $w->($gn, '.claude/settings.json', $off); $c->($gn, 'adds settings'); $g->($gn, 'checkout', '-q', 'main');
       for my $d ($gx, $gd) { $init->($d, '.claude/settings.json' => $on, 'notes.txt' => "x\n"); $g->($d, 'checkout', '-q', '-b', 'other'); $w->($d, '.claude/settings.json', $off); $c->($d, 'settings'); $g->($d, 'checkout', '-q', 'main') }
       $g->($gn, 'config', 'uploadpack.allowFilter', 'true'); system($gitbin, 'clone', '-q', '--filter=tree:0', "file://$gn", $gtl) == 0 or die "git clone --filter=tree:0\n";   # gtl: a treeless clone of gn, which lacks the trees of the commits it has not checked out
+      $g->($gt, 'worktree', 'add', '-q', '--detach', "$t/outside/gt-wto", 'main');   # a worktree outside the root, which holds the settings file
       system('mkdir', '-p', $gbad) == 0 or die "mkdir $gbad\n"; $put->("$gbad/.git", "gitdir: $t/gbad-no-such-gitdir\n");   # gbad: a .git that git will not read
       1;
     };
@@ -530,6 +531,7 @@ eval {{
         [deny => $gt, 'git-switch other', 'a dashed builtin by name (git-switch)'],
         [deny => $gt, 'GH pr checkout 7', 'gh in capitals'],
         [deny => $gt, 'gh co 7', 'gh co, the alias gh ships for pr checkout'],
+        [deny => $gt, "git worktree move $t/outside/gt-wto $root/gt-wtm", 'worktree move of a worktree from outside the root to a folder under it'],
         [deny => $gn, 'gh myext sync', 'a gh alias or extension code-guard does not know, in a repository that tracks no settings file'],
         [deny => $root, "env -C $gt git checkout other", 'env -C into the repository'],
         [deny => $root, "env --chdir=$gt git checkout other", 'env --chdir= into the repository'],
@@ -556,6 +558,7 @@ eval {{
         [allow => $gt, 'GIT checkout same', 'git in capitals, to the README branch'],
         [allow => $gt, 'git-checkout same', 'a dashed builtin, to the README branch'],
         [allow => $gt, 'gh issue list', 'gh issue list'],
+        [allow => $gt, "git worktree move $t/outside/gt-wto $t/outside/gt-wto2", 'worktree move to another folder outside the root'],
         [allow => $gt, 'gh pr view 7', 'gh pr view'],
         [allow => $root, "env -C $gt git checkout same", 'env -C into the repository, to the README branch'],
         [allow => $gt, 'find . -name README -exec cat {} \\;', 'find -exec of a reader'],

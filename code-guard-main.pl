@@ -2239,6 +2239,7 @@ sub cfg_git_plan {   # what a git subcommand rewrites, from its words alone: und
     return @p == 2 ? [['tree', $p[0], $p[1]]] : [['index', $p[0], []]];
   }
   if ($sub eq 'worktree') {
+    return [['wtmv', $p[2]]] if @p >= 3 && $p[0] eq 'move';   # the worktree's files land under the new folder (G12-6)
     return undef unless @p && $p[0] eq 'add';
     return undef if $on->(qw(no-checkout orphan));
     return 'all' if @p < 2;
@@ -2414,7 +2415,7 @@ sub cfg_git_ask {   # the protected files the plan's questions find, asked of gi
   my $diff = sub { my $l = $names->(@_); if ($l) { $judge->($T, 'would rewrite', $l) } else { $all->(undef, 'ask') } };   # undef when git refused the question
   for my $q (@Q) {
     my ($k, @y) = @$q;
-    next if !$rel && $k ne 'wt' && $k ne 'shell';
+    next if !$rel && $k !~ /\A(?:wt|wtmv|shell)\z/;   # these are judged by the folder they write to
     if ($k eq 'all') { $all->() }
     elsif ($k eq 'shell') { push @hits, cfg_hits($y[0], $T, $x->{depth} + 1) }   # rebase --exec runs it at the top of the tree
     elsif ($k eq 'tree') { my ($A, $B) = (($y[0] eq 'HEAD' ? $head->() : $rev->($y[0], 'tree')), $rev->($y[1], 'tree')); next unless defined $A && defined $B; $diff->(0, 'diff-tree', '-r', '--name-only', '-z', '--no-renames', $A, $B, '--', @ps) }
@@ -2456,6 +2457,11 @@ sub cfg_git_ask {   # the protected files the plan's questions find, asked of gi
       if (!@txt) { $all->(); next }   # a patch on a pipe, or one that can't be read, is not read beforehand
       my %n; for my $t (@txt) { $n{$_} = 1 for cfg_git_patch_names($t, $strip, $dir) }
       $judge->($T, 'would rewrite', [sort keys %n]); $judge->($gcwd, 'would rewrite', [sort keys %n]) if @hits < 3;   # outside a work tree a patch's names start at the folder it runs in
+    }
+    elsif ($k eq 'wtmv') {   # worktree move: the worktree's files, which code-guard does not list beforehand, land under the new folder (G12-6)
+      my $np = real_path($y[0] // '', $gcwd); next unless defined $np;
+      if (my $why = protected_target("$np/x")) { push @hits, [$why, "$np, which $name would fill", 'change']; next }
+      push @hits, ['a settings or guard path', "$np, which $name would fill with the worktree's files (code-guard does not list them beforehand; a git worktree add there is checked)", 'change'] if cfg_git_rel($np);
     }
     elsif ($k eq 'wt') {   # worktree add: the new tree's files, where they differ from HEAD, land under the new folder
       my ($path, $commit, $newb) = @y; my $np = real_path($path, $gcwd); next unless defined $np;
