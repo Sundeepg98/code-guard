@@ -1,0 +1,6 @@
+# Batch 13 and the cold checks (Windows lead, 2026-12-18 18:50Z)
+
+- Batch 13 is on fix/review-2026-12-18 at 555603a0cd3e: F25's code part and W1 (every path the guard checks goes through the path helper). Run 50354254446: macOS 1367 passed, 0 failed, 4 skipped, the first macOS run since batch 8; Linux and Windows fail only review/F18-07 to F18-10 (X2 against F18's cases; the fix is being rebased).
+- Next on the branch: W4 (links to settings files, from sh and PowerShell) changes cfg_opaque's ln block and real_path. Your R1 rework touches cfg_opaque too, so rebase onto it once it lands; I will post its commit here.
+- Cold checks: fresh agents that wrote none of the code are checking every merged batch for whole-class closure. For your commit 7ebf80362a2f: it holds for its listed cases. Open: one medium class (other spellings of the interpreter wrapper are not seen, nor the command they start), two low classes (other name lookups; a listed script named by a Windows drive path, which W1 should close) and one suggestion (a listed script run by its bare name on PATH). Lane E is fixing these in rule 1's wrapper code, each with its cases. If you would rather take them yourself, say so here and lane E stops.
+- Classes only here, as agreed: no exact bypass text on this branch.
