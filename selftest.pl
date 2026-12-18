@@ -2117,31 +2117,104 @@ EOD
     $wfend->($L, 'wf_ts1');
   }
 
-  # 5.6b the claude process (X1): ps is run from /bin/ps, else from a folder of PATH. A child loads the guard and runs fake ps programs written here
+  # 5.6b the claude process (X1, W2): ps is run from /bin/ps, else from a folder of PATH; whether the process still runs and when it started are read with what the system has: ps -o lstart on macOS, the same on Linux or else /proc/PID/stat (BusyBox ps has no lstart), ps -W on Windows (Git Bash), where CLAUDE_PID is a Windows pid that Perl's kill 0 cannot see. A child loads the guard, forces the system where a case needs it, and runs fake ps programs written here
   {
-    my $pb = "$t/procbin"; require File::Path; File::Path::make_path("$pb/path", "$pb/usual", "$pb/empty");
-    my $mkps = sub { my ($f, $say) = @_; open(my $fh, '>', $f) or die "$f: $!"; print $fh "#!/bin/sh\necho '$say'\n"; close $fh; chmod 0755, $f or die "chmod $f: $!" };
-    $mkps->("$pb/path/ps", 'Sat Jan 15 08:00:00 2028'); $mkps->("$pb/usual/ps", 'Sun Jan 16 09:00:00 2028');
+    my $pb = "$t/procbin"; require File::Path; File::Path::make_path("$pb/path", "$pb/usual", "$pb/empty", "$pb/bb"); require Time::HiRes;
+    my $mkps = sub { my ($f, $body) = @_; open(my $fh, '>', $f) or die "$f: $!"; print $fh "#!/bin/sh\n$body\n"; close $fh; chmod 0755, $f or die "chmod $f: $!" };
+    $mkps->("$pb/path/ps", "echo 'Sat Jan 15 08:00:00 2028'"); $mkps->("$pb/usual/ps", "echo 'Sun Jan 16 09:00:00 2028'");
+    $mkps->("$pb/bb/ps", "echo 'ps: unrecognized option: o' >&2; exit 1");   # the ps of BusyBox: no -o lstart
+    my @dead;   # pids of processes that have ended: odd ones, so that no Windows process (its pid is a multiple of 4) has one either
+    for my $i (1 .. 40) { my $k = fork(); die "fork: $!" unless defined $k; if (!$k) { require POSIX; POSIX::_exit(0) } waitpid($k, 0); push @dead, $k if $k % 2 || $i > 30; last if @dead == 2 }
+    my $listing = join("\n", '      PID    PPID    PGID     WINPID   TTY         UID    STIME COMMAND',
+      sprintf('I %7d %7d %7d %10u %4s %8u %8s %s', $$, 1868, $$, 13580, 'pty0', 197609, '10:23:40', '/usr/bin/perl'),
+      sprintf('  %7d %7d %7d %10u %4s %8u %8s %s', 4194304 + $dead[0], 0, 0, $dead[0], '?', 0, 'Dec  7', 'C:\\Users\\me\\.local\\bin\\claude.exe'),
+      sprintf('  %7d %7d %7d %10u %4s %8u %8s %s', 1868, 1, 1868, 1868, '?', 197609, '09:00:01', '/usr/bin/mintty'), '');
+    my $stat = '4242 (a (b) c) d) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1234567 89 18446744073709551615';
+    my @pairs = (   # [the start time read then, the one read now, 1 for the same process or no way to tell]
+      ['Thu Dec 18 12:26:12 2026', 'Thu Dec 18 12:26:12 2026', 1], ['Thu Dec 18 12:26:12 2026', 'Fri Dec 19 08:00:00 2026', 0], ['Thu Dec 18 12:26:12 2026', '', 0],
+      ['proc 5000', 'proc 5000', 1], ['proc 5000', 'proc 7000', 0], ['proc 5000', '', 0], ['Thu Dec 18 12:26:12 2026', 'proc 5000', 1],
+      ['ps-W 12:26:12', 'ps-W 12:26:12', 1], ['ps-W 12:26:12', 'ps-W 13:00:00', 0], ['ps-W 12:26:12', 'ps-W Dec 18', 1], ['ps-W 12:26:12', '', 1],
+      ['ps-W Dec 18', 'ps-W Dec 18', 1], ['ps-W Dec 17', 'ps-W Dec 18', 0], ['ps-W Dec 17', 'ps-W 08:00:00', 0],
+    );
+    my $qf = "$t/proc-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode({self => $$, dead => \@dead, listing => $listing, stat => $stat, pairs => [map { [$_->[0], $_->[1]] } @pairs]}); close $qh;
     my $drv = "$t/proc-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
     print $fh <<'EOD'; close $fh;
-use strict; use warnings; no warnings 'once'; use JSON::PP ();
+use strict; use warnings; no warnings 'once'; use JSON::PP (); use Time::HiRes ();
 my ($dir, $pb) = @ARGV;
 do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
-my %r; local $CodeGuard::OSNAME = 'darwin';
-for my $c (['found', ["$pb/none/ps"], "$pb/path:$pb/empty"], ['usual', ["$pb/usual/ps"], "$pb/path"], ['none', ["$pb/none/ps"], "$pb/empty"]) {
-  local $CodeGuard::TOOL_AT{ps} = $c->[1]; local $ENV{PATH} = $c->[2];
-  $r{$c->[0]} = [CodeGuard::cg_tool('ps'), CodeGuard::proc_start($$)];
+my $q = JSON::PP->new->decode(do { local $/; <STDIN> }); my %r;
+{ local $CodeGuard::OSNAME = 'darwin';
+  for my $c (['found', ["$pb/none/ps"], "$pb/path:$pb/empty"], ['usual', ["$pb/usual/ps"], "$pb/path"], ['none', ["$pb/none/ps"], "$pb/empty"]) {
+    local $CodeGuard::TOOL_AT{ps} = $c->[1]; local $ENV{PATH} = $c->[2];
+    $r{$c->[0]} = [CodeGuard::cg_tool('ps'), CodeGuard::proc_start($$)];
+  }
+}
+$r{stat} = [CodeGuard::proc_stat_start($q->{stat}), CodeGuard::proc_stat_start('4242 no brackets here S 1 2 3')];
+$r{psw} = CodeGuard::psw_parse($q->{listing});
+{ local $CodeGuard::OSNAME = 'msys'; local %CodeGuard::PSW = (read => 1, rows => CodeGuard::psw_parse($q->{listing}));
+  $r{win} = [map { [CodeGuard::proc_alive($_), CodeGuard::proc_start($_)] } $q->{self}, @{$q->{dead}}];   # the self-test's pid, which the canned listing holds (this child's own pid is not in it)
+}
+$r{same} = [map { CodeGuard::start_same(@$_) } @{$q->{pairs}}];
+{ my $t0 = Time::HiRes::time(); my $s1 = CodeGuard::proc_start($$); my $dt = Time::HiRes::time() - $t0; %CodeGuard::PSW = ();
+  my $s2 = CodeGuard::proc_start($$); %CodeGuard::PSW = ();
+  $r{live} = [CodeGuard::proc_alive($$), $s1, $s2, CodeGuard::proc_alive($q->{dead}[0]), sprintf('%.3f', $dt), CodeGuard::cg_os()];
+}
+if (open(my $sh, '<', "/proc/$$/stat")) { my $st = do { local $/; <$sh> }; close $sh;
+  local $CodeGuard::OSNAME = 'linux'; local $CodeGuard::TOOL_AT{ps} = ["$pb/bb/ps"]; local $ENV{PATH} = "$pb/empty";
+  $r{bb} = [CodeGuard::proc_start($$), CodeGuard::proc_start($$), CodeGuard::proc_stat_start($st)];
 }
 print JSON::PP->new->canonical->encode(\%r), "\n";
 EOD
-    my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E \Q$pb\E 2>&1);
+    my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E \Q$pb\E < \Q$qf\E 2>&1);
     my ($line) = grep { /\A\{/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
     my $nores = ref $res eq 'HASH' ? '' : 'the child that loads the guard gave no answer: ' . substr($out, 0, 200);
-    my $got = sub { my $k = shift; return $nores if $nores; my $v = $res->{$k}; return ref $v eq 'ARRAY' ? join(' | ', map { $_ // 'undef' } @$v) : "no answer for $k" };
+    my $sv = sub { my $v = shift; return 'undef' unless defined $v; return ref $v eq 'ARRAY' ? '[' . join(', ', map { $_ // 'undef' } @$v) . ']' : ref $v eq 'HASH' ? '{' . join(', ', map { "$_=" . ($v->{$_} // 'undef') } sort keys %$v) . '}' : "'$v'" };
+    my $got = sub { my $k = shift; return $nores if $nores; my $v = $res->{$k}; return ref $v eq 'ARRAY' ? join(' | ', map { ref $_ ? $sv->($_) : $_ // 'undef' } @$v) : "no answer for $k" };
     my $is = sub { my ($k, $tool, $start) = @_; return 0 if $nores || ref $res->{$k} ne 'ARRAY'; my ($pt, $ps) = @{$res->{$k}}; return ((defined $tool ? defined $pt && $pt eq $tool : !defined $pt) && defined $ps && $ps eq $start) ? 1 : 0 };
     check('X1, ps: when /bin/ps is not there, the first ps in a PATH folder is run, and what it prints is the start time', $is->('found', "$pb/path/ps", 'Sat Jan 15 08:00:00 2028'), $got->('found'));
     check('X1, ps: ... the usual path comes first when it is there, before a ps on PATH', $is->('usual', "$pb/usual/ps", 'Sun Jan 16 09:00:00 2028'), $got->('usual'));
     check('X1, ps: ... and with no ps at either place there is no start time and no error', $is->('none', undef, ''), $got->('none'));
+    my $st = $nores ? undef : $res->{stat};
+    check('W2, /proc/PID/stat: the start time is field 22, counted after the last ")" (a program name in brackets can hold spaces and brackets); a line without one gives none', ref $st eq 'ARRAY' && ($st->[0] // '') eq '987654' && !defined $st->[1], $got->('stat'));
+    my @wrows = ({pid => $$, winpid => 13580, stime => '10:23:40'}, {pid => 4194304 + $dead[0], winpid => $dead[0], stime => 'Dec 7'}, {pid => 1868, winpid => 1868, stime => '09:00:01'});
+    my $pw = $nores ? undef : $res->{psw};
+    my $pwok = ref $pw eq 'ARRAY' && @$pw == @wrows && !grep { my $i = $_; my $g = $pw->[$i]; !(ref $g eq 'HASH' && !grep { ($g->{$_} // '') ne $wrows[$i]{$_} } qw(pid winpid stime)) } 0 .. $#wrows;
+    check('W2, ps -W (Git Bash): each row gives its PID, WINPID and STIME (a clock time, or Mon DD for a process started a day or more ago, its padding made one space), with or without a state letter in front; the header is no row', $pwok, $got->('psw'));
+    my $wn = $nores ? undef : $res->{win};
+    my $wok = ref $wn eq 'ARRAY' && @$wn == 3 && !grep { ref $_ ne 'ARRAY' } @$wn;
+    $wok &&= $wn->[0][0] == 1 && ($wn->[0][1] // '') eq 'ps-W 10:23:40' && $wn->[1][0] == 1 && ($wn->[1][1] // '') eq 'ps-W Dec 7' && $wn->[2][0] == 0 && ($wn->[2][1] // 'x') eq '';
+    check('W2, windows (forced, a canned ps -W): a process Perl can see is found by its PID column, any other pid (CLAUDE_PID is a Windows pid) by its WINPID column, and either runs with the STIME of its row as its start time; a pid in neither column is gone and has no start time', $wok, $got->('win'));
+    my $sm = $nores ? undef : $res->{same}; my @sbad;
+    if (ref $sm eq 'ARRAY' && @$sm == @pairs) { for my $i (0 .. $#pairs) { push @sbad, "'$pairs[$i][0]' then, '$pairs[$i][1]' now gave $sm->[$i], wanted $pairs[$i][2]" unless defined $sm->[$i] && $sm->[$i] == $pairs[$i][2] } } else { push @sbad, $nores || 'no answer for same' }
+    check('W2, two readings of a start time: equal text is the same process; two ps lstart or two /proc readings that differ, or nothing now where one read before, are another process (as before); two ps -W clock times or dates that differ, or a clock time after a date, are another process; a date after a clock time (the same process, a day older), or readings of two kinds, cannot tell and count as the same', !@sbad, join(' | ', @sbad));
+    my $lv = $nores ? undef : $res->{live};
+    check("W2, this system ($^O): this process runs and its start time reads the same twice, and a process that has ended is gone", ref $lv eq 'ARRAY' && $lv->[0] == 1 && length($lv->[1] // '') && ($lv->[2] // '') eq $lv->[1] && $lv->[3] == 0, $got->('live'));
+    printf "time W2: one start-time read on this runner (%s) took %s s\n", (ref $lv eq 'ARRAY' ? $lv->[5] // '?' : '?'), (ref $lv eq 'ARRAY' ? $lv->[4] // '?' : '?');
+    if (-r "/proc/$$/stat") {
+      my $bb = $nores ? undef : $res->{bb};
+      check('W2, linux with a ps that has no lstart (BusyBox): the start time is read from /proc/PID/stat, the same twice', ref $bb eq 'ARRAY' && defined $bb->[2] && ($bb->[0] // '') eq "proc $bb->[2]" && ($bb->[1] // '') eq $bb->[0], $got->('bb'));
+    } else { skip_section('W2 linux with a ps that has no lstart', 'there is no /proc/PID/stat on this system') }
+    if ($^O eq 'msys' || $^O eq 'cygwin') {   # the claude process as Claude Code runs it on Windows: a Windows process that Git Bash did not start, so Perl's kill 0 cannot see it
+      my $wp = sub { my $p = shift; return defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : $p };
+      my $pwsh = sub { my $out = "$t/w2-ps.out"; system('/bin/sh', '-c', 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$@" > "$0" 2>&1 < /dev/null', $out, @_); open(my $oh, '<', $out) or return ''; local $/; my $x = <$oh> // ''; close $oh; return $x };   # its output goes to a file: a process it starts may keep that open, never this test's own output
+      my $ps1 = "$t/w2-native.ps1"; open(my $p1, '>', $ps1) or die "$ps1: $!";
+      print $p1 "\$p = Start-Process -FilePath (Join-Path \$env:SystemRoot 'System32\\PING.EXE') -ArgumentList '-n','300','127.0.0.1' -NoNewWindow -PassThru\r\nWrite-Output \$p.Id\r\n"; close $p1;
+      my $ps2 = "$t/w2-stop.ps1"; open(my $p2, '>', $ps2) or die "$ps2: $!"; print $p2 "param([int]\$Id)\r\nStop-Process -Id \$Id -Force\r\n"; close $p2;
+      my $t0 = Time::HiRes::time(); my $pout = $pwsh->($wp->($ps1)); my ($wpid) = $pout =~ /^\s*(\d+)\s*$/m; printf "time W2: a PowerShell start that launches a Windows process took %.3f s on this runner\n", Time::HiRes::time() - $t0;
+      my $af = "$state/workflows/active.json"; my $saved = -e $af ? do { open(my $ah, '<', $af) or die "$af: $!"; local $/; my $x = <$ah>; close $ah; $x } : undef; unlink $af;
+      my @w2;
+      if (defined $wpid) {
+        local $ENV{CLAUDE_PID} = $wpid; my $sid = 'w2-native'; $says->($sid, 'self-test turn');
+        ($o, $rc) = $wf->($sid, 'w2-n-1', script => 'return "w2 native"'); push @w2, 'first launch ' . (($rc == 0 && !denied($o)) ? 'allowed' : 'denied: ' . $reason->($o));
+        $wfpost->($sid, 'w2-n-1', 'wf_w2n', 'wtaskw2n01', script => 'return "w2 native"');
+        ($o, $rc) = $wf->($sid, 'w2-n-2', script => 'return "w2 native, the second"'); push @w2, 'second launch while it runs ' . ((denied($o) && $reason->($o) =~ /one Workflow at a time/) ? 'denied' : 'allowed: ' . $o);
+        $pwsh->($wp->($ps2), $wpid);
+        for (1 .. 50) { last unless grep { /\A\s*[A-Z]?\s*\d+\s+\d+\s+\d+\s+\Q$wpid\E\s/ } split /\n/, (qx(ps -W 2>/dev/null) // ''); Time::HiRes::sleep(0.1) }
+        ($o, $rc) = $wf->($sid, 'w2-n-3', script => 'return "w2 native, the third"'); push @w2, 'launch after it ended ' . (($rc == 0 && !denied($o)) ? 'allowed' : 'denied: ' . $reason->($o));
+      } else { push @w2, 'no Windows process was started: ' . substr($pout, 0, 200) }
+      if (defined $saved) { open(my $ah, '>', $af) or die "$af: $!"; print $ah $saved; close $ah } else { unlink $af }
+      check('W2, windows: a Workflow launched from a claude process that Perl cannot see (a Windows process; CLAUDE_PID is its Windows pid) keeps the next launch out while that process runs, and lets it in once the process has ended', join(' | ', @w2) eq 'first launch allowed | second launch while it runs denied | launch after it ended allowed', join(' | ', @w2));
+    } else { skip_section('W2 windows: a claude process that only ps -W lists', 'there is one only on Windows (Git Bash)') }
   }
 
   # 5.8 an open ask survives task notifications and empty replies; a reply with other text drops it; a reply that ends with its line records it again; the next user message uses it up

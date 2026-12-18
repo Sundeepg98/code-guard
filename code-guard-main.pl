@@ -1035,7 +1035,45 @@ sub cg_tool {   # the program to run for $name: the first of its usual paths tha
   return undef;
 }
 sub cpid { my $p = $ENV{CLAUDE_PID}; return ($p && $p =~ /^\d+$/) ? $p : getppid() }
-sub proc_start { my $pid = shift; return '' unless $pid && $pid =~ /^\d+$/; my $ps = cg_tool('ps'); return '' unless defined $ps; my $s = qx(\Q$ps\E -o lstart= -p $pid 2>/dev/null); $s //= ''; $s =~ s/^\s+|\s+$//g; return $s }
+sub proc_start {   # the start time of process $pid as text, '' when it can't be read; start_same compares two readings (W2). darwin: ps -o lstart=, as always; linux: the same, else "proc N" from /proc/PID/stat (BusyBox ps has no lstart); windows: "ps-W T" from the STIME column of ps -W
+  my $pid = shift; return '' unless $pid && $pid =~ /^\d+$/; my $os = cg_os();
+  if ($os eq 'windows') { my $r = psw_row($pid); return $r ? "ps-W $r->{stime}" : '' }
+  my $ps = cg_tool('ps'); my $s = defined $ps ? qx(\Q$ps\E -o lstart= -p $pid 2>/dev/null) : ''; $s //= ''; $s =~ s/^\s+|\s+$//g;
+  return $s if length $s || $os eq 'darwin';
+  my $n = proc_stat_start(slurp("/proc/$pid/stat", 4096)); return defined $n ? "proc $n" : '';
+}
+sub proc_stat_start {   # field 22 of a /proc/PID/stat line, the start time counted from boot (clock ticks on Linux, milliseconds under Git Bash), read after the last ")" since the program name in brackets can hold spaces and brackets; undef when the text has none
+  my $s = shift; return undef unless defined $s && $s =~ /\A.*\)\s+(.*)\z/s;
+  my @f = split ' ', $1; return (defined $f[19] && $f[19] =~ /\A\d+\z/) ? $f[19] : undef;
+}
+our %PSW;   # windows: the rows of one ps -W listing, read at most once per hook run (a test fills it)
+sub psw_parse {   # the rows of a ps -W listing (the ps of Git Bash, which lists Windows processes too): pid (its PID column, the pid Perl sees), winpid (its WINPID column, the Windows pid) and stime (its STIME column: HH:MM:SS for a process started less than 24 hours ago, else Mon DD)
+  my @r;
+  for my $l (split /\n/, shift // '') {
+    next unless $l =~ /\A\s*[A-Z]?\s*(\d+)\s+\d+\s+\d+\s+(\d+)\s+\S+\s+\d+\s+(\d\d:\d\d:\d\d|[A-Z][a-z]{2}\s+\d{1,2})\s/;
+    my ($p, $w, $s) = ($1, $2, $3); $s =~ s/\s+/ /; push @r, {pid => $p, winpid => $w, stime => $s};
+  }
+  return \@r;
+}
+sub psw_row {   # windows: the ps -W row of process $pid: by its PID column when Perl can see the process (kill 0: one of Git Bash's own), else by its WINPID column (CLAUDE_PID is the Windows pid of claude.exe, which Perl cannot see); undef when no row has it
+  my $pid = shift; return undef unless defined $pid && !ref $pid && $pid =~ /\A\d+\z/;
+  if (!$PSW{read}) { $PSW{read} = 1; my $ps = cg_tool('ps'); my $t = defined $ps ? qx(\Q$ps\E -W 2>/dev/null) : ''; $PSW{rows} = psw_parse($t) }
+  my $col = kill(0, $pid) ? 'pid' : 'winpid';
+  for my $r (@{$PSW{rows} || []}) { return $r if $r->{$col} == $pid }
+  return undef;
+}
+sub proc_alive {   # 1 while process $pid exists: kill 0, and on windows also a Windows process that only ps -W lists (W2). A pid that is no number (a hand edit, a damaged list) is no process: kill would die on it, and every launch with it (F27)
+  my $pid = shift; return 0 unless defined $pid && !ref $pid && $pid =~ /\A\d+\z/;
+  return 1 if kill(0, $pid);
+  return (cg_os() eq 'windows' && psw_row($pid)) ? 1 : 0;
+}
+sub start_same {   # 0 when the start time read now shows that another process has the pid since $then was read, else 1 (the same process, or no way to tell). Two ps lstart or two /proc readings that differ are another process, and so is nothing now where one of them read before, as before W2. ps -W shows HH:MM:SS within 24 hours of the start and Mon DD after: two clock times or two dates that differ are another process, and so is a clock time after a date (that process is younger); a date after a clock time cannot tell (the same process, a day older), nor can two readings of different kinds
+  my ($then, $now) = map { $_ // '' } @_;
+  return 1 if $then eq $now;
+  my ($kt, $kn) = map { !length($_) ? '' : /\Aps-W \d\d:\d\d:\d\d\z/ ? 'wt' : /\Aps-W / ? 'wd' : /\Aproc / ? 'p' : 'l' } $then, $now;
+  return 0 if $kt eq $kn || ($kn eq '' && ($kt eq 'l' || $kt eq 'p')) || ($kt eq 'wd' && $kn eq 'wt');
+  return 1;
+}
 sub sess_dir { my $in = shift; (my $proj = $in->{transcript_path} // '') =~ s{/[^/]*$}{}; return "$proj/" . ($in->{session_id} // '') }
 sub wfd { my $d = "$O{state}/workflows"; mkp($d); $d }
 sub journal_info {
@@ -1059,8 +1097,8 @@ sub wf_alive {
   if ($r->{output} && -s $r->{output}) { my $t = slurp($r->{output}, 65536) // ''; return (0, 'task output written') if $t =~ /"(?:result|error|killed)"/ }
   return (0, 'reservation expired') if ($r->{status} // '') eq 'reserved' && now() - ($r->{ts} // 0) > 180;
   if ($r->{pid}) {
-    return (0, 'claude process gone') unless !ref $r->{pid} && $r->{pid} =~ /\A\d+\z/ && kill(0, $r->{pid});   # a pid that is no number (a hand edit, a damaged list) is no process: kill would die on it, and every launch with it (F27)
-    return (0, 'claude process replaced') if $r->{lstart} && proc_start($r->{pid}) ne $r->{lstart};
+    return (0, 'claude process gone') unless proc_alive($r->{pid});
+    return (0, 'claude process replaced') if $r->{lstart} && !start_same($r->{lstart}, proc_start($r->{pid}));
   }
   return (1, '');
 }
