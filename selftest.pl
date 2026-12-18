@@ -2308,13 +2308,18 @@ EOD
   my $sw = sub { my ($sid, $tid) = @_; return $pr->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Write', tool_input => {file_path => "$root/.claude/settings.local.json", content => '{}'}, tool_use_id => $tid}) };
   my $sd = sub { "$ps/sessions/$_[0]" };
   my $old = time - 8 * 86400; my $age = sub { utime($old, $old, @_) };
-  my $ageall = sub { my $d = shift; require File::Find; my @all; File::Find::find({wanted => sub { push @all, $File::Find::name }, no_chdir => 1}, $d); $age->(reverse @all) };   # every file and folder in it (dot files too, such as the session lock), the folder last
-  for my $s (qw(pr-own pr-live pr-idle pr-keep)) { $say->($s, 'self-test turn'); $gcall->($s, "$s-a") }   # each has a ledger and a saved output
+  my $ageall = sub { my ($d, $when) = @_; $when //= $old; require File::Find; my @all; File::Find::find({wanted => sub { push @all, $File::Find::name }, no_chdir => 1}, $d); utime($when, $when, reverse @all) };   # every file and folder in it (dot files too, such as the session lock), the folder last; 8 days ago unless another time is given
+  for my $s (qw(pr-own pr-live pr-idle pr-keep pr-six)) { $say->($s, 'self-test turn'); $gcall->($s, "$s-a") }   # each has a ledger and a saved output
   $ageall->($sd->('pr-own')); $ageall->($sd->('pr-idle'));   # nothing written in them for 8 days: a session left open, and one that is over
+  $ageall->($sd->('pr-six'), time - 6 * 86400);   # nothing written in it for 6 days: still inside the 7
   $age->($sd->('pr-live') . '/ledger.jsonl');   # its last external call was 8 days ago ...
   $say->('pr-live', 'please update the settings');   # ... and it approved a settings change seconds ago
   $age->(glob($sd->('pr-keep') . '/out/*.txt'));   # a session in use with an old saved output
   my $nout = () = glob($sd->('pr-keep') . '/out/*.txt');
+  my $gday = sub { my @g = gmtime($_[0]); sprintf('%04d%02d%02d', $g[5] + 1900, $g[4] + 1, $g[3]) };   # a decision log is named by its day in UTC, as the guard names it
+  mkdir "$ps/log"; my %lg;
+  for my $n (8, 6) { my $w = time - $n * 86400; $lg{$n} = "$ps/log/guard-" . $gday->($w) . '.log'; open my $fh, '>', $lg{$n} or die "$lg{$n}: $!"; print $fh "selftest row of $n days ago\n"; close $fh; utime($w, $w, $lg{$n}) }   # the decision logs of 8 and 6 days ago
+  my $el = "$ps/log/errors.log"; { open my $fh, '>>', $el or die "$el: $!"; print $fh "selftest error line of 8 days ago\n"; close $fh } $age->($el);   # errors.log, last written 8 days ago
   $age->("$ps/.pruned");   # the clean-up ran at the first message above; it runs again at a message once its marker is an hour old
   $say->('pr-own', 'please update the settings');   # this message runs the clean-up
   ($o, $rc) = $sw->('pr-own', 'pr-own-w');
@@ -2324,6 +2329,60 @@ EOD
   check('clean-up: a folder in which nothing was written for 8 days is removed (the control)', !-e $sd->('pr-idle'), join(' ', glob($sd->('pr-idle') . '/*')));
   my @left = glob($sd->('pr-keep') . '/out/*.txt');
   check('clean-up: in a folder that stays, a saved output written 8 days ago is removed', $nout > 0 && -d $sd->('pr-keep') && !@left, "outputs before $nout, after: @left");
+  my @six = glob($sd->('pr-six') . '/out/*.txt');
+  check('clean-up: a folder in which nothing was written for 6 days stays, with its ledger and its saved output (pr-idle, 8 days, is the other side)', -s $sd->('pr-six') . '/ledger.jsonl' && @six == 1, 'folder: ' . (-d $sd->('pr-six') ? 'kept' : 'gone') . "; outputs: @six");
+  check('clean-up: a decision log dated 8 days ago is removed, and one dated 6 days ago stays', !-e $lg{8} && -e $lg{6}, join(', ', map { "$_ days: " . (-e $lg{$_} ? 'kept' : 'gone') } 8, 6));
+  my $eold = 0; if (open my $eh, '<', $el) { while (<$eh>) { $eold = 1 if /selftest error line of 8 days ago/ } close $eh }
+  check('clean-up: errors.log last written 8 days ago is removed (its old line is gone; a later error starts a new file)', !$eold, -e $el ? 'its old line is still there' : 'removed');
+}
+# ---- What it stores: tokens, passwords and credentials in URLs are masked in the ledger and in saved outputs, no file under the state folder keeps one in clear, and the folders it makes are 0700 and its records 0600 ----
+{
+  my $ss = "$t/state-store"; my @sa = (args => ['--state', $ss]); my $pj = "$t/proj-store"; mkdir $pj or die;   # a state folder of its own: every file in it is read below
+  my $um = umask(022);   # the usual umask, so a mode the guard does not set itself shows as 0755 or 0644
+  my $sid = 'st-mask';
+  my $st = sub { my ($mode, $in) = @_; return hook($mode, {session_id => $sid, transcript_path => "$pj/$sid.jsonl", %$in}, @sa) };
+  my $bash = sub { my ($c, $tid) = @_; return $st->('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $c}, tool_use_id => $tid}) };
+  $st->('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn'});
+  my ($ghp, $pat, $sk, $xox, $akia, $jwt) = ('gh' . 'p_abcdefghij01', 'github' . '_pat_abcdefghij01', 's' . 'k-abcdefghij01', 'xo' . 'xb-abcdefghij01', 'AK' . 'IAABCDEFGHIJ01', 'ey' . 'Jabcdefgh.abcdefghij.abcdefghij');   # token-shaped values are put together here, so that this file holds none whole
+  my $long = 'Ab1' x 12;
+  my @rows = (   # what masks it, the call, the values it must not keep, what stands in their place; short lowercase values, so that only the named rule can catch each
+    ['an auth scheme', 'curl -s --oauth2-bearer abcdefgh12 https://api.github.com/user', ['abcdefgh12'], '--oauth2-bearer ***'],
+    ['a Cookie header', "curl -s -H 'Cookie: sid=abc123xyz9' https://api.github.com/user", ['abc123xyz9'], 'Cookie: ***'],
+    ['-u user:password', 'curl -s -u alice:hunter2pass https://api.github.com/user', ['hunter2pass'], '-u alice:***'],
+    ['-b cookies', 'curl -s -b sid=abc456xyz8 https://api.github.com/user', ['abc456xyz8'], '-b ***'],
+    ['a secret name', 'curl -s -d password=pw0rd9876 https://api.github.com/user', ['pw0rd9876'], 'password=***'],
+    ['a password in a URL', 'curl -s https://bob:s3cretpw@api.github.com/user', ['s3cretpw'], '://bob:***@'],
+    ['a signature in a query', "curl -s 'https://api.github.com/user?sig=abc789xyz7'", ['abc789xyz7'], '?sig=***'],
+    ['token prefixes', "curl -s -H 'X-Note: $ghp $pat $sk $xox $akia' https://api.github.com/user", [$ghp, $pat, $sk, $xox, $akia], 'X-Note: ***'],
+    ['a JSON web token', "curl -s -H 'X-Note: $jwt' https://api.github.com/user", [$jwt], 'X-Note: ***'],
+    ['a long mixed-case value', "curl -s -H 'X-Note: $long' https://api.github.com/user", [$long], 'X-Note: ***'],
+  );
+  my $n = 0; $bash->($_->[1], 'st-' . ++$n) for @rows;
+  my %sum; if (open my $lh, '<', "$ss/sessions/$sid/ledger.jsonl") { while (my $l = <$lh>) { my $r = eval { $J->decode($l) } or next; $sum{$r->{tool_use_id}} = $r->{summary} if ($r->{type} // '') eq 'call' && defined $r->{tool_use_id} } close $lh }
+  my @mbad; $n = 0;
+  for my $r (@rows) { my $s = $sum{'st-' . ++$n}; if (!defined $s) { push @mbad, "$r->[0]: no ledger entry"; next } push @mbad, "$r->[0]: $s" if (grep { index($s, $_) >= 0 } @{$r->[2]}) || index($s, $r->[3]) < 0 }
+  check('what it stores: a ledger summary masks each kind of secret, one call each (an auth scheme, a Cookie header, -u user:password, -b cookies, a secret name, a password in a URL, a signature in a query, token prefixes, a JSON web token, a long mixed-case value), and keeps the rest of the call', !@mbad, join(' | ', @mbad));
+  my $gc = 'gh pr view 2 --repo example-org/example-repo';   # a GitHub call: its output is saved
+  $bash->($gc, 'st-out');
+  $st->('post', {hook_event_name => 'PostToolUse', tool_name => 'Bash', tool_input => {command => $gc}, tool_response => {stdout => "title: masking\nrun: curl -u alice:hunter2pass https://api.example.com\nAuthorization: Bearer abcdefgh12\nnote: $ghp\nclone: https://bob:s3cretpw\@github.com/example-org/example-repo.git\n", stderr => ''}, tool_use_id => 'st-out'});
+  my @out = glob("$ss/sessions/$sid/out/*.txt"); my $saved = ''; if (@out == 1 && open my $oh, '<', $out[0]) { local $/; $saved = <$oh> // ''; close $oh }
+  my @kept = grep { index($saved, $_) >= 0 } ('hunter2pass', 'abcdefgh12', $ghp, 's3cretpw');
+  check('what it stores: the saved output of a GitHub call is masked (-u user:password, an Authorization header, a token, a password in a URL) and keeps the rest', @out == 1 && !@kept && index($saved, 'title: masking') >= 0 && index($saved, '-u alice:***') >= 0 && index($saved, 'Authorization: ***') >= 0 && index($saved, '://bob:***@github.com') >= 0, "files: @out; in clear: @kept; saved: $saved");
+  $bash->($rows[2][1], 'st-rep');   # the same -u call again: what the guard writes for a repeat is read below too
+  my @secrets = ((map { @{$_->[2]} } @rows), 'hunter2pass', 's3cretpw');
+  require File::Find; my (@files, @clear);
+  File::Find::find({wanted => sub { push @files, $File::Find::name if -f $File::Find::name }, no_chdir => 1}, $ss);
+  for my $f (@files) { open my $fh, '<', $f or next; local $/; my $x = <$fh> // ''; close $fh; my $hits = grep { index($x, $_) >= 0 } @secrets; push @clear, substr($f, length $ss) . " ($hits)" if $hits }
+  check('what it stores: no file under the state folder keeps any of these secrets in clear (the ledger, the key and pending files, the saved output, the decision log, the rest)', @files > 3 && !@clear, scalar(@files) . ' files; in clear in: ' . join(', ', @clear));
+  my $mp = "$t/mode-probe"; mkdir $mp or die "$mp: $!"; chmod 0700, $mp; my $mf = "$mp/f"; { open my $fh, '>', $mf or die "$mf: $!"; close $fh } chmod 0600, $mf;
+  my $md = sub { my @s = stat $_[0]; return @s ? sprintf('%04o', $s[2] & 07777) : 'missing' };
+  my $keeps = ($md->($mp) eq '0700' && $md->($mf) eq '0600') ? 1 : 0;   # does this file system keep a chmod? On Windows it does not (a mode reads back as 0755 or 0644, or the like, whatever was set): nothing to check there
+  my @dirs = map { "$ss$_" } ('', '/sessions', "/sessions/$sid", "/sessions/$sid/out", "/sessions/$sid/keys", '/pending', '/log');
+  my @fs = ("$ss/sessions/$sid/ledger.jsonl", @out, glob("$ss/sessions/$sid/keys/*"), glob("$ss/pending/*"));
+  my $nm = sub { (substr($_[0], length $ss) || 'the state folder') . ' ' . $md->($_[0]) };
+  my @wrong = !$keeps ? () : ((map { $nm->($_) } grep { !-d $_ || $md->($_) ne '0700' } @dirs), (map { $nm->($_) } grep { !-f $_ || $md->($_) ne '0600' } @fs));
+  check('what it stores: where the file system keeps modes, the folders it makes are 0700, and the ledger, the saved output and the key and pending files are 0600', @fs > 3 && !@wrong, $keeps ? join(' | ', @wrong) : 'modes are not kept here (a 0700 folder shows ' . $md->($mp) . ', a 0600 file ' . $md->($mf) . '): not checked');
+  umask($um) if defined $um;
 }
 # ---- install.sh keeps a copy of every file it replaces, and the hook commands are made for the guard folder and the root it is given ----
 # It runs on a throwaway copy of the folder under test whose selftest.pl passes at once (install.sh runs the self-test of the folder it is in, which would start this one again), with its home, settings file, guard folder and root all inside a throwaway folder.
