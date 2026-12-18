@@ -27,7 +27,8 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 13 adds W1: the guard walks and compares every path it checks with the path helper, so on Windows one file in any spelling is one path. Lane run 50348144971 (with F5 on top, which is not in this batch): Linux 1331 passed, 2 failed, 3 skipped; Windows 1311 passed, 5 failed, 12 skipped. W1's five new cases pass on both and fail at the commit before; the failures are F18-07 to F18-10 (above) and one F5 check.
 - Batch 13 on this branch (run 50354254446): macOS 1367 passed, 0 failed, 4 skipped, the first macOS run since batch 8; Linux 1366 passed, 2 failed, 3 skipped; Windows 1347 passed, 4 failed, 12 skipped. The failures are F18-07 to F18-10 only, as in batch 11.
 - Batch 14 fixes that clash: every system's managed settings locations are protected on every system, each with its own letter-case rule (X2). Lane run 50355052269: Linux 1368 passed, 0 failed, 3 skipped; Windows 1351 passed, 0 failed, 12 skipped. Its red-check failed exactly F18-07, F18-08 and the two new X2 checks on Linux, and those plus F18-09 and F18-10 on Windows.
-- Batch 15 adds F5: the launcher compares the session's folder with the root by the path key, so on Windows `D:\x\sub` lies under a root written `D:/x` or `/d/x`. Lane run 50354214442: Linux 1369 passed, 2 failed, 3 skipped; Windows 1350 passed, 4 failed, 12 skipped; the failures are F18-07 to F18-10, fixed in batch 14. Its 3 new checks pass on both and fail at the commit before. Batch 14 got no run of its own: this push replaced it before a runner took it.
+- Batch 15 adds F5: the launcher compares the session's folder with the root by the path key, so on Windows `D:\x\sub` lies under a root written `D:/x` or `/d/x`. Lane run 50354214442: Linux 1369 passed, 2 failed, 3 skipped; Windows 1350 passed, 4 failed, 12 skipped; the failures are F18-07 to F18-10, fixed in batch 14. Its 3 new checks pass on both and fail at the commit before. Batch 14's own run (50360976331) was cancelled by this push soon after it started; batch 15's run covers both.
+- Batch 16 adds F23, F28 and F29 (wrappers, the command-substitution limit, a work budget for the known-readers check) and F41 to F43 (self-test gaps). Lane run 50356438953 (on batch 13): Linux 1411 passed, 2 failed, 3 skipped; Windows 1392 passed, 4 failed, 12 skipped; the failures are F18-07 to F18-10, fixed in batch 14, and the red-check failed exactly the 17 new cases and those four.
 
 ## How to check
 
@@ -39,7 +40,7 @@ perl selftest.pl .
 
 Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check that passes there and fails here is a regression. Each commit message says what it fixes and why.
 
-## Fixed on this branch (39 findings, P1 and P2, plus 1 found while fixing, plus 1 from the macOS review)
+## Fixed on this branch (45 findings, P1 and P2, plus 1 found while fixing, plus 1 from the macOS review)
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
@@ -86,6 +87,12 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | F45 | low | The install gate checks the exit code only, not the expected number of checks. | fcecc14ee851 |
 | F25 | low | Three small mismatches with INSTALL.md: the External calls line check, the known-reader list, and the guard's own dry-run and render commands. | 5e9d048a2f42, 41daf61ffd16 |
 | F5 | medium | The launcher compares the root as an exact string, so a differently spelled root turns the guard off. | bccefa9d3964 |
+| F23 | low | Some wrapper commands are not looked through, which gives a silent allow with no log entry. | 98c2ae915943 |
+| F28 | low | The command-substitution limit trips at 151, not the stated 300, and its refusal gives the wrong reason. | 17c4e9e5d421 |
+| F29 | low | The known-readers pass has a 2.5 s time budget, so the same command can pass or fail depending on machine load. | 1bcbbb8f419e |
+| F41 | low | Self-test gap: the approval word "permissions" and promptSource "suggestion_accepted" have no case. | 72bc94fe6181 |
+| F42 | low | Self-test gap: README item 2's time windows are tested on one side only. | ada3cd7428ef |
+| F43 | low | Self-test gap: Monitor and MultiEdit have no case on a real input, and most refused claude plugin and config forms are never tried. | c92507ffe4c0 |
 
 ## Other work on this branch
 
@@ -100,8 +107,29 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - The workflow rules now work on Linux and Windows as well as macOS: they read the claude process's start time with /bin/ps or a ps on the PATH (X1), tell whether that process still runs and when it started (W2), and find a session's task output where Claude Code writes it on each system, never letting a TaskStop through unseen (W3). The settings rule protects each system's own managed settings folder (X2).
 - The installer works on Windows (W8): it finds the settings file Claude Code reads there, refuses to install without Git Bash (X3), and the hook commands run the perl that install.sh found (X1). The docs say the 0700 and 0600 modes do not hold on Windows (W5). On macOS the hook commands now compare the session's folder with the root in any letter case, as the guard itself does, and on macOS and Linux they ignore doubled slashes.
 - Every path the guard checks goes through the path helper (W1): on Windows `D:\x`, `D:/x` and `/d/x` are one path, and the comparison ignores letter case on macOS and Windows but not on Linux.
+- The self-test's two summary checks hold with a long temporary folder path, which the macOS review reported (9707a0e066e7).
 
-## Pending in this round (0, plus 4 from the macOS review)
+## Pending in this round (77 gap classes from the fresh checks, plus 4 from the macOS review)
+
+From 2026-12-18 each merged batch is re-checked by an agent that wrote none of its code, asking whether the fix closes the whole class of its finding or only the cases listed. These are the classes still open, counted by area and severity; each is fixed with its own cases, and the agent that found it re-runs its check before the fix is merged. Exact routes stay off this branch until their fix ships.
+
+| Area | High | Medium | Low | Lane |
+|---|---|---|---|---|
+| Turning hooks off: the refusal of a claude start without hooks | 2 | 4 | 1 | D |
+| Git commands that rewrite a settings file | 0 | 3 | 4 | P |
+| PowerShell | 0 | 2 | 2 | B |
+| GitHub reads and network calls | 0 | 1 | 9 | B |
+| Scripts listed in external-tools | 0 | 1 | 2 | E |
+| Windows paths and the launcher | 0 | 3 | 2 | A |
+| Workflow rules | 0 | 0 | 10 | P |
+| Installer | 0 | 3 | 14 | I |
+| Session state and refusal wording | 0 | 0 | 3 | A |
+| Self-test | 0 | 0 | 5 | G |
+| Docs | 0 | 0 | 6 | E |
+| **Total** | **2** | **17** | **58** | |
+
+Also pending: 7 installer follow-ups from the port (lane I), and one workflow-rule question that may come to the owner.
+
 
 Code fixes, one commit each, each with self-test cases that fail before the fix and pass after it:
 
@@ -125,19 +153,13 @@ From the macOS review of F1 to F6, one commit each:
 |---|---|---|
 | F24 | low | PowerShell gets only a plain-text settings check, which no doc describes. |
 
-## Added to this round on 2026-12-18 (8)
+## Added to this round on 2026-12-18 (2)
 
 These run in parallel lanes, each item with its own test, on GitHub. P1 would change what the README promises, so it is a question for the owner, to be confirmed on a Mac with Claude Code running.
 
 | Item | Severity | What is wrong | Lane |
 |---|---|---|---|
-| F23 | low | Some wrapper commands are not looked through, which gives a silent allow with no log entry. | G |
-| F28 | low | The command-substitution limit trips at 151, not the stated 300, and its refusal gives the wrong reason. | G |
-| F29 | low | The known-readers pass has a 2.5 s time budget, so the same command can pass or fail depending on machine load. | G |
 | F31 | low | Install, uninstall and reinstall are not exact inverses or transactional. | I: partly fixed in 9324ce4b664b (uninstall takes out only the hooks that run the launcher); install and reinstall are not yet transactional |
-| F41 | low | Self-test gap: the approval word "permissions" and promptSource "suggestion_accepted" have no case. | G |
-| F42 | low | Self-test gap: README item 2's time windows are tested on one side only. | G |
-| F43 | low | Self-test gap: Monitor and MultiEdit have no case on a real input, and most refused claude plugin and config forms are never tried. | G |
 | F46 | low | Self-test gap: denied() accepts any deny, the fail-closed internal-error deny included, so a case can pass for the wrong reason. | G, last |
 
 ## Plans
