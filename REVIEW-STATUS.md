@@ -21,6 +21,7 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 8 adds F13 to F16 and F22 (GitHub reads and network calls). Lane run 50335532150: Linux 1181 passed, 0 failed, 0 skipped; Windows 1147 passed, 12 failed (the installer, render and options checks the installer port fixes), 11 skipped.
 - Batch 9 adds F27, F39 and P2 with the workflow-rule port (X1, W2, W3, X2). Lane run 50340104188: Linux 1134 passed, 0 failed, 2 skipped; Windows 1102 passed, 12 failed (the installer checks), 11 skipped.
 - Batch 10 adds F12 and F18. Lane run 50341707029: Linux 1196 passed, 0 failed, 0 skipped; Windows 1162 passed, 12 failed (the installer checks), 11 skipped. F18 was also proven by a mutant branch: the mutant failed exactly F18's ten cases.
+- Batch 11 merges the installer work (13 commits). Lane run 50341200889: Linux 1156 passed, 0 failed, 1 skipped; Windows 1137 passed, 0 failed, 12 skipped, the first Windows run with no failures. macOS first runs it on the shared branch after this push. Known gap, being fixed: the install gate counts skipped checks as missing, so an install on a system that skips checks by design (Windows, a root user, no /usr/bin/git) is refused.
 
 ## How to check
 
@@ -32,7 +33,7 @@ perl selftest.pl .
 
 Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check that passes there and fails here is a regression. Each commit message says what it fixes and why.
 
-## Fixed on this branch (29 findings, P1 and P2, plus 1 found while fixing, plus 1 from the macOS review)
+## Fixed on this branch (37 findings, P1 and P2, plus 1 found while fixing, plus 1 from the macOS review)
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
@@ -69,6 +70,14 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | P2 | likely, unconfirmed | Rule set 2 depends on undocumented Workflow output shapes and on /private/tmp, and a mismatch fails open. | 8aa434283a74 |
 | F12 | medium | git commands that rewrite the working tree (checkout, reset --hard, stash, merge and others) can replace a tracked .claude/settings.json without the settings rule seeing it. | f54ca7a6793e |
 | F18 | medium | Self-test gap: it cannot tell which rule refuses a hook-disabling `claude --settings` call. | fbce45e402ad |
+| F36 | low | INSTALL.md's backup-name suffixes (-2, -3) do not match what merge-settings.py writes. | 1b505fa400ca |
+| F21 | medium | Self-test gap: the snippet's matcher, timeouts, onFailure and event wiring are never asserted. | 73f83bef5ce3 |
+| F30 | low | Settings files that start with a byte-order mark are not handled. | 4ffe606deea1 |
+| F10 | medium | install.sh and uninstall.sh ignore CLAUDE_CONFIG_DIR. | dd635a9d26c1 |
+| F9 | medium | uninstall.sh --purge deletes the guard folder even when hooks remain in another settings file, which then blocks every gated tool. Needs an uninstaller run to test. | 63bd7902969a |
+| F40 | low | Self-test gap: the installer section uses a stub self-test that always passes, and nothing runs uninstall. | da4c81293e69 |
+| F44 | low | A 1-2 s timing margin can fail a correct guard's install gate on a slow or busy machine. | cf9e388e23d8 |
+| F45 | low | The install gate checks the exit code only, not the expected number of checks. | fcecc14ee851 |
 
 ## Other work on this branch
 
@@ -81,20 +90,19 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - Lane branches run the self-test on Linux and Windows; macOS runs on this branch after each merge.
 - A shared Windows path helper: cg_path_walk turns any Windows spelling of a path (a drive with either slash, /d/x, /cygdrive/d/x, \\?\ and \\.\ forms, UNC) into one Perl can open, with .. stopping at the root; cg_path_root gives the root it starts from. macOS and Linux are unchanged.
 - The workflow rules now work on Linux and Windows as well as macOS: they read the claude process's start time with /bin/ps or a ps on the PATH (X1), tell whether that process still runs and when it started (W2), and find a session's task output where Claude Code writes it on each system, never letting a TaskStop through unseen (W3). The settings rule protects each system's own managed settings folder (X2).
+- The installer works on Windows (W8): it finds the settings file Claude Code reads there, refuses to install without Git Bash (X3), and the hook commands run the perl that install.sh found (X1). The docs say the 0700 and 0600 modes do not hold on Windows (W5). On macOS the hook commands now compare the session's folder with the root in any letter case, as the guard itself does, and on macOS and Linux they ignore doubled slashes.
 
-## Pending in this round (2, plus 4 from the macOS review)
+## Pending in this round (0, plus 4 from the macOS review)
 
 Code fixes, one commit each, each with self-test cases that fail before the fix and pass after it:
 
 | Item | Severity | What is wrong |
 |---|---|---|
-| F21 | medium | Self-test gap: the snippet's matcher, timeouts, onFailure and event wiring are never asserted. |
 
 Doc corrections, in one commit:
 
 | Item | Severity | What is wrong |
 |---|---|---|
-| F36 | low | INSTALL.md's backup-name suffixes (-2, -3) do not match what merge-settings.py writes. |
 | R1 | from the macOS review | F1 follow-up: more ways to name a protected folder. Holds for every case the macOS review listed, but close variants of the same class still pass; the owner ruled to fix the rule for the whole class, and the Mac is doing that rework on lane/mac-r1-r3. |
 | R2 | from the macOS review | F1b follow-up. Holds for every case the macOS review listed, but close variants of the same class still pass; the owner ruled to fix the rule for the whole class, and the Mac is doing that rework on lane/mac-r1-r3. |
 | R3 | from the macOS review | F3 follow-up: what the call walker does at its limits. Holds for every case the macOS review listed, but close variants of the same class still pass; the owner ruled to fix the rule for the whole class, and the Mac is doing that rework on lane/mac-r1-r3. |
@@ -102,33 +110,27 @@ Doc corrections, in one commit:
 From the macOS review of F1 to F6, one commit each:
 - R5: the check counts in INSTALL.md and in this file.
 
-## Covered by the cross-platform port (4)
+## Covered by the cross-platform port (2)
 
 | Item | Severity | What is wrong |
 |---|---|---|
 | F5 | medium | The launcher compares the root as an exact string, so a differently spelled root turns the guard off. |
-| F10 | medium | install.sh and uninstall.sh ignore CLAUDE_CONFIG_DIR. |
 | F24 | low | PowerShell gets only a plain-text settings check, which no doc describes. |
-| F30 | low | Settings files that start with a byte-order mark are not handled. |
 
-## Added to this round on 2026-12-18 (13)
+## Added to this round on 2026-12-18 (9)
 
 These run in parallel lanes, each item with its own test, on GitHub. P1 would change what the README promises, so it is a question for the owner, to be confirmed on a Mac with Claude Code running.
 
 | Item | Severity | What is wrong | Lane |
 |---|---|---|---|
-| F9 | medium | uninstall.sh --purge deletes the guard folder even when hooks remain in another settings file, which then blocks every gated tool. Needs an uninstaller run to test. | I |
 | F23 | low | Some wrapper commands are not looked through, which gives a silent allow with no log entry. | G |
 | F25 | low | Three small mismatches with INSTALL.md: the External calls line check, the known-reader list, and the guard's own dry-run and render commands. | E: docs done (batch 7); code items 1 and 2 next |
 | F28 | low | The command-substitution limit trips at 151, not the stated 300, and its refusal gives the wrong reason. | G |
 | F29 | low | The known-readers pass has a 2.5 s time budget, so the same command can pass or fail depending on machine load. | G |
-| F31 | low | Install, uninstall and reinstall are not exact inverses or transactional. | I |
-| F40 | low | Self-test gap: the installer section uses a stub self-test that always passes, and nothing runs uninstall. | I |
+| F31 | low | Install, uninstall and reinstall are not exact inverses or transactional. | I: partly fixed in 9324ce4b664b (uninstall takes out only the hooks that run the launcher); install and reinstall are not yet transactional |
 | F41 | low | Self-test gap: the approval word "permissions" and promptSource "suggestion_accepted" have no case. | G |
 | F42 | low | Self-test gap: README item 2's time windows are tested on one side only. | G |
 | F43 | low | Self-test gap: Monitor and MultiEdit have no case on a real input, and most refused claude plugin and config forms are never tried. | G |
-| F44 | low | A 1-2 s timing margin can fail a correct guard's install gate on a slow or busy machine. | I |
-| F45 | low | The install gate checks the exit code only, not the expected number of checks. | I |
 | F46 | low | Self-test gap: denied() accepts any deny, the fail-closed internal-error deny included, so a case can pass for the wrong reason. | G, last |
 
 ## Plans
