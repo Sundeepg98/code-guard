@@ -1816,6 +1816,15 @@ eval {{
     check('listed scripts: a run of a listed script is one counted call of its kind, whichever way the command spells it (path, cd, env prefix, bash -c, time, timeout, the perl alarm timeout, sudo, a symlink to it, a command ahead) and with the same key', !@bad, join(' | ', @bad));
     skip_section('listed scripts: a symbolic link to a listed script', cannot('symlinks')) if cannot('symlinks');
     check('listed scripts: a copy of the script is not the script, a listed path that is no file yet counts nothing, and perl running other code is not the timeout idiom', $nitems->('copy') == 0 && $nitems->('later') == 0 && $nitems->('alarmno') == 0, join(' / ', map { $flags->($_) } qw(copy later alarmno)));
+    if ($^O =~ /\A(?:msys|cygwin|MSWin32)\z/ && $B =~ m{\A/([A-Za-z])(/.*)\z}) {   # on windows a command may name a listed script by its drive path where the list has the Git Bash spelling (G7-4: it was silent before W1, which reads D:/x as a whole path)
+      my $wb = uc($1) . ":$2"; (my $bb = $wb) =~ tr{/}{\\};
+      my @gid = qw(gfw gbk gbash); my %G = (gfw => "node $wb/lookup.js www.example.test A", gbk => "node '$bb\\lookup.js' www.example.test A", gbash => "bash $wb/sync.sh a b");
+      my %GR; @GR{@gid} = $xcl->("$xd/gd", map { $G{$_} } @gid);
+      my $gi = sub { my $r = $GR{$_[0]}; return ($r && @{$r->{items}} == 1) ? $r->{items}[0] : undef };
+      my @gbad = map { my ($id, $want, $wkey) = @$_; my $i = $gi->($id); ($i && $i->{kind} eq $want && $i->{key} eq $wkey) ? () : "$id ($G{$id}): " . ($i ? "kind $i->{kind}, key $i->{key}" : ($GR{$id}{err} // scalar(@{$GR{$id}{items} || []}) . ' items')) } ['gfw', 'dns', $key->('base')], ['gbk', 'dns', $key->('base')], ['gbash', 'sync', $key->('bash')];
+      check('listed scripts (G7-4): on windows a listed script named by its drive path is the listed script: node D:/x/lookup.js, node with D:\x\lookup.js in quotes, and bash D:/x/sync.sh are each one call of its kind, with the key of the Git Bash spelling', !@gbad, join(' | ', @gbad));
+    }
+    else { skip_section('listed scripts (G7-4): a listed script named by its drive path', 'a drive path is a Windows spelling') }
     @bad = grep { $nitems->($_) != 0 } qw(help h ver check checkc bashn perlc);
     check('listed scripts: a run that only asks for usage (--help, -h, --version) or only checks the syntax (node --check, node -c, bash -n, perl -c) is not a call', !@bad, join(' ', @bad));
     check('listed scripts: the default class is content (24 hours), state is the short window, write is counted and never hinted and releases the state windows; the output is never saved', $flags->('base') eq 'dns' && $flags->('q1') eq 'nrql,state' && $flags->('write') eq 'db,nodedupe,mutation' && $flags->('direct') eq 'sync,state' && $flags->('bash') eq 'sync,state' && $flags->('sh') eq 'sync,state' && $flags->('source') eq 'sync,state',
