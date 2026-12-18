@@ -41,14 +41,16 @@ sub cg_os {   # 'darwin', 'linux' or 'windows', worked out on every call: msys (
   return 'windows' if $o eq 'msys' || $o eq 'cygwin' || $o eq 'MSWin32';
   return $o eq 'darwin' ? 'darwin' : 'linux';
 }
-sub cg_path_key {   # the form in which two paths are compared: only for comparing, never a path to open or run; undef for no path (undef, '' or a reference), so check it before comparing. Lexical: nothing is looked up and no link is followed, so it comes after real_path, not instead of it. Repeated and trailing separators go (/ and d:/ keep theirs), . and .. resolve (.. stops at the root), and a relative path stays relative ('.' when nothing is left). Case folds on darwin and windows (APFS and NTFS ignore it), never on linux. On windows only, \ separates too, and D:\x, D:/x, d:/x, /d/x (Git Bash), /cygdrive/d/x (Cygwin), \\?\D:\x and \\.\D:\x all give d:/x, D:x (relative to drive D's own folder) gives d:x, and \\server\share\x gives //server/share/x, with .. kept below the share; a name's ::$DATA (its default data stream, which is the file itself) goes (GA-3). On darwin and linux \ is part of a name and D: is a name like any other. Self-contained (no options, no other helper), so the launcher can carry a copy
+sub cg_path_key {   # the form in which two paths are compared: only for comparing, never a path to open or run; undef for no path (undef, '' or a reference), so check it before comparing. Lexical: nothing is looked up and no link is followed, so it comes after real_path, not instead of it. Repeated and trailing separators go (/ and d:/ keep theirs), . and .. resolve (.. stops at the root), and a relative path stays relative ('.' when nothing is left). Case folds on darwin and windows (APFS and NTFS ignore it), never on linux. On windows only, \ separates too, and D:\x, D:/x, d:/x, /d/x (Git Bash), /cygdrive/d/x (Cygwin), \\?\D:\x and \\.\D:\x all give d:/x, D:x (relative to drive D's own folder) gives d:x, and \\server\share\x gives //server/share/x, with .. kept below the share; a name's ::$DATA (its default data stream, which is the file itself) goes (GA-3); \x, rooted on the current drive, which no lexical key knows, gives \x, apart from /x and from every drive (GA-1). On darwin and linux \ is part of a name and D: is a name like any other. Self-contained (no options, no other helper), so the launcher can carry a copy
   my $p = shift; return undef unless defined $p && !ref $p && length $p;
-  my $os = cg_os(); my ($pre, $unc, $root) = ('', 0, 0);   # $pre: the drive (d:); $unc: the path starts at \\server\share
+  my $os = cg_os(); my ($pre, $unc, $root, $cur) = ('', 0, 0, 0);   # $pre: the drive (d:); $unc: the path starts at \\server\share; $cur: at \x, the root of the current drive
   if ($os eq 'windows') {
+    $cur = 1 if $p =~ m{\A\\(?![\\/])};   # one \ and a name: the root of the current drive (GA-1)
     $p =~ tr{\\}{/};
     $p =~ s{\A//[?.]/unc/}{//}i or $p =~ s{\A//[?.]/(?=[A-Za-z]:)}{};   # \\?\ and \\.\ before a drive or UNC\ name the same file
     $p =~ s{::\$data(?=/|\z)}{}gi;   # NAME::$DATA, the default data stream, is the file NAME (GA-3)
-    if ($p =~ s{\A([A-Za-z]):}{}) { $pre = "$1:" }
+    if ($cur) { $root = 1 }
+    elsif ($p =~ s{\A([A-Za-z]):}{}) { $pre = "$1:" }
     elsif ($p =~ s{\A/(?:cygdrive/)?([A-Za-z])(?=/|\z)}{}) { $pre = "$1:"; $root = 1 }
     elsif ($p =~ m{\A//[^/]}) { $unc = 1 }
   }
@@ -60,17 +62,19 @@ sub cg_path_key {   # the form in which two paths are compared: only for compari
     push @n, $c;
   }
   my $k = join('/', @n);
-  $k = $unc ? "//$k" : $root ? "$pre/$k" : length($pre . $k) ? $pre . $k : '.';
+  $k = $cur ? "\\$k" : $unc ? "//$k" : $root ? "$pre/$k" : length($pre . $k) ? $pre . $k : '.';
   return $os eq 'linux' ? $k : fc($k);
 }
-sub cg_path_walk {   # the path spelled so that the guard can open it and walk it on a system (the second argument, one of cg_os()'s answers, else cg_os()). Only windows changes it: \ separates, \\?\ and \\.\ go, so does a name's ::$DATA (the file itself, GA-3), a drive (D:\x, d:/x, /d/x of Git Bash, /cygdrive/d/x) becomes D:/x and \\server\share\x //server/share/x, repeated separators go and so does a .. right after the root (the root is its own parent), and the perls of Git Bash, Cygwin and Windows all open the result; on darwin and linux it is the path itself. Lexical: nothing is looked up, and the other . and .. stay for the walk, which applies each one after any link before it. D:x stays relative to the drive's own folder, a Git Bash path such as /usr/bin stays as it is, and undef is for undef or a reference. Self-contained but for cg_os. cg_path_root gives the root the result starts with
+sub cg_path_walk {   # the path spelled so that the guard can open it and walk it on a system (the second argument, one of cg_os()'s answers, else cg_os()). Only windows changes it: \ separates, \\?\ and \\.\ go, so does a name's ::$DATA (the file itself, GA-3), a drive (D:\x, d:/x, /d/x of Git Bash, /cygdrive/d/x) becomes D:/x and \\server\share\x //server/share/x, \x (the root of the current drive, which only the cwd tells: abspath takes it there) stays \x (GA-1), repeated separators go and so does a .. right after the root (the root is its own parent), and the perls of Git Bash, Cygwin and Windows all open the result; on darwin and linux it is the path itself. Lexical: nothing is looked up, and the other . and .. stay for the walk, which applies each one after any link before it. D:x stays relative to the drive's own folder, a Git Bash path such as /usr/bin stays as it is, and undef is for undef or a reference. Self-contained but for cg_os. cg_path_root gives the root the result starts with
   my ($p, $os) = @_; return undef unless defined $p && !ref $p;
   return $p unless length $p && ($os // cg_os()) eq 'windows';
+  my $cur = $p =~ m{\A\\(?![\\/])} ? 1 : 0;   # one \ and a name: the root of the current drive (GA-1)
   $p =~ tr{\\}{/};
   $p =~ s{\A//[?.]/unc/}{//}i or $p =~ s{\A//[?.]/(?=[A-Za-z]:)}{};   # \\?\ and \\.\ before a drive or UNC\ name the same file, as in cg_path_key
   $p =~ s{::\$data(?=/|\z)}{}gi;   # NAME::$DATA is the file NAME, as in cg_path_key (GA-3)
   my $r = '';
-  if ($p =~ s{\A([A-Za-z]):}{}) {
+  if ($cur) { $p =~ s{\A/+}{}; $r = '\\' }
+  elsif ($p =~ s{\A([A-Za-z]):}{}) {
     my $d = uc($1) . ':';
     if ($p =~ s{\A/+}{}) { $r = "$d/" } else { $p =~ s{/{2,}}{/}g; return "$d$p" }   # D:x: relative to the drive's own folder
   }
@@ -81,7 +85,7 @@ sub cg_path_walk {   # the path spelled so that the guard can open it and walk i
   if (length $r) { 1 while $p =~ s{\A\.\.(?:/|\z)}{} }
   return $r . $p;
 }
-sub cg_path_root {   # the root that cg_path_walk's answer for the same path and system starts with, which a walk never climbs above: / on darwin and linux; on windows D:/ (a drive), //server/share/ (UNC) or / (a Git Bash or Cygwin path such as /usr/bin); '' for a relative path (D:x included); undef for undef or a reference
+sub cg_path_root {   # the root that cg_path_walk's answer for the same path and system starts with, which a walk never climbs above: / on darwin and linux; on windows D:/ (a drive), //server/share/ (UNC) or / (a Git Bash or Cygwin path such as /usr/bin); '' for a relative path (D:x included, and \x, whose drive only the cwd tells: GA-1); undef for undef or a reference
   my ($p, $os) = @_; $os //= cg_os(); my $w = cg_path_walk($p, $os); return undef unless defined $w;
   return $w =~ m{\A/} ? '/' : '' unless $os eq 'windows';
   return $w =~ m{\A([A-Za-z]:/|//[^/]+/(?:[^/]+/)?|/)} ? $1 : '';
@@ -1645,7 +1649,7 @@ sub gi_dirs {   # the projects folders, folded: ~/.claude/projects, $CLAUDE_CONF
   return @{$PT{gi}} if $PT{gi} && ($PT{gikey} // '') eq $key;
   my @p;
   push @p, "$ENV{HOME}/.claude/projects" if length($ENV{HOME} // '');
-  push @p, "$ENV{CLAUDE_CONFIG_DIR}/projects" if length(cg_path_root($ENV{CLAUDE_CONFIG_DIR} // '') // '');
+  push @p, "$ENV{CLAUDE_CONFIG_DIR}/projects" if length(cg_path_root($ENV{CLAUDE_CONFIG_DIR} // '') // '') || (cg_os() eq 'windows' && ($ENV{CLAUDE_CONFIG_DIR} // '') =~ m{\A\\(?![\\/])});   # \x on windows too, which real_path below takes to the root of the system drive, as pt_init does (GA-1)
   my $tw = cg_path_walk($tp) // ''; push @p, "$1/projects" if length(cg_path_root($tw) // '') && $tw =~ m{^(.+)/projects/[^/]+/(?:[^/]+\.jsonl|[^/]+/subagents/(?:workflows/[^/]+/)?[^/]+)\z};
   my @all = uniq(grep { length && $_ ne '/' } map { my $x = pt_key($_) // ''; $x =~ s{/+\z}{}; $x } map { ($_, real_path($_, '/') // ()) } @p);
   $PT{gikey} = $key; $PT{gi} = \@all; return @all;
@@ -2781,7 +2785,7 @@ sub cfg_names_word {   # [why, what] when one word of a command names a protecte
   cfg_tick();
   my $xt = $x =~ /[\$\x60]/ ? cfg_unres($x) : $x;   # blanks inside a command substitution do not make the word a sentence
   my $xw = cg_path_walk($xt) // $xt;   # on windows D:\x y, \\server\share\x y and ..\x y are paths as well (W1)
-  if (!$force && $xt =~ /\s/ && $xw !~ m{^(?:~|\x01|\.\.?/)} && !length(cg_path_root($xw) // '')) {   # a sentence or a program text, not a path: cfg_text_names looks inside it; a relative path with a few blanks in a folder name is still a path
+  if (!$force && $xt =~ /\s/ && $xw !~ m{^(?:~|\x01|\.\.?/|\\)} && !length(cg_path_root($xw) // '')) {   # a sentence or a program text, not a path (\x on windows is one: GA-1): cfg_text_names looks inside it; a relative path with a few blanks in a folder name is still a path
     return ((cg_path_walk($x) // $x) =~ m{^([^/]*)/} && ($1 =~ tr/ //) <= 2 && length($x) < 400 && $x !~ /['"\x60;|&<>(),=]/) ? cfg_one($x, $cw, $lit) : undef;
   }
   my @cand = ($x);
@@ -3636,11 +3640,16 @@ sub loop_unbind {   # at the loop's end: a for loop's variable keeps its last va
     if ($r->{kw} eq 'for' && $v) { $ctx->{vars}{$n} = $v->[-1] } else { delete $ctx->{vars}{$n} }
   }
 }
-sub abspath {   # the path from the folder $cwd when it is relative. On darwin and linux both are taken as given. On windows a path or a $cwd in Git Bash or Cygwin spelling (one leading /, no \: /d/x, /cygdrive/d/x, /usr/x) is kept as given, as before W1, so that a message quotes it as the command or the session gave it; any other spelling comes as cg_path_walk gives it (D:\x, D:/x and \\server\share\x are absolute), and D:x (relative to the drive's own folder) is taken from $cwd when $cwd is on that drive, else from the drive's root. To walk or cut the answer at its root, spell it with cg_path_walk first; to compare it, key it with cg_path_key (W1)
+sub abspath {   # the path from the folder $cwd when it is relative. On darwin and linux both are taken as given. On windows a path or a $cwd in Git Bash or Cygwin spelling (one leading /, no \: /d/x, /cygdrive/d/x, /usr/x) is kept as given, as before W1, so that a message quotes it as the command or the session gave it; any other spelling comes as cg_path_walk gives it (D:\x, D:/x and \\server\share\x are absolute), and D:x (relative to the drive's own folder) is taken from $cwd when $cwd is on that drive, else from the drive's root; \x is at the root of $cwd's drive (GA-1). To walk or cut the answer at its root, spell it with cg_path_walk first; to compare it, key it with cg_path_key (W1)
   my ($p, $cwd) = @_; my $os = cg_os(); my $sp = sub { my $x = shift; return (defined $x && $x =~ m{\A/(?!/)} && $x !~ /\\/) ? $x : cg_path_walk($x, $os) // $x };
   $p = $sp->($p); my $r = cg_path_root($p, $os); return $p if defined $r && length $r;
   $cwd = defined $cwd ? $sp->($cwd) : '.';
   if ($os eq 'windows' && $p =~ s{\A([A-Za-z]):}{}) { my $d = uc($1) . ':'; my $wc = cg_path_walk($cwd, $os) // $cwd; return ($wc =~ m{\A\Q$d\E/}i ? $wc =~ s{/+\z}{}r : $d) . "/$p" }
+  if ($os eq 'windows' && $p =~ s{\A\\}{}) {   # \x: the root of the cwd's drive or share; a cwd with none (a Git Bash /usr/x) leaves the system drive (GA-1)
+    my $wc = cg_path_walk($cwd, $os) // $cwd; my ($d) = $wc =~ m{\A([A-Za-z]:|//[^/]+/[^/]+)(?=/|\z)};
+    unless (defined $d) { my $sd = $ENV{SYSTEMDRIVE} // ''; $d = $sd =~ m{\A([A-Za-z]):[\\/]?\z} ? uc($1) . ':' : 'C:' }
+    return "$d/$p";
+  }
   return "$cwd/$p";
 }
 sub basename1 { my $p = shift // ''; $p =~ s{/+$}{}; $p =~ s{^.*/}{}; return $p }

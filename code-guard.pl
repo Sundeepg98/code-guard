@@ -25,14 +25,16 @@ sub cg_os {   # 'darwin', 'linux' or 'windows', worked out on every call: msys (
   return 'windows' if $o eq 'msys' || $o eq 'cygwin' || $o eq 'MSWin32';
   return $o eq 'darwin' ? 'darwin' : 'linux';
 }
-sub cg_path_key {   # the form in which two paths are compared: only for comparing, never a path to open or run; undef for no path (undef, '' or a reference), so check it before comparing. Lexical: nothing is looked up and no link is followed, so it comes after real_path, not instead of it. Repeated and trailing separators go (/ and d:/ keep theirs), . and .. resolve (.. stops at the root), and a relative path stays relative ('.' when nothing is left). Case folds on darwin and windows (APFS and NTFS ignore it), never on linux. On windows only, \ separates too, and D:\x, D:/x, d:/x, /d/x (Git Bash), /cygdrive/d/x (Cygwin), \\?\D:\x and \\.\D:\x all give d:/x, D:x (relative to drive D's own folder) gives d:x, and \\server\share\x gives //server/share/x, with .. kept below the share; a name's ::$DATA (its default data stream, which is the file itself) goes (GA-3). On darwin and linux \ is part of a name and D: is a name like any other. Self-contained (no options, no other helper), so the launcher can carry a copy
+sub cg_path_key {   # the form in which two paths are compared: only for comparing, never a path to open or run; undef for no path (undef, '' or a reference), so check it before comparing. Lexical: nothing is looked up and no link is followed, so it comes after real_path, not instead of it. Repeated and trailing separators go (/ and d:/ keep theirs), . and .. resolve (.. stops at the root), and a relative path stays relative ('.' when nothing is left). Case folds on darwin and windows (APFS and NTFS ignore it), never on linux. On windows only, \ separates too, and D:\x, D:/x, d:/x, /d/x (Git Bash), /cygdrive/d/x (Cygwin), \\?\D:\x and \\.\D:\x all give d:/x, D:x (relative to drive D's own folder) gives d:x, and \\server\share\x gives //server/share/x, with .. kept below the share; a name's ::$DATA (its default data stream, which is the file itself) goes (GA-3); \x, rooted on the current drive, which no lexical key knows, gives \x, apart from /x and from every drive (GA-1). On darwin and linux \ is part of a name and D: is a name like any other. Self-contained (no options, no other helper), so the launcher can carry a copy
   my $p = shift; return undef unless defined $p && !ref $p && length $p;
-  my $os = cg_os(); my ($pre, $unc, $root) = ('', 0, 0);   # $pre: the drive (d:); $unc: the path starts at \\server\share
+  my $os = cg_os(); my ($pre, $unc, $root, $cur) = ('', 0, 0, 0);   # $pre: the drive (d:); $unc: the path starts at \\server\share; $cur: at \x, the root of the current drive
   if ($os eq 'windows') {
+    $cur = 1 if $p =~ m{\A\\(?![\\/])};   # one \ and a name: the root of the current drive (GA-1)
     $p =~ tr{\\}{/};
     $p =~ s{\A//[?.]/unc/}{//}i or $p =~ s{\A//[?.]/(?=[A-Za-z]:)}{};   # \\?\ and \\.\ before a drive or UNC\ name the same file
     $p =~ s{::\$data(?=/|\z)}{}gi;   # NAME::$DATA, the default data stream, is the file NAME (GA-3)
-    if ($p =~ s{\A([A-Za-z]):}{}) { $pre = "$1:" }
+    if ($cur) { $root = 1 }
+    elsif ($p =~ s{\A([A-Za-z]):}{}) { $pre = "$1:" }
     elsif ($p =~ s{\A/(?:cygdrive/)?([A-Za-z])(?=/|\z)}{}) { $pre = "$1:"; $root = 1 }
     elsif ($p =~ m{\A//[^/]}) { $unc = 1 }
   }
@@ -44,7 +46,7 @@ sub cg_path_key {   # the form in which two paths are compared: only for compari
     push @n, $c;
   }
   my $k = join('/', @n);
-  $k = $unc ? "//$k" : $root ? "$pre/$k" : length($pre . $k) ? $pre . $k : '.';
+  $k = $cur ? "\\$k" : $unc ? "//$k" : $root ? "$pre/$k" : length($pre . $k) ? $pre . $k : '.';
   return $os eq 'linux' ? $k : fc($k);
 }
 sub under {   # 1 when the path is the root or under it, compared by cg_path_key as the main file compares paths (case folds on macOS and Windows, and on Windows D:\x, D:/x and /d/x are one path), with macOS's /System/Volumes/Data firmlink taken off; a path that only starts with the root's name, or leaves it by .., is not under it (F5). On windows a short (8.3) name on either side, which is not looked up, may stand for the name on the other, so a path that may be under the root counts as under it and the guard runs (GA-3)

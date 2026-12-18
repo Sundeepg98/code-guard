@@ -821,6 +821,7 @@ EOD
     ['\\\\server\\share\\..\\..\\x', '\\\\server\\share\\..\\..\\x', '\\\\server\\share\\..\\..\\x', '//server/share/x'],
     ['\\\\?\\UNC\\Server\\Share\\x', '\\\\?\\unc\\server\\share\\x', '\\\\?\\UNC\\Server\\Share\\x', '//server/share/x'],
     ['//server/share/x', '/server/share/x', '/server/share/x', '//server/share/x'],
+    ['\\Code\\x', '\\code\\x', '\\Code\\x', '\\code/x'], ['\\x\\..\\..\\y', '\\x\\..\\..\\y', '\\x\\..\\..\\y', '\\y'], ['\\', '\\', '\\', '\\'],
   );
   my $qf = "$t/os-key-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode({os => [sort keys %fam], paths => [map { $_->[0] } @rows]}); close $qh;
   my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
@@ -832,7 +833,7 @@ EOD
   my %what = (
     darwin => 'case folds (APFS); \\ is part of a name and D: is no drive; a leading // is one /; repeated and trailing separators go; . and .. resolve lexically, never above the root; undef for no path',
     linux => 'case is kept (a name that differs in case is another file); \\ is part of a name and D: is no drive; a leading // is one /; repeated and trailing separators go; . and .. resolve lexically, never above the root; undef for no path',
-    windows => 'D:\\x, D:/x, d:/x, /d/x (Git Bash), /cygdrive/d/x, \\\\?\\D:\\x and \\\\.\\D:\\x give one key, d:/x; case folds; \\\\server\\share\\x gives //server/share/x and .. stays below the share; D:x stays relative to the drive; a Git Bash path such as /usr/bin/perl is no drive; undef for no path',
+    windows => 'D:\\x, D:/x, d:/x, /d/x (Git Bash), /cygdrive/d/x, \\\\?\\D:\\x and \\\\.\\D:\\x give one key, d:/x; case folds; \\\\server\\share\\x gives //server/share/x and .. stays below the share; D:x stays relative to the drive; a Git Bash path such as /usr/bin/perl is no drive; \\x, at the root of the current drive, gives \\x, apart from /x and from every drive (GA-1); undef for no path',
   );
   for my $o (qw(darwin linux freebsd msys cygwin MSWin32)) {
     my $f = $fam{$o}; my @bad = $nores ? ($nores) : ();
@@ -870,7 +871,7 @@ EOD
     ['D:\\Code\\\\x\\', 'D:/Code/x/', 'D:/'], ['D:\\Code\\.\\y\\..\\x', 'D:/Code/./y/../x', 'D:/'], ['C:\\..\\..\\x', 'C:/x', 'C:/'], ['C:/ab/../..', 'C:/ab/../..', 'C:/'],
     ['C:\\', 'C:/', 'C:/'], ['/c', 'C:/', 'C:/'], ['/C/', 'C:/', 'C:/'], ['\\\\?\\C:', 'C:', ''],
     ['C:', 'C:', ''], ['C:x\\..\\y', 'C:x/../y', ''], ['x\\y', 'x/y', ''], ['..\\x', '../x', ''],
-    ['/ab\\cd/ef', '/ab/cd/ef', '/'], ['\\Users\\x', '/Users/x', '/'], ['///ab', '/ab', '/'], ['/..', '/', '/'],
+    ['/ab\\cd/ef', '/ab/cd/ef', '/'], ['\\Users\\x', '\\Users/x', ''], ['\\x\\..\\..\\y', '\\x/../../y', ''], ['\\..\\x', '\\x', ''], ['\\', '\\', ''], ['///ab', '/ab', '/'], ['/..', '/', '/'],
     ['\\\\Server\\Share\\Dir\\', '//Server/Share/Dir/', '//Server/Share/'], ['\\\\server\\share', '//server/share/', '//server/share/'],
     ['\\\\server\\share\\..\\..\\x', '//server/share/x', '//server/share/'], ['\\\\?\\UNC\\Server\\Share\\x', '//Server/Share/x', '//Server/Share/'], ['//server/share/x', '//server/share/x', '//server/share/'],
   );
@@ -894,7 +895,7 @@ EOD
     return @b;
   };
   my @bad = $cmp->($nores ? undef : $res->{given}{windows}, $want{windows}, 'on windows');
-  check('path walk, the system given as windows: D:\\x, d:/x, /d/x (Git Bash), /cygdrive/d/x, \\\\?\\D:\\x and \\\\.\\D:\\x walk to D:/x with the root D:/, \\\\server\\share\\x and \\\\?\\UNC\\server\\share\\x to //server/share/x with the root //server/share/; \\ separates, repeated separators go, a .. right after the root goes and other . and .. stay; D:x stays relative to the drive; /x and /usr/bin/perl keep the root /; undef for undef or a reference', !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
+  check('path walk, the system given as windows: D:\\x, d:/x, /d/x (Git Bash), /cygdrive/d/x, \\\\?\\D:\\x and \\\\.\\D:\\x walk to D:/x with the root D:/, \\\\server\\share\\x and \\\\?\\UNC\\server\\share\\x to //server/share/x with the root //server/share/; \\ separates, repeated separators go, a .. right after the root goes and other . and .. stay; D:x stays relative to the drive; \\x (the root of the current drive, which only the cwd tells) stays \\x with no root (GA-1); /x and /usr/bin/perl keep the root /; undef for undef or a reference', !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
   @bad = map { $cmp->($nores ? undef : $res->{given}{$_}, $want{$_}, "on $_") } qw(darwin linux);
   check('path walk, the system given as darwin and as linux: every path walks to itself (\\ is part of a name, D: is no drive, nothing resolves) and its root is / when it starts with /, else none; undef for undef or a reference', !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
   @bad = map { $cmp->($nores ? undef : $res->{asked}{$_}, $want{$fam{$_}}, "with no system given and $_ forced") } sort keys %fam;
@@ -1140,6 +1141,21 @@ EOD
     ['h17', 'Write', {file_path => 'C:\\Users\\Test User\\.claude\\settings.json', content => '{}'}, 'deny', $us],
   ));
   check('paths on windows (GA-3): short (8.3) names are not looked up, so a name that may be one counts as any name in its place (fail closed): the user settings file through TESTUS~1, CLAUDE~1 or SETTIN~1.JSO (one or all of them, by a Write or a redirect), the guard folder as CODE-G~1, a project settings file under the root D:\\Code as D:\\CODE~1, the .claude folder removed as TESTUS~1\\.claude, a session transcript as SESSIO~1.JSO, the managed folder as C:\\PROGRA~1\\CLAUDE~1, a wildcard path and a path after a variable that is not set with CLAUDE~1 or CODE-G~1 in it are denied, and so is the long name when HOME is given as C:\\Users\\TESTUS~1; a notes file in TESTUS~1\\Documents, in the home folder through PROJEC~1, in C:\\Tools\\ClaudeCode (the short spelling C:\\PROGRA~1 of the managed folder does not make every folder under C: one) and after a variable that is not set is allowed', !@bad, join(', ', @bad));
+  # ---- \x on Windows (GA-1): one \ and a name is the root of the current drive, the cwd's, not a Git Bash path (/x, which names drive X when x is one letter) ----
+  @bad = ($judge->('msys', \%win, \%wopt, {%gb, cwd => 'C:\\Work'},
+    ['i1', 'Write', {file_path => '\\Users\\Test User\\.claude\\settings.json', content => '{}'}, 'deny', $us],
+    ['i2', 'Bash', {command => q{python3 x.py '\\Users\\Test User\\.claude\\settings.local.json'}}, 'deny', $us],
+  ), $judge->('msys', \%win, \%wopt, \%gb,
+    ['i3', 'Write', {file_path => '\\Code\\proj\\.claude\\settings.json', content => '{}'}, 'deny', $ps],
+    ['i4', 'Write', {file_path => '\\Users\\Test User\\.claude\\settings.json', content => '{}'}, 'allow'],
+    ['i5', 'Write', {file_path => '\\c\\Users\\Test User\\.claude\\settings.json', content => '{}'}, 'allow'],
+  ), $judge->('msys', {%win, SYSTEMDRIVE => 'C:'}, \%wopt, {%gb, cwd => '/usr/share'},
+    ['i6', 'Write', {file_path => '\\Users\\Test User\\.claude\\settings.json', content => '{}'}, 'deny', $us],
+  ), $judge->('msys', {%win, SYSTEMDRIVE => 'C:', CLAUDE_CONFIG_DIR => '\\Users\\Test User\\cfg'}, \%wopt, \%gb,
+    ['i7', 'Write', {file_path => 'C:\\Users\\Test User\\cfg\\settings.json', content => '{}'}, 'deny', qr/a settings file in your Claude config folder/],
+    ['i8', 'Write', {file_path => 'C:\\Users\\Test User\\cfg\\projects\\D--Code-proj\\0123.jsonl', content => '{}'}, 'deny', qr/a session transcript that code-guard reads/],
+  ));
+  check('paths on windows (GA-1): \\x is at the root of the cwd\'s drive: with the cwd C:\\Work, a Write of \\Users\\Test User\\.claude\\settings.json and a program given \\Users\\...\\settings.local.json are denied as the user settings file; with the cwd D:\\Code\\proj, \\Code\\proj\\.claude\\settings.json is denied as a project settings file under the root, while \\Users\\Test User\\... (on D:) and \\c\\Users\\Test User\\... (the folder c on D:, not drive C) are allowed; with the Git Bash cwd /usr/share, which has no drive, \\x is on the system drive (C:); and CLAUDE_CONFIG_DIR given as \\Users\\Test User\\cfg is that folder on the system drive, so a Write of its settings.json or of a transcript in its projects folder is denied', !@bad, join(', ', @bad));
 }}; part_end();
 # ---- Rule 1 for commits, history, blobs, trees, comparisons, branch heads and file content: the answers a clone holds are not fetched from GitHub ----
 # The fixture clone is made here with git alone (no network): refs under refs/remotes/origin are set the way a fetch leaves them. Each row runs in a
