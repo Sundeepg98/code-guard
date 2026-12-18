@@ -133,7 +133,7 @@ why (see "If the guard breaks").
   message and a workflow agent's result are never blocked: Claude's own report lists their calls.
 - **Repeats and calls in flight.** The first time a call repeats inside its window (24 hours for a content
   call; 10 minutes, or until a push or PR change, for a state call), it is denied with where the earlier
-  result is and when it ran. The same call sent again while its first run is still going (up to 5 minutes)
+  result is (or why it was not saved) and when it ran. The same call sent again while its first run is still going (up to 5 minutes)
   is denied once as well, with a request to wait for the first one. Both messages end: "This is a hint,
   shown once for this call in this session, so running the same call again sends it." The two cases share
   one marker per call, so a call gets one hint per session, whichever comes first. After that the same call
@@ -495,7 +495,7 @@ session id.
 | sessions/SID/ledger.jsonl | One line per external call: number, time, agent type and id, tool, a masked summary (cut to 1,000 characters after masking), and its outcome | with the session folder, once nothing in the folder has been written for 7 days (each message rewrites its prompt.json) |
 | sessions/SID/keys/* | One file per call key: time, ledger number, status (pending, background, done or failed), tool use id, masked summary, agent, whether it is a state call, and for a call that moved to the background its task id, output file, when it moved and what ended it | same |
 | sessions/SID/bg/TASK.json | A call that moved to the background, found by its task id: ledger number, tool use id, output file, its keys and when it moved | when the call ends, else with the session folder |
-| sessions/SID/out/N.txt | The output of call N, kept only for GitHub calls (gh, git, github.com and raw.githubusercontent.com URLs), masked and then cut to max-out-kb | 7 days after it was written |
+| sessions/SID/out/N.txt | The output of call N, kept only for GitHub calls (gh, git, github.com and raw.githubusercontent.com URLs), masked and then cut to max-out-kb; not kept for a call whose words, repo names aside, name a token, password, secret, cookie or credential (its repeat hint says so) | 7 days after it was written |
 | sessions/SID/prompt.json | Only whether your latest message asks to stop a workflow and whether it mentions settings, hooks, permissions or code-guard (also written code guard or codeguard) or is a plain go-ahead after the approval line (two yes/no flags, and which of the two ways), whether it was a plain go-ahead after the stop line (a third flag), its time, and that stop sentence (masked) | with the session folder |
 | sessions/SID/prompt-verdict.json | Whether the latest prompt record is yours: human, other (only scheduled prompts at its time) or unknown (other and unknown approve nothing), with the record's time. Written once, at the first call after it can be judged; when it voids a message with flags, the log gets a verdict row | removed by your next message, else with the session folder |
 | sessions/SID/stop-checked.json | How far into the ledger the last report check got | same |

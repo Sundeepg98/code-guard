@@ -265,7 +265,7 @@ sub classify_call {
   } elsif ($tool eq 'WebFetch') {
     my $u = $ti->{url} // '';
     push @{$r->{items}}, {kind => 'web-fetch', key => 'webfetch ' . norm_url($u) . ' | ' . sha1_hex($ti->{prompt} // ''),
-      summary => clip("WebFetch $u", 300), local_deny => github_local_deny($u), save => github_url($u), state => url_state($u)};
+      summary => clip("WebFetch $u", 300), local_deny => github_local_deny($u), save => github_url($u), state => url_state($u), secret => may_print_secret($u)};
   } elsif ($tool eq 'WebSearch') {
     (my $q = lc($ti->{query} // '')) =~ s/\s+/ /g;
     push @{$r->{items}}, {kind => 'web-search', key => "websearch $q | " . canon($ti->{allowed_domains}) . canon($ti->{blocked_domains}),
@@ -398,7 +398,7 @@ sub decide_external_state {
     my $pd = "$O{state}/pending"; mkp($pd);
     my $save = (@items && !grep { !$_->{save} } @items) ? 1 : 0;   # outputs are kept for GitHub calls only: gh, git, github.com URLs
     my $mut = (grep { $_->{mutation} } @items) ? 1 : 0;              # a push or PR change: state calls may run again after it
-    write_json("$pd/" . safe($in->{tool_use_id} // "n$n"), {sid => sid(), n => $n, keys => [map { sha1_hex($_->{key}) } grep { !$_->{nodedupe} } @items], summary => $summary, ts => $t, save => $save, reset => $mut});
+    write_json("$pd/" . safe($in->{tool_use_id} // "n$n"), {sid => sid(), n => $n, keys => [map { sha1_hex($_->{key}) } grep { !$_->{nodedupe} } @items], summary => $summary, ts => $t, save => $save, reset => $mut, secret => ((grep { $_->{secret} } @items) ? 1 : 0)});
     my $why = (@items ? 'external' : 'possible') . " #$n" . (defined $refresh ? ' refresh' : '') . (@given ? ' repeat-given' : '') . (@given_infl ? ' in-flight-given' : '');
     return {why => $why} unless @items;   # a heuristic note goes into the ledger and nowhere else: the model is not asked to list it, and no report check counts it as a call
     my $isum = clip(join(' ; ', map { $_->{summary} } @items), 1000) . $gs;
@@ -423,6 +423,7 @@ sub repeat_msg {   # the closing hint sentence is added by the caller, once, aft
     my $out = ($tf && -e $tf) ? "it ran in the background as task $cl->{task}, and its output is in $tf (" . (-s $tf) . ' bytes; open it with the Read tool)'
       : $cl->{task} ? "it ran in the background as task $cl->{task}" . ($tf ? ", and its output file $tf is gone" : '') . '; use what that task reported when it ended'
       : ($cl->{out} && -e $cl->{out}) ? "its output is saved at $cl->{out} (" . (-s $cl->{out}) . ' bytes; open it with the Read tool)'
+      : ($cl->{nosave} // '') eq 'secret' ? 'code-guard does not save the output of a call that may print a secret (its words name a token, password, secret, cookie or credential), so this one was not saved; use the result that call returned'
       : $cl->{nosave} ? 'code-guard saves outputs of GitHub calls only, so this one was not saved; use the result that call returned'
       : (($O{max_out_kb} // 0) > 0 ? 'it printed no output, so there is nothing more to read' : 'its output was not saved (max_out_kb is 0)');
     my $who = ($cl->{agent} // '?') . ($cl->{agent_id} ? " (agent $cl->{agent_id})" : '');
@@ -521,6 +522,14 @@ sub post_fast {
   workflow_post($IN) if $is_wf && ($IN->{tool_name} // '') eq 'Workflow';
   ledger_post($IN, $pf) if $has;
 }
+sub may_print_secret {   # 1 when a call's words name a token, password, secret, cookie or credential as a whole word, the repo slots of GitHub URLs and API paths left out (a repo named secrets-manager or tokenizer is not one)
+  for my $x (@_) {
+    my $y = $x // '';
+    $y =~ s{(?:\bapi\.github\.com/repos/|github\.com[/:]|githubusercontent\.com/|(?:^|/)repos/)[\w.-]+/[\w.-]+}{/}gi;
+    return 1 if $y =~ /(?<![A-Za-z0-9])(?:tokens?|passwords?|passwd|secrets?|cookies?|credentials?)(?![A-Za-z0-9])/i;
+  }
+  return 0;
+}
 sub ledger_post {
   my ($in, $pf) = @_;
   my $p = read_json($pf) or return; unlink $pf;
@@ -536,12 +545,13 @@ sub ledger_post {
   my $bgout = $bg ? bg_out_path($in, $resp, $bg) : undef;
   my ($out, $nosave);
   if (length $text && ($O{max_out_kb} // 0) > 0) {
+    my $secretish = exists $p->{secret} ? $p->{secret} : (($p->{summary} // '') =~ /\b(?:auth\s+token|token|password|secret|cookie|credential)/i);   # a pending file written before the secret flag: the old test of its summary
     if (!$p->{save}) { $nosave = 1 }
+    elsif ($secretish) { $nosave = 'secret' }   # the call may print a secret: nothing is written, and a repeat hint says why
     else {
       mkp("$d/out"); $out = "$d/out/$p->{n}.txt"; my $cap = $O{max_out_kb} * 1024;
-      my $secretish = ($p->{summary} // '') =~ /\b(?:auth\s+token|token|password|secret|cookie|credential)/i;
       open my $fh, '>:utf8', $out or die "out $out: $!\n"; chmod 0600, $out;
-      print $fh ($secretish ? "[output not saved: the call may print a secret]\n" : substr(redact_output(substr($text, 0, $cap + 4096)), 0, $cap));   # redact, then truncate
+      print $fh substr(redact_output(substr($text, 0, $cap + 4096)), 0, $cap);   # redact, then truncate
       close $fh;
     }
   }
@@ -551,7 +561,7 @@ sub ledger_post {
       next unless ($cl->{tool_use_id} // '') eq ($in->{tool_use_id} // '');
       if ($bg) { $cl->{status} = 'background'; $cl->{task} = $bg; $cl->{task_out} = $bgout; $cl->{moved} = now() }   # ts stays its start: it is still in flight
       else { $cl->{status} = $failed ? 'failed' : 'done'; $cl->{ts} = now() }
-      $cl->{out} = $out if $out; $cl->{nosave} = 1 if $nosave;
+      $cl->{out} = $out if $out; $cl->{nosave} = $nosave if $nosave;
       write_json($cp, $cl);
     }
     if ($bg) { mkp("$d/bg"); write_json("$d/bg/" . safe($bg) . '.json', {n => $p->{n}, tu => $in->{tool_use_id}, task => $bg, out => $bgout, keys => $p->{keys}, reset => ($p->{reset} ? 1 : 0), moved => now()}) }   # found again by its task id (the notification, a TaskStop)
@@ -3184,7 +3194,7 @@ sub net_cmd {
   my @dn = grep { defined } map { github_local_deny($_, $wr) } @urls;
   my ($deny) = ((grep { !ref $_ || $_->{hard} } @dn), @dn);   # a block (a pinned commit) wins over a hint when one command reads both
   add_item($ctx, {kind => $b, key => join(' ', $b, @a), summary => head(join(' ', $b, @a)), local_deny => $deny,
-    save => ((@urls && !grep { !github_url($_) } @urls) ? 1 : 0), state => ((grep { url_state($_) } @urls) ? 1 : 0)});
+    save => ((@urls && !grep { !github_url($_) } @urls) ? 1 : 0), state => ((grep { url_state($_) } @urls) ? 1 : 0), secret => may_print_secret($b, @a)});
 }
 sub ps_param {   # the parameter that -NAME stands for (PowerShell takes any prefix that names only one; $exact: the whole name only), or undef
   my ($n, $exact) = @_; $n = lc $n;
@@ -3211,7 +3221,7 @@ sub ps_web {   # Invoke-WebRequest or Invoke-RestMethod ($k): the URL is -Uri or
   return if defined $uri && url_local($uri);
   my $ok = (defined $uri && length $uri) ? 1 : 0;
   add_item($ctx, {kind => $k, key => join(' ', $k, @a), summary => head(join(' ', $w->[0], @a)), local_deny => ($ok ? github_local_deny($uri, $wr ? {skip => 1} : undef) : undef),
-    save => ($ok && github_url($uri)) ? 1 : 0, state => ($ok && url_state($uri)) ? 1 : 0});
+    save => ($ok && github_url($uri)) ? 1 : 0, state => ($ok && url_state($uri)) ? 1 : 0, secret => may_print_secret($k, @a)});
 }
 sub ps_decode {   # the text of a -EncodedCommand (base64 of UTF-16LE), or undef
   my $b64 = shift; return undef unless defined $b64 && $b64 =~ m{\A[A-Za-z0-9+/]+={0,2}\z};
@@ -3376,7 +3386,7 @@ sub git_cmd {
   }
   add_item($ctx, {kind => 'git', key => "git $sub " . join(' ', @w) . " @ $top", summary => head("git $sub " . join(' ', @w)) . ($sub eq 'clone' ? '' : " (in $top)"),
     local_deny => $deny, nodedupe => ($sub eq 'push' ? 1 : 0), save => 1, mutation => ($sub eq 'push' ? 1 : 0),
-    state => (($sub =~ /^(?:fetch|pull|ls-remote|fetch-pack)$/ || $net =~ /^remote /) ? 1 : 0)});
+    state => (($sub =~ /^(?:fetch|pull|ls-remote|fetch-pack)$/ || $net =~ /^remote /) ? 1 : 0), secret => may_print_secret(do { my (@x, @s) = @$w; while (@x) { my $o = shift @x; if ($o eq '-C') { shift @x; next } push @s, $o } @s })});   # the words without the folder of -C (a clone path is not what the call prints)
 }
 sub git_remote_urls {
   my $top = shift; my (%u, $cur);
@@ -3777,7 +3787,10 @@ sub gh_cmd {
   } elsif ($GH_MUT{$s} && $s2 =~ $GH_MUT{$s}) { $mut = 1 }
   elsif (!($s eq 'repo' && $s2 eq 'clone') && $s !~ /^(?:extension|ext|gist)$/) { $state = 1 }
   my $top = $repo_flag ? '' : ' @ ' . (git_top($ctx->{cwd}) // $ctx->{cwd});
-  add_item($ctx, {kind => 'gh', key => 'gh ' . join(' ', @lead, @w) . $top, summary => head('gh ' . join(' ', @lead, @w)), local_deny => $deny, save => 1, state => $state, mutation => $mut});
+  my @sw = do { my (@x, @s) = (@lead, @w); while (@x) { my $o = shift @x; if ($o =~ /\A(?:-R|--repo)\z/) { shift @x; next } push @s, $o unless $o =~ /\A(?:-R|--repo=)./ } @s };   # the words without the repo that -R or --repo names
+  @sw = grep { !m{\A[\w.-]+/[\w.-]+\z} } @sw if $s eq 'repo';   # nor the OWNER/REPO of gh repo
+  my $sec = may_print_secret(@sw) || ($s eq 'auth' && $s2 eq 'status' && grep { /\A-[A-Za-z]*t[A-Za-z]*\z/ } @w) ? 1 : 0;   # gh auth status -t prints the token
+  add_item($ctx, {kind => 'gh', key => 'gh ' . join(' ', @lead, @w) . $top, summary => head('gh ' . join(' ', @lead, @w)), local_deny => $deny, save => 1, state => $state, mutation => $mut, secret => $sec});
 }
 
 # ---------- batch modes (classify only; nothing is executed) ----------
@@ -3789,7 +3802,7 @@ sub batch_classify {
     my $c = eval { classify_call($r->{name} // '', $r->{input} || {}, $r->{cwd} // '') } || {err => "$@"};
     my $us = int((Time::HiRes::time() - $t0) * 1e6);
     print $J->encode({idx => $r->{idx}, us => $us, err => $c->{err},
-      items => [map { {kind => $_->{kind}, summary => redact($_->{summary}), key => sha1_hex($_->{key} // ''), local_deny => (ref $_->{local_deny} ? ($_->{local_deny}{hard} ? 1 : 2) : $_->{local_deny} ? 1 : 0), nodedupe => ($_->{nodedupe} ? 1 : 0), state => ($_->{state} ? 1 : 0), save => ($_->{save} ? 1 : 0), mutation => ($_->{mutation} ? 1 : 0)} } @{$c->{items} || []}],
+      items => [map { {kind => $_->{kind}, summary => redact($_->{summary}), key => sha1_hex($_->{key} // ''), local_deny => (ref $_->{local_deny} ? ($_->{local_deny}{hard} ? 1 : 2) : $_->{local_deny} ? 1 : 0), nodedupe => ($_->{nodedupe} ? 1 : 0), state => ($_->{state} ? 1 : 0), save => ($_->{save} ? 1 : 0), mutation => ($_->{mutation} ? 1 : 0), secret => ($_->{secret} ? 1 : 0)} } @{$c->{items} || []}],
       possible => [map { {kind => $_->{kind}, summary => redact($_->{summary})} } @{$c->{possible} || []}]}), "\n";
   }
 }

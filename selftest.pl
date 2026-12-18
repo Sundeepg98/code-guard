@@ -1041,6 +1041,15 @@ EOD
     $sid = 'rp-5'; $call->($sid, $R1, 'rp-5-a'); $done->($sid, $R1, 'rp-5-a'); open(my $mf, '>', "$state/sessions/$sid/repeathint") or die; close $mf;
     my $e5 = -s "$state/log/errors.log" || 0; ($o, $rc) = $call->($sid, $R1, 'rp-5-b'); $m = $reason->($o);
     check('repeat: a marker folder that cannot be made does not turn the hint into an internal error or a block every time: the call is allowed and recorded, and errors.log says why', $rc == 0 && !denied($o) && $o =~ /recorded as #2/ && $o !~ /internal error/ && do { open(my $eh, '<', "$state/log/errors.log") or die; seek($eh, $e5, 0); local $/; my $x = <$eh>; close $eh; ($x // '') =~ /repeat hint marker: the call is allowed \(this rule is about waste, not safety\)/ }, $o);
+    # a call whose words name a token, password, secret, cookie or credential (repo names aside) is not saved, and its repeat hint says why; a repo whose name holds such a word is saved like any other
+    my $post = sub { my ($sid, $cmd, $tid, $out) = @_; return $h4->('post', $sid, {hook_event_name => 'PostToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_response => {stdout => $out, stderr => ''}, tool_use_id => $tid}) };
+    my $slurp = sub { open(my $fh, '<', $_[0]) or return ''; local $/; my $x = <$fh>; close $fh; return $x // '' };
+    $sid = 'rp-6'; my $c6 = 'gh pr view 1 --repo example-org/secrets-manager'; $call->($sid, $c6, 'rp-6-a'); $post->($sid, $c6, 'rp-6-a', "title: rotate the keys\n");
+    ($o, $rc) = $call->($sid, $c6, 'rp-6-b'); $m = $reason->($o);
+    check('repeat: a repo named with a secret word (secrets-manager) is saved like any other: the hint points to its output file, which holds the output', denied($o) && $m =~ /its output is saved at \S+\/out\/1\.txt/ && index($slurp->("$state/sessions/$sid/out/1.txt"), 'rotate the keys') >= 0, $m . ' | ' . $slurp->("$state/sessions/$sid/out/1.txt"));
+    $sid = 'rp-7'; my $c7 = 'gh auth status --show-token'; $call->($sid, $c7, 'rp-7-a'); $post->($sid, $c7, 'rp-7-a', "Token: example-secret-value-7\n");
+    ($o, $rc) = $call->($sid, $c7, 'rp-7-b'); $m = $reason->($o); my @o7 = glob("$state/sessions/$sid/out/*");
+    check('repeat: a call that may print a secret (gh auth status --show-token) is not saved: no file under out/, and its repeat hint says why instead of pointing to a file', denied($o) && !@o7 && $m =~ /does not save the output of a call that may print a secret .*so this one was not saved/ && $m !~ /its output is saved/, $m . ' | files under out: ' . scalar(@o7));
   }
 
   # ---- 3b. scripts listed in external-tools count as calls: the list is in the guard folder (--guard-dir here), nothing in the guard names a script ----

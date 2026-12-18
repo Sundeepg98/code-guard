@@ -34,7 +34,7 @@ The table at the end says which part of code-guard checks each rule and what Cla
 | Rule | Checked by | What Claude sees |
 |---|---|---|
 | A GitHub read a clone can answer | Rule 1, before the tool call | At a commit SHA: refused, with the `git` command and the clone path. At a branch, tag or HEAD, or for an object the clone lacks: refused once as a hint with the local command and the one fetch that refreshes the clone; the same call again goes through |
-| The same external call twice | Repeat and in-flight hints | Refused once, with where the earlier output is saved and when it ran; the same call again goes through |
+| The same external call twice | Repeat and in-flight hints | Refused once, with where the earlier output is saved (or why it was not) and when it ran; the same call again goes through |
 | `git clone` of a repo already cloned | Clone hint | Refused once per repo, with the clone's path, HEAD and last fetch |
 | No `External calls:` line | `Stop` hook | The final reply is blocked once per session; the block lists the calls |
 | A change to settings or the guard folder without approval | Settings gate, before Write, Edit and the shell tools | Refused, with what to do instead: read with `cat` or `jq`, or ask with the exact line above. A message of yours that mentions settings, hooks, permissions or code-guard (also code guard, codeguard), or a plain "go" after that line, lets it through |
