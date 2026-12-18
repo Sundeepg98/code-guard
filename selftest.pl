@@ -2117,6 +2117,33 @@ EOD
     $wfend->($L, 'wf_ts1');
   }
 
+  # 5.6b the claude process (X1): ps is run from /bin/ps, else from a folder of PATH. A child loads the guard and runs fake ps programs written here
+  {
+    my $pb = "$t/procbin"; require File::Path; File::Path::make_path("$pb/path", "$pb/usual", "$pb/empty");
+    my $mkps = sub { my ($f, $say) = @_; open(my $fh, '>', $f) or die "$f: $!"; print $fh "#!/bin/sh\necho '$say'\n"; close $fh; chmod 0755, $f or die "chmod $f: $!" };
+    $mkps->("$pb/path/ps", 'Sat Jan 15 08:00:00 2028'); $mkps->("$pb/usual/ps", 'Sun Jan 16 09:00:00 2028');
+    my $drv = "$t/proc-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
+    print $fh <<'EOD'; close $fh;
+use strict; use warnings; no warnings 'once'; use JSON::PP ();
+my ($dir, $pb) = @ARGV;
+do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
+my %r; local $CodeGuard::OSNAME = 'darwin';
+for my $c (['found', ["$pb/none/ps"], "$pb/path:$pb/empty"], ['usual', ["$pb/usual/ps"], "$pb/path"], ['none', ["$pb/none/ps"], "$pb/empty"]) {
+  local $CodeGuard::TOOL_AT{ps} = $c->[1]; local $ENV{PATH} = $c->[2];
+  $r{$c->[0]} = [CodeGuard::cg_tool('ps'), CodeGuard::proc_start($$)];
+}
+print JSON::PP->new->canonical->encode(\%r), "\n";
+EOD
+    my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E \Q$pb\E 2>&1);
+    my ($line) = grep { /\A\{/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
+    my $nores = ref $res eq 'HASH' ? '' : 'the child that loads the guard gave no answer: ' . substr($out, 0, 200);
+    my $got = sub { my $k = shift; return $nores if $nores; my $v = $res->{$k}; return ref $v eq 'ARRAY' ? join(' | ', map { $_ // 'undef' } @$v) : "no answer for $k" };
+    my $is = sub { my ($k, $tool, $start) = @_; return 0 if $nores || ref $res->{$k} ne 'ARRAY'; my ($pt, $ps) = @{$res->{$k}}; return ((defined $tool ? defined $pt && $pt eq $tool : !defined $pt) && defined $ps && $ps eq $start) ? 1 : 0 };
+    check('X1, ps: when /bin/ps is not there, the first ps in a PATH folder is run, and what it prints is the start time', $is->('found', "$pb/path/ps", 'Sat Jan 15 08:00:00 2028'), $got->('found'));
+    check('X1, ps: ... the usual path comes first when it is there, before a ps on PATH', $is->('usual', "$pb/usual/ps", 'Sun Jan 16 09:00:00 2028'), $got->('usual'));
+    check('X1, ps: ... and with no ps at either place there is no start time and no error', $is->('none', undef, ''), $got->('none'));
+  }
+
   # 5.8 an open ask survives task notifications and empty replies; a reply with other text drops it; a reply that ends with its line records it again; the next user message uses it up
   {
     my $note = '<task-notification><task-id>t9</task-id><status>completed</status></task-notification>';

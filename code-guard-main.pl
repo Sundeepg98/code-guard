@@ -1027,8 +1027,15 @@ sub latest_user_intent {
 }
 
 # ---------- workflows ----------
+our %TOOL_AT = (ps => ['/bin/ps']);   # where the guard looks first for each program it runs; nothing changes it but a test
+sub cg_tool {   # the program to run for $name: the first of its usual paths that is an executable file, else the first executable $name in a PATH folder that starts with / (a Mac with only Homebrew's tools, NixOS, Git Bash), else undef (X1)
+  my $name = shift; return undef unless defined $name && $name =~ /\A[\w.-]+\z/;
+  for my $p (@{$TOOL_AT{$name} || []}) { return $p if defined $p && -f $p && -x _ }
+  for my $d (split /:/, $ENV{PATH} // '') { next unless $d =~ m{\A/}; my $p = "$d/$name"; return $p if -f $p && -x _ }
+  return undef;
+}
 sub cpid { my $p = $ENV{CLAUDE_PID}; return ($p && $p =~ /^\d+$/) ? $p : getppid() }
-sub proc_start { my $pid = shift; return '' unless $pid && $pid =~ /^\d+$/; my $s = qx(/bin/ps -o lstart= -p $pid 2>/dev/null); $s //= ''; $s =~ s/^\s+|\s+$//g; return $s }
+sub proc_start { my $pid = shift; return '' unless $pid && $pid =~ /^\d+$/; my $ps = cg_tool('ps'); return '' unless defined $ps; my $s = qx(\Q$ps\E -o lstart= -p $pid 2>/dev/null); $s //= ''; $s =~ s/^\s+|\s+$//g; return $s }
 sub sess_dir { my $in = shift; (my $proj = $in->{transcript_path} // '') =~ s{/[^/]*$}{}; return "$proj/" . ($in->{session_id} // '') }
 sub wfd { my $d = "$O{state}/workflows"; mkp($d); $d }
 sub journal_info {
