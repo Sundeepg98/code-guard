@@ -352,11 +352,11 @@ def strip(st):
             removed += len(hs) - len(kept)
             if kept or not hs:
                 keep.append(dict(g, hooks=kept) if len(kept) != len(hs) else g)
-        if keep:
+        if keep or not groups:   # an event list that was empty before stays; one this removal emptied goes
             hooks[event] = keep
         else:
             del hooks[event]
-    if removed and not hooks:
+    if removed and not hooks:   # and so does a hooks object it emptied (an empty one from before the install is not told apart: Claude Code reads both the same)
         del st['hooks']
     return removed
 

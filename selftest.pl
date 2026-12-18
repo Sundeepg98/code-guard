@@ -3656,7 +3656,7 @@ EOD
   my ($icls, $iwhy) = (!-f $ib || !-f $mg || !-f $sn) ? ('package', "no install.sh, merge-settings.py or settings.snippet.json in $dir")
     : (!-x '/bin/bash' || !@py) ? ('tools', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)')
     : ($tform !~ m{^/[A-Za-z0-9 ._+,()\@~/-]+$}) ? ('path', 'the path of the throwaway folder has characters the hook commands cannot carry') : ('', '');
-  if (my $inst_sec = section('installer copies', 63, $icls, $iwhy)) {   # 63 checks: every check below, those of the sections inside it too
+  if (my $inst_sec = section('installer copies', 70, $icls, $iwhy)) {   # 70 checks: every check below, those of the sections inside it too
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
     my $wform = sub {   # Windows only: the path /x/y of Git Bash as a Windows program is given it, C:/x/y
       my ($p) = @_; my $w = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $x = qx(cygpath -m \Q$p\E); chomp $x; $x }; $w =~ s{\\}{/}g; return $w };
@@ -3916,14 +3916,64 @@ EOD
     my $brk = '{"theme": "dark",'; my $brkset = $sfile->('settings-broken.json', $brk);
     my ($bko, $bkrc) = $instf->($brkset, "$ih/guard-broken");
     check('installer: a settings file that is not JSON stops install.sh before it compiles, tests or copies anything: no guard folder is made, the file is unchanged, and the output names the file', $bkrc != 0 && !-e "$ih/guard-broken" && ($slurp->($brkset) // '') eq $brk && $bko =~ /settings-broken\.json/ && $bko =~ /nothing was copied/, "rc=$bkrc $bko");
-    # INSTALL.md's one-line removal, for when the guard folder is gone, on a settings file that gained a byte-order mark after the install
-    my ($oneline) = ($slurp->("$dir/INSTALL.md") // '') =~ /^\s*(python3 -c 'import json,os,sys,shutil;.+)$/m;
-    my $oh = "$ih/oneline-home"; mkdir $oh; mkdir "$oh/.claude"; my $oset = "$oh/.claude/settings.json";
-    open(my $ofh, '>:raw', $oset) or die; print $ofh "\xEF\xBB\xBF" . '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]},{"hooks":[{"type":"command","command":"G=/x; exec /usr/bin/perl \"$G/code-guard.pl\" stop"}]}]}}'; close $ofh;
+    # INSTALL.md's one-line removal, for when the guard folder is gone: the line for macOS, Linux and Git Bash, and the line for PowerShell and the Command
+    # Prompt on Windows, which runs the same code. Each run has a throwaway home in HOME and in USERPROFILE (where Python on Windows finds ~), and
+    # CLAUDE_CONFIG_DIR only when a case sets it, so no run can reach the settings of whoever runs the self-test (install.sh runs it in the user's own environment)
+    my $imd = $slurp->("$dir/INSTALL.md") // '';
+    my ($oneline) = $imd =~ /^\s*(python3 -c "import json,os,re,shutil,sys;[^"\n]+")\s*$/m;
+    my ($onewin) = $imd =~ /^\s*(py -3 -c "import json,os,re,shutil,sys;[^"\n]+")\s*$/m;
     my $olcmd = $oneline; $olcmd =~ s/^python3 /join(' ', @py) . ' '/e if defined $olcmd && $py[0] ne 'python3';   # on Windows the command as it would be typed with the Python there
-    my ($olo, $olrc) = defined $oneline ? do { local $ENV{HOME} = $oh; delete local $ENV{CLAUDE_CONFIG_DIR}; my $x = qx(/bin/bash -c @{[quotemeta $olcmd]} 2>&1); ($x, $? >> 8) } : ('INSTALL.md has no one-line removal command', -1);
+    my $olrun = sub { my ($home, $env) = @_; return ('INSTALL.md has no one-line removal command', -1) unless defined $olcmd;
+      my %e = (HOME => $home, USERPROFILE => ($onwin ? $wform->($home) : $home), %{$env || {}}); delete local $ENV{CLAUDE_CONFIG_DIR}; local @ENV{keys %e} = values %e;
+      my $x = qx(/bin/bash -c @{[quotemeta $olcmd]} 2>&1); return ($x, $? >> 8) };
+    my $olput = sub { my ($f, $body) = @_; open(my $fh, '>:raw', $f) or die "$f: $!"; print $fh $body; close $fh };
+    my $olguard = '{"type":"command","command":"G=/x; exec /usr/bin/perl \"$G/code-guard.pl\" stop"}';   # a hook that runs the guard, as an older install wrote it
+    # it finds a code-guard hook by the pattern uninstall.sh finds it by, and the Windows line runs the same code, which no shell changes inside double quotes
+    my ($olre) = ($oneline // '') =~ /re\.compile\(r'([^']+)'\)/; my $olreq = ($olre // '') =~ s/\\x22/"/gr =~ s/\\x27/'/gr;
+    my ($grun) = ($slurp->($mg) // '') =~ /^GUARD_RUN = re\.compile\(r'''(.+)'''\)/m; my $grq = ($grun // '') =~ s/\(\[A-Za-z\]\+\)\(\(\?:.*\z/[A-Za-z]/sr;
+    my ($olcode) = ($oneline // '') =~ /^python3 -c "(.+)"\z/; my ($wincode) = ($onewin // '') =~ /^py -3 -c "(.+)"\z/;
+    check('installer: INSTALL.md\'s one-line removal finds a code-guard hook by the pattern uninstall.sh finds it by (GUARD_RUN of merge-settings.py), and its line for PowerShell and the Command Prompt runs the same code, which holds no character that bash, PowerShell or the Command Prompt changes inside double quotes (a double quote, $, %, ! or a backquote)', length($olre // '') && length($grun // '') && $olreq eq $grq && defined $olcode && defined $wincode && $olcode eq $wincode && $olcode !~ /["\$%!\x60]/, 'one line: ' . ($olreq || 'none') . ' | GUARD_RUN: ' . ($grq || 'none') . ' | the Windows line: ' . (defined $onewin ? 'found' : 'none'));
+    # on a settings file that gained a byte-order mark after the install
+    my $oh = "$ih/oneline-home"; mkdir $oh; mkdir "$oh/.claude"; my $oset = "$oh/.claude/settings.json";
+    $olput->($oset, "\xEF\xBB\xBF" . '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]},{"hooks":[' . $olguard . ']}]}}');
+    my ($olo, $olrc) = $olrun->($oh);
     my $oltext = $slurp->($oset) // ''; my $ols = eval { $J->decode($oltext) } // {};
     check('installer: INSTALL.md\'s one-line removal works on a settings file that starts with a byte-order mark: the code-guard hook goes, the rest stays, and a copy of the old file is kept', $olrc == 0 && ($ols->{theme} // '') eq 'dark' && $oltext =~ /echo mine/ && $oltext !~ /code-guard\.pl/ && -e "$oset.before-code-guard-removal", "rc=$olrc $olo");
+    # it takes out what uninstall.sh takes out: a hook of the user's in a group with a code-guard hook stays, and so do a hook that only mentions code-guard.pl
+    # and an event list that was empty before (G31-2); a file with no code-guard hook is left as it was, with no copy made; a removal after a reinstall keeps
+    # the first copy (G36-1)
+    my $mh = "$ih/oneline-mixed"; mkdir $mh; mkdir "$mh/.claude"; my $mset = "$mh/.claude/settings.json";
+    my $mixed = sub { '{"theme":"' . $_[0] . '","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo mine"},' . $olguard . ']},{"hooks":[{"type":"command","command":"echo see code-guard.pl"}]}],"Notification":[]}}' };
+    $olput->($mset, $mixed->('dark')); my ($mo, $mrc) = $olrun->($mh); my $mgot = eval { $J->encode($J->decode($slurp->($mset) // '')) } // '';
+    my $mwant = '{"hooks":{"Notification":[],"PreToolUse":[{"hooks":[{"command":"echo mine","type":"command"}],"matcher":"Bash"},{"hooks":[{"command":"echo see code-guard.pl","type":"command"}]}]},"theme":"dark"}';
+    check('installer: INSTALL.md\'s one-line removal takes out only the hooks that run code-guard.pl: a hook of the user\'s in the same group stays, and so do a hook that only mentions code-guard.pl and an event list that was empty before', $mrc == 0 && $mgot eq $mwant, "rc=$mrc $mgot $mo");
+    my $mkept = $slurp->($mset) // ''; my ($m2o, $m2rc) = $olrun->($mh);
+    check('installer: ... run on a file with no code-guard hook, it leaves the file as it was, byte for byte, and makes no copy', $m2rc == 0 && ($slurp->($mset) // '') eq $mkept && !-e "$mset.before-code-guard-removal-2" && $m2o =~ /not changed/, "rc=$m2rc $m2o");
+    $olput->($mset, $mixed->('light')); my ($m3o, $m3rc) = $olrun->($mh);   # the hooks back, as a reinstall puts them, in a file that has changed since
+    check('installer: ... and run after the hooks are back, it keeps the first copy as it was and makes settings.json.before-code-guard-removal-2', $m3rc == 0 && ($slurp->("$mset.before-code-guard-removal") // '') eq $mixed->('dark') && ($slurp->("$mset.before-code-guard-removal-2") // '') eq $mixed->('light') && ($slurp->($mset) // '') !~ m{/usr/bin/perl}, "rc=$m3rc $m3o");
+    # it works on the file Claude Code reads (G10-1): on Windows under USERPROFILE, whatever HOME says; elsewhere under HOME
+    my ($gha, $ghb) = ("$ih/oneline-home-h", "$ih/oneline-home-u"); mkdir $_ for $gha, $ghb, "$gha/.claude", "$ghb/.claude";
+    my $ghook = '{"theme":"dark","hooks":{"Stop":[{"hooks":[' . $olguard . ']}]}}'; $olput->("$_/.claude/settings.json", $ghook) for $gha, $ghb;
+    my ($guo, $gurc) = $olrun->($gha, {USERPROFILE => ($onwin ? $wform->($ghb) : $ghb)}); my ($gon, $goff) = $onwin ? ($ghb, $gha) : ($gha, $ghb);
+    check('installer: INSTALL.md\'s one-line removal works on the settings file Claude Code reads: on Windows %USERPROFILE%\.claude\settings.json even when HOME is another folder, elsewhere ~/.claude/settings.json under HOME; the other file is left alone', $gurc == 0 && ($slurp->("$gon/.claude/settings.json") // '') !~ /code-guard\.pl/ && ($slurp->("$goff/.claude/settings.json") // '') eq $ghook, "rc=$gurc $guo");
+    # an empty list for an event code-guard does not hook stays through install and uninstall (G31-1); install used to drop it
+    my $eset = "$ih/settings-empties.json"; my $empties = '{"hooks":{"Notification":[]},"theme":"dark"}'; $olput->($eset, $empties);
+    my ($eio, $eirc) = $runi->("$pk/install.sh", {}, '--settings', $eset, '--dest', "$ih/guard-empties", '--root', $ir1); my @eic = $cmdsof->($eset);
+    my ($euo, $eurc) = $runi->("$ih/guard-empties/uninstall.sh", {}, '--settings', $eset, '--dest', "$ih/guard-empties");
+    my $eback = eval { $J->encode($J->decode($slurp->($eset) // '')) } // '';
+    check('installer, uninstaller: an empty list for an event code-guard does not hook stays through install and uninstall, which give back the settings as they were', $eirc == 0 && @eic == $ncmd && $eurc == 0 && $eback eq $empties, "install rc=$eirc commands " . scalar(@eic) . "; uninstall rc=$eurc; after: $eback | $eio | $euo");
+    if (my $sec = section('installer, Windows: the removal line for PowerShell', 1, 'windows-only', $onwin ? '' : 'PowerShell and the py launcher of that line are on Windows')) {
+      # INSTALL.md's line for PowerShell and the Command Prompt, run by PowerShell from a script as it would be pasted (with the Python this system has)
+      my $psh = "$ih/oneline-ps"; mkdir $psh; mkdir "$psh/.claude"; my $psset = "$psh/.claude/settings.json";
+      $olput->($psset, '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]},{"hooks":[' . $olguard . ']}]}}');
+      my $psline = $onewin // ''; $psline =~ s/^py -3 /join(' ', @py) . ' '/e if "@py" ne 'py -3';
+      my ($ps1, $psout) = ("$ih/oneline.ps1", "$ih/oneline-ps.out"); $olput->($ps1, "$psline\r\nexit \$LASTEXITCODE\r\n");
+      { local $ENV{HOME} = $psh; local $ENV{USERPROFILE} = $wform->($psh); delete local $ENV{CLAUDE_CONFIG_DIR};
+        system('/bin/sh', '-c', 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$@" > "$0" 2>&1 < /dev/null', $psout, $wform->($ps1) =~ s{/}{\\}gr) }
+      my $psrc = $? >> 8; my $pstext = $slurp->($psset) // '';
+      check('installer, Windows: INSTALL.md\'s line for PowerShell and the Command Prompt, run by PowerShell, takes the code-guard hook out of %USERPROFILE%\.claude\settings.json and keeps the rest and a copy of the old file', defined $onewin && $psrc == 0 && $pstext =~ /echo mine/ && $pstext !~ /code-guard\.pl/ && -e "$psset.before-code-guard-removal", "rc=$psrc " . ($slurp->($psout) // ''));
+      $sec->done;
+    }
     # CLAUDE_CONFIG_DIR (F10): when it is set, Claude Code reads its settings from that folder instead of ~/.claude, so install.sh and uninstall.sh with no
     # --settings work on the settings.json there; with it unset, on ~/.claude/settings.json as before. INSTALL.md's one-line removal does the same
     my $cfgw = sub { $onwin ? ($wform->($_[0]) =~ s{/}{\\}gr) : $_[0] };   # a folder as its user would set it in CLAUDE_CONFIG_DIR: on Windows C:\x
@@ -3947,7 +3997,7 @@ EOD
     my ($ocfg, $ohome) = ("$ih/oneline-cfg", "$ih/oneline-home2"); mkdir $_ for $ocfg, $ohome, "$ohome/.claude";
     my $hooked = '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]},{"hooks":[{"type":"command","command":"G=/x; exec /usr/bin/perl \"$G/code-guard.pl\" stop"}]}]}}';
     for my $f ("$ocfg/settings.json", "$ohome/.claude/settings.json") { open(my $fh, '>', $f) or die "$f: $!"; print $fh $hooked; close $fh }
-    my ($o2o, $o2rc) = defined $olcmd ? do { local $ENV{HOME} = $ohome; local $ENV{CLAUDE_CONFIG_DIR} = $cfgw->($ocfg); my $x = qx(/bin/bash -c @{[quotemeta $olcmd]} 2>&1); ($x, $? >> 8) } : ('INSTALL.md has no one-line removal command', -1);
+    my ($o2o, $o2rc) = $olrun->($ohome, {CLAUDE_CONFIG_DIR => $cfgw->($ocfg)});
     my $o2text = $slurp->("$ocfg/settings.json") // '';
     check('installer: INSTALL.md\'s one-line removal works on the settings.json of CLAUDE_CONFIG_DIR when that is set (the code-guard hook goes, the rest stays) and leaves ~/.claude/settings.json alone', $o2rc == 0 && $o2text =~ /echo mine/ && $o2text !~ /code-guard\.pl/ && ($slurp->("$ohome/.claude/settings.json") // '') eq $hooked, "rc=$o2rc $o2o");
     # uninstall.sh --purge (F9) deletes the guard folder only when no settings file still runs the guard in it: without the folder those hooks find
