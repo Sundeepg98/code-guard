@@ -25,7 +25,9 @@ hooks run in Git Bash and its perl opens the launcher), and the root as Claude C
 with / for each backslash. The check that runs when the launcher is missing compares the session's folder
 with the root as the guard's path key does (path_key below): @KEY@ is the shell filter that puts the
 folder it reads into that form, and @ROOT_KEY@ the root's key. On Windows that takes \\ and /, D:, /d and
-/cygdrive/d alike, in any letter case; on macOS any letter case; on Linux the case counts.
+/cygdrive/d alike, in any letter case; on macOS any letter case; on Linux the case counts. When the keys differ it
+asks the disk, as the launcher does: the session's folder, or a folder above it with every link resolved, is the root's
+own folder (test -ef), and a link on the way that does not resolve counts as under the root.
 
 install first removes any code-guard hooks already there (so a reinstall never runs the guard twice
 for one call), then appends the snippet's hook groups with the guard folder set to DEST, the root

@@ -926,7 +926,9 @@ to leave a session that is already running.
   command falls back to a built-in check. Inside ~/Code every gated tool is denied, including
   Bash, Write and Edit (and a skill's shell commands, with both forms of the answer), with a message that
   says the launcher is missing or unreadable, whichever of the two it is (when the perl is the one missing,
-  the message still names the launcher). Outside ~/Code nothing
+  the message still names the launcher). A session's
+  folder is inside when its path is ~/Code or under it, or else when on disk it is that folder or one under it (reached through a symbolic
+  link, a junction or a subst drive), as the launcher compares it; a link on the way that does not resolve counts as inside. Outside ~/Code nothing
   is blocked, and UserPromptSubmit, Stop and SubagentStop never block. So recover from a
   terminal, or from a Claude Code session started outside ~/Code: reinstall, or remove the
   hooks with the one line above, then restart sessions. This file goes with the install

@@ -3703,7 +3703,7 @@ EOD
   my ($icls, $iwhy) = (!-f $ib || !-f $mg || !-f $sn) ? ('package', "no install.sh, merge-settings.py or settings.snippet.json in $dir")
     : (!-x '/bin/bash' || !@py) ? ('tools', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)')
     : ($tform !~ m{^/[A-Za-z0-9 ._+,()\@~/-]+$}) ? ('path', 'the path of the throwaway folder has characters the hook commands cannot carry') : ('', '');
-  if (my $inst_sec = section('installer copies', 84, $icls, $iwhy)) {   # 84 checks: every check below, those of the sections inside it too
+  if (my $inst_sec = section('installer copies', 86, $icls, $iwhy)) {   # 86 checks: every check below, those of the sections inside it too
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
     my $wform = sub {   # Windows only: the path /x/y of Git Bash as a Windows program is given it, C:/x/y
       my ($p) = @_; my $w = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $x = qx(cygpath -m \Q$p\E); chomp $x; $x }; $w =~ s{\\}{/}g; return $w };
@@ -3915,22 +3915,65 @@ EOD
     # the same check made for macOS and for Linux (render --os), run by sh as Claude Code runs hooks there, from the root as the commands hold it: on
     # macOS the letter case does not count, on Linux it does; the root's key is the guard's own cg_path_key of it on that system; the root has a space in its name
     my $fr = "$ih/Fb Root"; mkdir $fr;
+    my $fci = do { my @a = stat $fr; my @b = stat(lc $fr); @a && @b && "@a[0, 1]" eq "@b[0, 1]" ? 1 : 0 };   # other letter case names the same folder on this file system (Windows, macOS): the check finds it on disk (GW8-1)
     for my $f (['darwin', 'macOS'], ['linux', 'Linux']) {
       my ($os, $name) = @$f; my ($fo, $frc) = $rcmd->($sn, $rd, '--root', $fr, '--os', $os);
       my $fp = do { my $d = eval { $J->decode($fo) }; eval { $d->{hooks}{PreToolUse}[0]{hooks}[0]{command} } // '' }; my ($frt) = $fp =~ / --root '([^']+)' /; $frt //= '';
       my (undef, $frk) = $keypart->($fo); my $fgk = $rootkey->($frt, $os); my $dbl = $frt =~ s{/}{//}gr;
       my @in = $os eq 'darwin'
         ? (["$frt/sub"], [uc "$frt/sub"], [lc $frt], ["$dbl//sub"], ["$frt/sub", 1], ['/elsewhere', 0, lc $frt], ['/elsewhere', 0, uc "$frt/sub"])
-        : (["$frt/sub"], [$frt], ["$dbl//sub"], ["$frt/sub", 1], ['/elsewhere', 0, $frt], ['/elsewhere', 0, "$dbl/sub"]);
+        : (["$frt/sub"], [$frt], ["$dbl//sub"], ["$frt/sub", 1], ['/elsewhere', 0, $frt], ['/elsewhere', 0, "$dbl/sub"], ($fci ? ([lc($frt) . '/sub'], [uc $frt], ['/elsewhere', 0, lc $frt]) : ()));
       my @out = $os eq 'darwin'
         ? (["${frt}x/sub"], ['/elsewhere'], ['/elsewhere', 0, "${frt}x"])
-        : ([lc($frt) . '/sub'], [uc $frt], ["${frt}x/sub"], ['/elsewhere'], ['/elsewhere', 0, lc $frt]);
+        : (($fci ? () : ([lc($frt) . '/sub'], [uc $frt], ['/elsewhere', 0, lc $frt])), ["${frt}x/sub"], ['/elsewhere']);
       my (@fin, @fout);
       for my $c (@in) { my ($o, $rc) = $brun->($fp, $hin->($c->[0], $c->[1]), $c->[2], '/bin/sh'); push @fin, $c->[0] . ($c->[1] ? ' (with ": ")' : '') . (defined $c->[2] ? " (project $c->[2])" : '') . " rc=$rc $o" unless $rc == 0 && $o =~ /"permissionDecision":"deny"/ }
       for my $c (@out) { my ($o, $rc) = $brun->($fp, $hin->($c->[0], $c->[1]), $c->[2], '/bin/sh'); push @fout, $c->[0] . (defined $c->[2] ? " (project $c->[2])" : '') . " rc=$rc $o" unless $rc == 0 && $o eq '' }
-      check("fallback, $name: the commands made for $name (render --os $os) compare the session's folder by its path key with the root's, the guard's cg_path_key of the root there; with the launcher missing a call is blocked under the root (a root with a space in its name) " . ($os eq 'darwin' ? 'in any letter case' : 'in its own letter case') . ', with doubled separators, in the cwd (also with ": ") and in CLAUDE_PROJECT_DIR', $frc == 0 && $fp ne '' && $frt ne '' && $frk ne '' && $frk eq $fgk && !@fin, "rc=$frc key $frk, the guard's $fgk; not blocked: " . join('; ', @fin));
-      check("fallback, $name: ... and not outside it: a folder beside the root and another folder" . ($os eq 'linux' ? ', and the root in other letter case, another folder on Linux' : ''), $frc == 0 && $fp ne '' && $frt ne '' && !@fout, join('; ', @fout));
+      check("fallback, $name: the commands made for $name (render --os $os) compare the session's folder by its path key with the root's, the guard's cg_path_key of the root there; with the launcher missing a call is blocked under the root (a root with a space in its name) " . ($os eq 'darwin' ? 'in any letter case' : 'in its own letter case' . ($fci ? ', and in other letter case, which names the root on this file system and is found on disk (GW8-1)' : '')) . ', with doubled separators, in the cwd (also with ": ") and in CLAUDE_PROJECT_DIR', $frc == 0 && $fp ne '' && $frt ne '' && $frk ne '' && $frk eq $fgk && !@fin, "rc=$frc key $frk, the guard's $fgk; not blocked: " . join('; ', @fin));
+      check("fallback, $name: ... and not outside it: a folder beside the root and another folder" . ($os eq 'linux' && !$fci ? ', and the root in other letter case, another folder on Linux' : ''), $frc == 0 && $fp ne '' && $frt ne '' && !@fout, join('; ', @fout));
     }
+    # GW8-1: install.sh writes the root resolved, and Claude Code sends the cwd as the session opened it. With the launcher missing, a session reached
+    # through a link to the root (a junction on Windows) or a subst drive is still under it: when the key compare finds nothing, the check asks the disk
+    # as the launcher does (the cwd's folder, or a folder above it with every link resolved, is the root's own folder: the same device and inode), and a
+    # link in the way that does not resolve counts as under the root (fail closed). Rendered for this system with a root on disk, and run as Claude Code
+    # runs hooks here: Git Bash on Windows, sh elsewhere
+    my ($gr, $gl, $gb) = ("$ih/gw8root", "$ih/gw8links", "$ih/gw8beside"); mkdir $_ for $gr, "$gr/in", $gl, $gb;
+    my $gwp = sub {   # a path as Claude Code sends it here: D:\x on Windows. Below the links folder the rest is joined by its words, since Git Bash's conversion
+      my $p = shift; return $p unless $onwin;   # follows a link in the middle of a path, and the link would leave the path Claude Code is sent
+      my $t = index($p, "$gl/") == 0 ? substr($p, length $gl) : ''; $p = $wform->($t eq '' ? $p : $gl) . $t; $p =~ tr{/}{\\}; return $p };
+    my $gdl = sub {   # a link at AT to the folder TO: a junction on Windows (mklink /J needs no right; Git Bash's symlink() may make a copy), else a symbolic link; '' when made, else why not
+      my ($to, $at, $dangling) = @_;
+      if ($onwin) { local $ENV{MSYS2_ARG_CONV_EXCL} = '*'; my $mo = qx(cmd.exe /c mklink /J @{[quotemeta $gwp->($at)]} @{[quotemeta $gwp->($to)]} 2>&1); return "cmd.exe could not make a junction ($mo)" unless -l $at || -d $at }
+      else { symlink($to, $at) or return "no symbolic link to a folder can be made here ($!)" }
+      return ($dangling ? -l $at && !-e $at : -d $at && join(',', (stat $at)[0, 1]) eq join(',', (stat $to)[0, 1])) ? '' : 'a link made here does not ' . ($dangling ? 'stay unresolved' : 'lead to its folder');
+    };
+    my $gwhy = $gdl->($gr, "$gl/to-root") || $gdl->("$gr/in", "$gl/to-in") || $gdl->($gb, "$gl/to-beside") || $gdl->("$ih/gw8none", "$gl/dangle", 1);
+    if (my $gsec = section('fallback: a session reached through a link to the root (GW8-1)', 2, 'symlinks', $gwhy)) {
+      my ($go, $grc) = $rcmd->($sn, $rd, '--root', $gr);
+      my $gp = do { my $d = eval { $J->decode($go) }; eval { $d->{hooks}{PreToolUse}[0]{hooks}[0]{command} } // '' };
+      my $gsh = $onwin ? '/bin/bash' : '/bin/sh';
+      my @gin = ([$gwp->("$gl/to-root/in"), 'a cwd through a link to the root'], [$gwp->("$gl/to-in"), 'a cwd through a link to a folder in the root'],
+        [$gwp->($gb), 'CLAUDE_PROJECT_DIR through a link to the root, with the cwd outside it', $gwp->("$gl/to-root")], [$gwp->("$gl/dangle/sub"), 'a cwd under a link that does not resolve']);
+      my $gsd;   # Windows: a subst drive for the root, the first free letter from Z down
+      if ($onwin) {
+        ($gsd) = grep { !-e "$_:/" } reverse('M' .. 'Z');
+        if (defined $gsd) { local $ENV{MSYS2_ARG_CONV_EXCL} = '*'; my $so = qx(subst.exe $gsd: @{[quotemeta $gwp->($gr)]} 2>&1); $gsd = undef unless -d "$gsd:/in" }
+        push @gin, [defined $gsd ? "$gsd:\\in" : 'no subst drive could be made', 'a cwd on a subst drive for the root'];
+      }
+      my @gout = ([$gwp->("$gl/to-beside"), 'a cwd through a link to a folder beside the root'], [$gwp->($gb), 'a cwd beside the root']);
+      my (@gbad, @gopen);
+      for my $c (@gin) { my ($o, $rc) = $brun->($gp, $hin->($c->[0]), $c->[2], $gsh); push @gbad, "$c->[1] ($c->[0]" . (defined $c->[2] ? ", project $c->[2]" : '') . "): rc=$rc $o" unless $rc == 0 && $o =~ /"permissionDecision":"deny"/ }
+      for my $c (@gout) { my ($o, $rc) = $brun->($gp, $hin->($c->[0]), undef, $gsh); push @gopen, "$c->[1] ($c->[0]): rc=$rc $o" unless $rc == 0 && $o eq '' }
+      if (defined $gsd) { local $ENV{MSYS2_ARG_CONV_EXCL} = '*'; my $su = qx(subst.exe $gsd: /D 2>&1) }
+      my $gdiag = !@gbad && !@gopen ? '' : do {   # on a failure, what this shell makes of a link in a path spelled as the walk spells it (the key's form: d:/x on Windows)
+        my @p = map { my $x = $gwp->($_); $onwin ? lc($x =~ tr{\\}{/}r) : $x } "$gl/dangle", "$gl/to-in";
+        my ($po) = $brun->(qq{x='$p[0]'; [ -L "\$x" ] && echo "link: \$x" || echo "no link: \$x"; [ -e "\$x" ] && echo "there: \$x"; y='$p[1]'; cd -P "\$y" && echo "physical: \$y is \$(pwd -P)"}, '', undef, $gsh);
+        ' [probe: ' . join(' / ', split /\n/, $po) . ']' };
+      check('fallback: with the launcher missing, a call is blocked when the session\'s folder is the root on disk, or under it, though its key is not under the root\'s: ' . join('; ', map { $_->[1] } @gin) . ' (GW8-1)', $grc == 0 && $gp ne '' && !@gbad, "rc=$grc; not blocked: " . join(' | ', @gbad) . $gdiag);
+      check('fallback: ... and not when the folder on disk is beside the root: ' . join('; ', map { $_->[1] } @gout), $grc == 0 && $gp ne '' && !@gopen, join(' | ', @gopen) . $gdiag);
+      $gsec->done;
+    }
+    for my $l (map { "$gl/$_" } qw(to-root to-in to-beside dangle)) { unlink $l or rmdir $l if -l $l || -d $l }   # the links go (a junction goes by rmdir), not what they lead to
     # with no tr, sed or cat on PATH the key cannot be made, and the check falls back to the folder as it is written, as before the key: a call is still
     # blocked when CLAUDE_PROJECT_DIR is under the root as the commands spell it (closed there, not open), and still not elsewhere
     { my ($o, $rc) = $brun->($wp, '', 'D:/cg-selftest/Root/sub', '/bin/bash', "$ih/no-tools"); my ($o2, $rc2) = $brun->($wp, '', 'C:/elsewhere', '/bin/bash', "$ih/no-tools");
