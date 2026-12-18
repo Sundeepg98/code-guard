@@ -309,6 +309,8 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
     ['over 200 .claude names before the real one', 'python3 x.py "' . join(' ', map { "/tmp/p$_/.claude" } 0 .. 1100) . " $st\"", 'deny'],
     ['over 200 .claude literals before a glob of the real folder', 'python3 -c "import glob,os; p=[' . join(',', map { "'/tmp/p$_/.claude'" } 0 .. 209) . "]; glob.glob(os.path.expanduser('~/.claude/set*'))\"", 'deny'],
     ['more than 300 command substitutions and a settings path', 'echo ' . join(' ', ('"$(echo a)"') x 320) . " $st", 'deny'],
+    ['300 command substitutions and nothing protected: the limit, each counted once', 'echo ' . join(' ', ('"$(echo a)"') x 300), 'allow'],
+    ['200 command substitutions in an unquoted here-document and nothing protected', "cat <<EOF\n" . join(' ', ('$(echo a)') x 200) . "\nEOF", 'allow'],
     ['a live substitution that only reads', "echo \"\$(cat $st)\"", 'allow'],
     # readers and ordinary commands stay allowed
     ['cat', "cat $st", 'allow'], ['head', "head -n 5 $st", 'allow'], ['tail', 'tail -n 20 ~/.claude/code-guard/state/log/errors.log', 'allow'],
@@ -360,6 +362,10 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
     }
     check('known readers: ... and every tool it names passes the rule when used plain, so the message cannot name one the rule refuses', @named > 5 && !@bad, @bad ? 'refused: ' . join(' ;; ', @bad) : 'named: ' . join('|', @named));
   }
+  ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => 'echo ' . join(' ', ('"$(echo a)"') x 301)}, tool_use_id => 'kr-301'});
+  check('known readers: past the limit (301 command substitutions, nothing protected named) the deny says the guard could not finish checking the command and why, not that it names a settings or guard path', denied($o) && $o =~ /could not finish checking this Bash \(it hit a limit: more than 300 command substitutions\)/ && $o !~ /names a settings or guard path/, $o);
+  ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "cat <<EOF\n" . join(' ', ('$(echo a)') x 220) . " \$(echo x > $st)\nEOF"}, tool_use_id => 'kr-hd'});
+  check('known readers: a write to the settings file in an unquoted here-document after 220 other substitutions is seen (each body up to the limit is read): the deny names the file, not a limit', denied($o) && $o =~ /your user settings file/ && $o !~ /could not finish checking|hit a limit/, $o);
   hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'please update the hooks in the settings file'});
   ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "python3 -c 'import sys; print(1)' $st"}, tool_use_id => 'kr-ok'});
   my $logged = 0; for my $lf (glob("$state/log/guard-*.log")) { open my $lh, '<', $lf or next; while (<$lh>) { $logged = 1 if /settings\/guard change allowed/ } close $lh }

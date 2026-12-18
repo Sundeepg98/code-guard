@@ -1470,7 +1470,8 @@ sub config_gate {
   my $d = sdir(); my $f = "$d/config-writes.jsonl";
   if (open my $fh, '>>', $f) { chmod 0600, $f; print $fh $J->encode({ts => iso(now()), tool => $in->{tool_name}, target => clip($what, 300), decision => ($ok ? 'allowed' : 'denied'), (length $via ? (via => $via) : ()), agent => ($in->{agent_type} // 'main'), agent_id => $in->{agent_id}}), "\n"; close $fh }
   my $opaque = $verb eq 'opaque';   # a command that is not a known reader, or runs code the guard can't inspect, and names a protected path
-  my $detail = $opaque ? (($who // 'this command') . " is not a known reader (or runs code the guard can't inspect) and names $why") : $why;
+  my $unchecked = $verb eq 'unchecked';   # the check itself did not finish (a limit, an error), so it can't say that the command names nothing protected
+  my $detail = $opaque ? (($who // 'this command') . " is not a known reader (or runs code the guard can't inspect) and names $why") : $unchecked ? "code-guard could not finish checking it ($why)" : $why;
   if ($ok) {
     $LOG{why} = $via eq 'go-ahead' ? "settings/guard change allowed (the user's plain go-ahead after the approval line): $detail"
               : $via eq 'held-grant' ? "settings/guard change allowed (held approval: this agent was launched while an approval was on and has not stopped, been revoked or timed out): $detail"
@@ -1484,6 +1485,10 @@ sub config_gate {
   my $vo = approval_void($in, 'cfg');   # the record would approve, but the transcript does not show that the user typed it: the refusal says so, not that the message lacks the words (F26)
   my $isnt = !defined $vo ? ', and it does not.'
     : '. The latest message would count, but ' . void_why($vo) . ', so it approves nothing.' . (!$agent && $vo ne 'other' ? ' If the user did type it, ask them to send the approval again as a short message of its own.' : '');
+  if ($unchecked) {
+    return {deny => 'could not finish checking this ' . ($in->{tool_name} // 'call') . " ($why), so it can't tell whether it changes Claude Code settings or the code-guard files, and it treats it as such a change (it fails closed). Such a change can switch off or alter the hooks that enforce the " . root_show() . ' rules. If the command is not meant to change them, split it into smaller commands. If it is, code-guard allows it only when the '
+      . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt $how", why => "config-guard: could not finish checking: $why"};
+  }
   if ($opaque) {
     return {deny => 'this ' . ($in->{tool_name} // 'call') . " runs code the guard can't inspect, or isn't a known reader (" . clip($who // 'command', 60) . "), and it names $why (" . clip($what, 300) . '), so it is treated as a change. That can switch off or alter the hooks that enforce the ' . root_show() . ' rules, so code-guard allows it only when the '
       . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt To read the file, use cat, head, tail, grep, rg, jq, wc, sed -n, awk, sort, ls, tree, stat, diff or sha256sum, plain, with no inline code, environment prefix or option that runs another program (for sed and awk, a script that only prints or selects). $how", why => "config-guard: $detail"};
@@ -1674,9 +1679,9 @@ sub cfg_paren_end {   # index of the ) that closes the ( at $pos, skipping quote
   my $pos = $_[1]; my $n = length $_[0]; my $lim = $pos + 20000 < $n ? $pos + 20000 : $n;
   for (my $k = $pos + 1; $k < $lim; $k++) { my $c = substr($_[0], $k, 1); if ($c eq '\\') { $k++; next } return $k if $c eq "\x60" }
   return $lim;
-}sub cfg_body_subs {   # bodies of the command substitutions that run inside an unquoted here-document
+}sub cfg_body_subs {   # bodies of the command substitutions that run inside an unquoted here-document: at most 301, one past the limit of 300, so a body left out always trips that limit where they are counted
   my $t = shift // ''; my @b; my ($n, $k) = (length $t, 0);
-  while ($k < $n && @b < 200) {
+  while ($k < $n && @b < 301) {
     my $c = substr($t, $k, 1);
     if ($c eq '\\') { $k += 2; next }
     if ($c eq '$' && substr($t, $k + 1, 1) eq '(') { my $e = cfg_paren_end($t, $k + 1); push @b, substr($t, $k + 2, $e - $k - 2); $k = $e + 1; next }
@@ -3108,10 +3113,10 @@ sub bash_config_gate {   # D2 for Bash and Monitor: writes to settings files or 
   %CFG_FLAG = (); %CFG_LINKS = (); %PT_STATC = (); %CFG_LIVE = (); $CFG_UNKCWD = 0; $CFG_GDIRTY = 0; $CFG_GITEND = undef; $CFG_DOTS = ($cmd =~ /g_*l_*o_*b_*d_*o_*t_*s|d_*o_*t_*g_*l_*o_*b|\((?:#q)?[A-Za-z.^\/=@*+<>0-9-]*D[A-Za-z.^\/=@*+<>0-9-]*\)/i) ? 1 : 0;
   my ($h) = cfg_hits($cmd, $cwd);
   if (!$h) {
-    %CFG_RPC = ();
+    %CFG_RPC = (); delete $CFG_FLAG{nsub};   # each pass counts the substitutions it follows on its own, so the limit of 300 holds per pass (the two passes together tripped it at 151)
     my @o = eval { cfg_opaque($cmd, $cwd) };
-    if ($@) { note_error('known-readers pass failed: ' . substr($@, 0, 200)); @o = cfg_innocent($cmd) ? () : (['a settings or guard path (code-guard could not finish checking this command)', 'unparsed command', 'opaque', 'this command']) }   # a failure of the check treats a command that could name one as a change
-    elsif (!@o && $CFG_FLAG{capped} && ($CFG_FLAG{hidden} || $CFG_FLAG{nr}) && !cfg_innocent($cmd)) { @o = (['a settings or guard path (code-guard hit a limit while checking this command: ' . $CFG_FLAG{capped} . ')', 'the command', 'opaque', $CFG_FLAG{nr} // 'a command it could not read']) }
+    if (my $err = $@) { note_error('known-readers pass failed: ' . substr($err, 0, 200)); my ($lim) = $err =~ /\Aknown-readers pass over its (.+?)\n?\z/s; @o = cfg_innocent($cmd) ? () : ([defined $lim ? "it went over its $lim" : 'an error stopped the check', 'the command', 'unchecked']) }   # a failure of the check treats a command that could name one as a change
+    elsif (!@o && $CFG_FLAG{capped} && ($CFG_FLAG{hidden} || $CFG_FLAG{nr}) && !cfg_innocent($cmd)) { @o = (['it hit a limit: ' . $CFG_FLAG{capped}, 'the command', 'unchecked']) }
     ($h) = @o;
   }
   return undef unless $h;
