@@ -1348,6 +1348,8 @@ eval {{
       ['file at a full SHA, a dot segment that replaces the ref (G14-2)', 'Bash', "curl -s $RAW/release/../\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt'],
       ['file at a branch, a percent-encoded path (G14-2)', 'Bash', "curl -s $RAW/release/%61.txt", 'hint', 'CL show origin/release:a.txt'],
       ['file at a branch, an encoded slash in a contents API path (G14-2)', 'Bash', "$gh '$R/contents/src%2Fb.txt?ref=release'", 'hint', 'CL show origin/release:src/b.txt'],
+      ['file at a full SHA, the raw.github.com host (G14-3)', 'Bash', "curl -sL https://raw.github.com/example-org/fam-repo/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
+      ['file at a branch, the raw.github.com host (G14-3)', 'Bash', "wget -qO- https://raw.github.com/example-org/fam-repo/release/a.txt", 'hint', 'CL show origin/release:a.txt'],
       ['file at a full SHA, raw URL with no scheme', 'Bash', "curl -sL raw.githubusercontent.com/example-org/fam-repo/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a full SHA, raw URL with a user and token before the host', 'Bash', "curl -s https://x-access-token:abc${AT}raw.githubusercontent.com/example-org/fam-repo/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['commit page at a SHA, a user before the host', 'Bash', "curl -s https://tok${AT}github.com/example-org/fam-repo/commit/\@c3\@", 'deny', 'CL show --stat @c3@.'],

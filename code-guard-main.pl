@@ -286,6 +286,7 @@ sub url_norm {   # a GitHub URL as the rule-1 patterns read it: https:// before 
   my $u = shift // '';
   my ($sch, $host, $port, $rest) = $u =~ m{\A(?:([A-Za-z][A-Za-z0-9+.-]*)://)?(?:[^/?#\s\@]*\@)?([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\.?(?::(\d*))?([/?#].*)?\z}s or return $u;
   my $h = lc $host; return $u unless $h =~ /(?:\A|\.)(?:github\.com|githubusercontent\.com)\z/;
+  $h = 'raw.githubusercontent.com' if $h eq 'raw.github.com';   # the old raw host, which sends its reads on to the new one (review G14-3)
   $sch = lc($sch // 'https'); return $u unless $sch eq 'https' || $sch eq 'http';
   $port = undef if defined $port && ($port eq '' || $port eq ($sch eq 'https' ? '443' : '80'));
   return "$sch://$h" . (defined $port ? ":$port" : '') . ($rest // '');
