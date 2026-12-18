@@ -27,6 +27,7 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 13 adds W1: the guard walks and compares every path it checks with the path helper, so on Windows one file in any spelling is one path. Lane run 50348144971 (with F5 on top, which is not in this batch): Linux 1331 passed, 2 failed, 3 skipped; Windows 1311 passed, 5 failed, 12 skipped. W1's five new cases pass on both and fail at the commit before; the failures are F18-07 to F18-10 (above) and one F5 check.
 - Batch 13 on this branch (run 50354254446): macOS 1367 passed, 0 failed, 4 skipped, the first macOS run since batch 8; Linux 1366 passed, 2 failed, 3 skipped; Windows 1347 passed, 4 failed, 12 skipped. The failures are F18-07 to F18-10 only, as in batch 11.
 - Batch 14 fixes that clash: every system's managed settings locations are protected on every system, each with its own letter-case rule (X2). Lane run 50355052269: Linux 1368 passed, 0 failed, 3 skipped; Windows 1351 passed, 0 failed, 12 skipped. Its red-check failed exactly F18-07, F18-08 and the two new X2 checks on Linux, and those plus F18-09 and F18-10 on Windows.
+- Batch 15 adds F5: the launcher compares the session's folder with the root by the path key, so on Windows `D:\x\sub` lies under a root written `D:/x` or `/d/x`. Lane run 50354214442: Linux 1369 passed, 2 failed, 3 skipped; Windows 1350 passed, 4 failed, 12 skipped; the failures are F18-07 to F18-10, fixed in batch 14. Its 3 new checks pass on both and fail at the commit before. Batch 14 got no run of its own: this push replaced it before a runner took it.
 
 ## How to check
 
@@ -38,7 +39,7 @@ perl selftest.pl .
 
 Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check that passes there and fails here is a regression. Each commit message says what it fixes and why.
 
-## Fixed on this branch (38 findings, P1 and P2, plus 1 found while fixing, plus 1 from the macOS review)
+## Fixed on this branch (39 findings, P1 and P2, plus 1 found while fixing, plus 1 from the macOS review)
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
@@ -84,6 +85,7 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | F44 | low | A 1-2 s timing margin can fail a correct guard's install gate on a slow or busy machine. | cf9e388e23d8 |
 | F45 | low | The install gate checks the exit code only, not the expected number of checks. | fcecc14ee851 |
 | F25 | low | Three small mismatches with INSTALL.md: the External calls line check, the known-reader list, and the guard's own dry-run and render commands. | 5e9d048a2f42, 41daf61ffd16 |
+| F5 | medium | The launcher compares the root as an exact string, so a differently spelled root turns the guard off. | bccefa9d3964 |
 
 ## Other work on this branch
 
@@ -117,11 +119,10 @@ Doc corrections, in one commit:
 From the macOS review of F1 to F6, one commit each:
 - R5: the check counts in INSTALL.md and in this file.
 
-## Covered by the cross-platform port (2)
+## Covered by the cross-platform port (1)
 
 | Item | Severity | What is wrong |
 |---|---|---|
-| F5 | medium | The launcher compares the root as an exact string, so a differently spelled root turns the guard off. |
 | F24 | low | PowerShell gets only a plain-text settings check, which no doc describes. |
 
 ## Added to this round on 2026-12-18 (8)
