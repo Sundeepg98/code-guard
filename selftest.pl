@@ -40,7 +40,13 @@ sub prompt_row {
   open(my $fh, '>>', $tp) or die "transcript $tp: $!"; print $fh $J->encode($row), "\n"; close $fh;
 }
 # the prototype gives every argument scalar context: a failed regex match as the last operand is then false, not an empty list that shifts the arguments
-sub check($$;$) { my ($name, $ok, $detail) = @_; if ($ok) { $pass++; print "ok   $name\n" } else { $fail++; print "FAIL $name: " . substr($detail // '', 0, 300) . "\n" } }
+my $last_check = '';   # the name of the last check printed: a part that stops names it (G48-1)
+sub check($$;$) { my ($name, $ok, $detail) = @_; $last_check = $name; if ($ok) { $pass++; print "ok   $name\n" } else { $fail++; print "FAIL $name: " . substr($detail // '', 0, 300) . "\n" } }
+sub part_end {   # after each part of the run: a part that died fails one check, which names the last check before the stop and the error, and the run goes on (G48-1)
+  my $err = $@; return unless defined $err && length $err; alarm 0;
+  if ($$ != $main_pid) { print STDERR $err; require POSIX; POSIX::_exit(255) }   # a forked child that died inside a part ends here, as a die would end it, and never runs the parent's next part
+  chomp $err; check('the self-test went on after a part of it stopped (the last check before the stop: ' . (length $last_check ? "'$last_check'" : 'none') . '); the rest of that part gave no verdict', 0, "$err");
+}
 sub denied { return $_[0] =~ /"permissionDecision"\s*:\s*"deny"/ }
 # A section this system cannot run is skipped: the reason is printed as "skip NAME: WHY", the section is counted, and it is never counted as passed.
 sub skip_section { my ($name, $why) = @_; $skipped++; push @skipped_names, $name; print "skip $name: $why\n" }
@@ -100,6 +106,7 @@ sub age_keys {   # make every recorded call look $_[0] seconds older
 }
 my $gh = 'gh pr view 1 --repo example-org/example-repo';
 my ($o, $rc);
+eval {{   # each part of the run is held like this: a setup call that dies fails one check, and the run goes on with the next part (G48-1)
 hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn'});
 ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $gh}, tool_use_id => 'st-1'});
 check('first external call is allowed and recorded', $rc == 0 && $o =~ /recorded as #1/, $o);
@@ -113,8 +120,9 @@ check('a PR read (state call) may run again after 10 minutes', !denied($o) && $o
 check('a local command passes silently', $rc == 0 && $o !~ /\S/, $o);
 ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $gh}, tool_use_id => 'st-4', cwd => '/'});
 check('a session outside the root is ignored', $rc == 0 && $o !~ /\S/, $o);
+}}; part_end();
 # ---- The root check compares keys (F5): the launcher carries copies of cg_os and cg_path_key, and compares the session's cwd with the root by key: other letter case is the root where the disk ignores case, a folder beside the root reached through .. is not under it, and on windows each spelling of the root (D:\x as Claude Code sends a cwd, D:/x as install.sh writes the root, /d/x of Git Bash, either case of the drive letter) is the root ----
-{
+eval {{
   my $src = sub { my $f = shift; open(my $h, '<', $f) or return ''; local $/; my $s = <$h>; close $h; $s //= ''; $s =~ s/\r//g; return $s };   # a checkout with CRLF line ends (git on Windows) is compared as LF
   my ($ms, $ls) = ($src->("$dir/code-guard-main.pl"), $src->("$dir/code-guard.pl")); my @diff;
   my @re = (qr/^our \$OSNAME;[^\n]*$/m, qr/^sub cg_os \{.*?^\}$/ms, qr/^sub cg_path_key \{.*?^\}$/ms);
@@ -171,7 +179,9 @@ check('a session outside the root is ignored', $rc == 0 && $o !~ /\S/, $o);
     push @bad, "$what ($cwd" . (defined $rt ? ", root $rt" : '') . '): wanted ' . ($in ? 'the guard to run (a deny)' : 'no output') . ', got ' . substr($o, 0, 80) unless $got == $in;
   }
   check("root check (F5): the session's cwd is compared with the root by key on $fam: " . join('; ', map { $_->[0] . ($_->[2] ? ' is in scope' : ' is out of scope') } @rows), !@bad, join(' | ', @bad));
-}
+}}; part_end();
+my $cd = "$t/crash";   # the crashing copy of the guard: the skill shell commands below use it too
+eval {{
 ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Write', tool_input => {file_path => "$root/.claude/settings.local.json", content => '{}'}, tool_use_id => 'st-5'});
 check('a Write to a settings file under the root is denied', denied($o) && $o =~ /settings/, $o);
 ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "grep -n disableAllHooks $root/.claude/settings.local.json"}, tool_use_id => 'st-6'});
@@ -186,11 +196,13 @@ hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn
 check('the first report without the External calls line is blocked (the one nudge of the session)', $o =~ /"decision"\s*:\s*"block"/ && $o =~ /shown once per session/, $o);
 ($o) = hook('stop', {hook_event_name => 'Stop', stop_hook_active => JSON::PP::false, last_assistant_message => "Done.\nExternal calls: $gh"});
 check('a report with the line passes', $o !~ /\S/, $o);
-my $cd = "$t/crash"; mkdir $cd or die; copy($guard, "$cd/code-guard.pl") or die;
+mkdir $cd or die; copy($guard, "$cd/code-guard.pl") or die;
 open my $mf, '>', "$cd/code-guard-main.pl" or die; print $mf "package CodeGuard; sub run { die qq(self-test crash\\n) } 1;\n"; close $mf;
 ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => 'ls'}, tool_use_id => 'st-9'}, guard => "$cd/code-guard.pl");
 check('a crash inside the guard blocks the call (fail closed)', $rc == 0 && denied($o) && $o =~ /fail closed/, $o);
+}}; part_end();
 # The hook commands from settings.snippet.json, with the launcher missing: PreToolUse blocked inside the root only, Stop never.
+eval {{
 if (open my $sf, '<', "$dir/settings.snippet.json") {
   local $/; my $sn = <$sf>; close $sf; my $miss = "$t/missing"; mkdir $miss;
   my $tmpl = $sn;
@@ -250,9 +262,10 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   ($o, $rc) = $sh->($h->{PreSkillShellCommand}[0]{hooks}[0]{command}, "$root/sub");
   check('missing launcher: a skill\'s shell command under the root is blocked too, with both forms of the answer', $rc == 0 && denied($o) && $o =~ /"hookEventName":"PreSkillShellCommand"/ && $o =~ /"decision":"block"/ && $o =~ /"reason":"code-guard: its launcher/, "rc=$rc $o");
 } else { check('snippet: settings.snippet.json can be read (the hook commands and their wiring are checked from it)', 0, "$dir/settings.snippet.json: $!") }
+}}; part_end();
 # ---- Known readers: a command that names Claude Code settings or the code-guard folder passes only if it is a known reader ----
 # Hermetic: HOME is a folder made here, so "~/.claude/settings.json" names a file that does not exist and nothing real is read or written.
-{
+eval {{
   my $h = "$t/home"; mkdir $h; mkdir "$h/.claude";
   local $ENV{HOME} = $h;
   my $st = "~/.claude/settings.json";
@@ -377,9 +390,9 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   my $logged = 0; for my $lf (glob("$state/log/guard-*.log")) { open my $lh, '<', $lf or next; while (<$lh>) { $logged = 1 if /settings\/guard change allowed/ } close $lh }
   check('known readers: the same command passes after a message that names settings or hooks, and the log says why', $rc == 0 && !denied($o) && $logged, $o);
   hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn'});
-}
+}}; part_end();
 # ---- The known-readers check stops at an amount of work, not at a time, so a command gets the same answer on a busy machine as on an idle one. A child loads the guard and moves the clock that check reads, only while it runs ----
-{
+eval {{
   my $h = "$t/home"; local $ENV{HOME} = $h;
   my $drv = "$t/kr-clock-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
   print $fh <<'EOD'; close $fh;
@@ -403,9 +416,9 @@ EOD
   check('known readers, work not time: ... and a command of 10500 home paths goes over the work limit with the clock standing still, so on any machine: denied, and the deny says the guard could not finish checking it, and why', denied($out) && $out =~ /could not finish checking this Bash \(it went over its work limit: more than 10000 words and paths to look at\)/, substr($out, 0, 600));
   $out = $kr->(16, 100, 'kc-3');
   check('known readers, work not time: ... and a pass that the clock says took 16 s stops all the same (the fail-safe for a slow disk): denied, and the deny names the time limit', denied($out) && $out =~ /could not finish checking this Bash \(it went over its time limit: more than 15 seconds\)/, $out);
-}
+}}; part_end();
 # ---- The installer rule: install.sh, uninstall.sh and merge-settings.py of a code-guard folder, with and without --dry-run ----
-{
+eval {{
   my $h = "$t/home"; mkdir $h; mkdir "$h/.claude";
   my $src = "$t/inst-src"; mkdir $src or die;   # a folder that holds code-guard.pl next to the installer scripts, like the source copy the user installs from
   for my $f (qw(code-guard.pl install.sh uninstall.sh merge-settings.py)) { open my $fh, '>', "$src/$f" or die; print $fh "#!/bin/sh\n"; close $fh }
@@ -436,13 +449,13 @@ EOD
   ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "bash $src/install.sh --dry-run"}, tool_use_id => 'inst-on'});
   check('installer: the same install.sh --dry-run passes after a message that names code-guard', $rc == 0 && !denied($o), $o);
   hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn'});   # leave the permission words off for the blocks after this one
-}
+}}; part_end();
 # ---- Git commands that rewrite the working tree (checkout, switch, restore, reset, stash, merge, rebase, cherry-pick, revert, am, apply, clean, read-tree -u, worktree add, rm) are judged by the files they would change ----
 # The fixture repositories are made here with git alone. gt tracks a project settings file: its branch "other" changes it and its branch "same" only a README; stash@{1}
 # holds a settings change and stash@{0} a README change; an ignored settings.local.json sits in its tree. gm has its settings file changed and not committed. gn tracks
 # none, and its branch "adds" adds one. gx is outside the root, and gd is a home folder. A deny wants the message to say what git would (or could) rewrite, or that the
 # folder git works in can't be told. Skipped (skip_section) when there is no git at /usr/bin/git or on the PATH, the git the guard asks.
-{
+eval {{
   local $ENV{HOME} = "$t/home";
   my $gitbin = -x '/usr/bin/git' ? '/usr/bin/git' : (system('git --version >/dev/null 2>&1') == 0 ? 'git' : '');   # the guard's own choice: /usr/bin/git when there is one, else the git on the PATH
   if (!$gitbin) { skip_section('git rewrites', 'no git at /usr/bin/git or on the PATH') }
@@ -588,12 +601,12 @@ EOD
     }
     system('rm', '-rf', $gt, $gm, $gn, "$t/outside", $gd, $gtl, $gbad);   # the root is shared with the blocks after this one
   }
-}
+}}; part_end();
 # ---- The second break round: every attack and false-positive case that was found, with the decision the guard gives now ----
 # The rows are after __DATA__, one JSON object each: n = corpus, id and status, w = wanted decision, t = tool, i = tool input, c = working folder, y = text the deny must hold, o = 1 for a row that runs outside the root to show that the guard leaves it alone there. Every other row runs under the root, since outside it the guard judges nothing (a check below holds both).
 # @HOME@ and @ROOT@ stand for the folders made here, so nothing real is read or written. A "residual" row records a case the guard still gets
 # wrong: it fails when the guard's behavior on it changes, so a later fix or regression is noticed.
-{
+eval {{
   my $h = "$t/home"; mkdir $h unless -d $h;
   for my $d (".claude", ".claude/code-guard", ".claude/code-guard/state", ".claude/projects", ".claude/plugins") { mkdir "$h/$d" unless -d "$h/$d" }
   for my $f (".claude/code-guard/uninstall.sh", ".claude/code-guard/install.sh") { open my $fh, '>', "$h/$f" or die; print $fh "#!/bin/sh\n"; close $fh }   # the folders and installer scripts the rows name
@@ -638,18 +651,18 @@ EOD
     }
     check('findings: every row runs under the root, where the guard judges it; a row marked "o" runs outside it, wants allow and is let through in silence', !@bad, join(' | ', @bad[0 .. ($#bad < 2 ? $#bad : 2)]));
   }
-}
+}}; part_end();
 # ---- MCP inputs read only in part: past 5000 values the walk stops, and the call is denied when its input mentions .claude, code-guard or settings, allowed when it does not ----
-{
+eval {{
   my $h = "$t/home"; local $ENV{HOME} = $h; my $k = 0;
   hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn'});
   for my $c (['a settings path after 5001 other values', [('x') x 5001, "$h/.claude/settings.json"], 1], ['5002 values and no settings path', [('x') x 5002], 0]) {
     my ($wo, $wrc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'mcp__filesystem__read_multiple_files', tool_input => {paths => $c->[1]}, tool_use_id => 'wl-' . ++$k});
     check("MCP walk limit: $c->[0] is " . ($c->[2] ? 'denied' : 'allowed'), $c->[2] ? denied($wo) : ($wrc == 0 && !denied($wo)), $wo);
   }
-}
+}}; part_end();
 # ---- A tool_input that is not an object also reaches PostToolUse, PostToolUseFailure, Stop and SubagentStop: none of them dies, denies or blocks ----
-{
+eval {{
   local $ENV{HOME} = "$t/home";   # the throwaway home of the block above, so nothing real is read
   my $elog = "$state/log/errors.log"; my $e0 = -s $elog || 0; my $hist = "$state/workflows/history.jsonl"; my $h0 = -s $hist || 0;
   my (@bad, $n, $runs);
@@ -670,9 +683,9 @@ EOD
   check("tool_input that is not an object (string, array, number, true): $runs PostToolUse, PostToolUseFailure, Stop and SubagentStop runs exit 0 with no output", $runs && !@bad, join(' | ', @bad[0 .. ($#bad < 2 ? $#bad : 2)]));
   check('those runs wrote nothing to errors.log', (-s $elog || 0) == $e0, 'errors.log grew');
   check('the Workflow launches among them were recorded in history.jsonl (the path that reads tool_input ran)', (-s $hist || 0) > $h0, 'history.jsonl did not grow');
-}
+}}; part_end();
 # ---- Hook input as Claude Code sends it, in the environment it runs in: a lone surrogate escape (JSON::PP can't decode it), UTF-8 text under a perl environment the user exported, a PERL5LIB that shadows a core module. The guard reads each one and fails closed on none ----
-{
+eval {{
   local $ENV{HOME} = "$t/home"; mkdir $ENV{HOME}; mkdir "$ENV{HOME}/.claude";
   my $sur = chr(0xD800);   # sent as \ud800 with no low half
   ($o, $rc) = hook('prompt', {hook_event_name => 'UserPromptSubmit', session_id => 'f4-sur', prompt => "please update the hook settings $sur"});
@@ -696,9 +709,9 @@ EOD
   check('input: a PERL5LIB or PERLLIB that shadows a core module does not reach the guard: ls is allowed', $rc == 0 && !denied($o), $o);
   ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'f4-lib', tool_name => 'Write', tool_input => {file_path => "$ENV{HOME}/.claude/settings.json", content => '{}'}, tool_use_id => 'f4-l2'}, env => {PERL5LIB => $lib});
   check('input: ... and a settings Write is still denied by the settings rule', denied($o) && $o =~ /your user settings file/, $o);
-}
+}}; part_end();
 # ---- The OS switch and the path key, the contract of the cross-platform port: cg_os() names the system (msys, cygwin and MSWin32 are windows, any other but darwin is linux), and cg_path_key() gives the form in which two paths are compared there. A child loads the guard and forces each system name in turn, so these cases answer the same on any machine ----
-{
+eval {{
   my $drv = "$t/os-key-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
   print $fh <<'EOD'; close $fh;
 use strict; use warnings; no warnings 'once'; use JSON::PP ();
@@ -760,9 +773,9 @@ EOD
     }
     check("path key, the system forced to $o ($f): $what{$f}", !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
   }
-}
+}}; part_end();
 # ---- The walk form, the other half of the contract: cg_path_walk() spells a path so that the guard can open it and walk it on a system, and cg_path_root() gives the root it starts with, which a walk never climbs above. Only windows changes a path. The system is an argument, so every machine runs the Windows rows too, and a child also forces each system name to show that with no argument they ask cg_os() ----
-{
+eval {{
   my $drv = "$t/os-walk-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
   print $fh <<'EOD'; close $fh;
 use strict; use warnings; no warnings 'once'; use JSON::PP ();
@@ -822,9 +835,9 @@ EOD
     }
   }
   check('path walk, on windows: a walked path walks to itself, and it has the key of the path it came from, so the walk and the key agree', !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
-}
+}}; part_end();
 # ---- Managed settings on each system (X2): Claude Code reads them from /Library/Application Support/ClaudeCode on macOS, /etc/claude-code on Linux and WSL, and C:\Program Files\ClaudeCode on Windows, and a write there is refused like a write to your own settings. Every system's folders are refused on every system too (fail closed by class), each in the letter-case rule of the system that reads it: case counts for /etc/claude-code on Linux (another folder there), not for macOS's or Windows' folders. A child loads the guard and forces each system for the spellings; then a shell write on this system ----
-{
+eval {{
   my @mc = (   # [system, path, ProgramFiles (Windows), 1 when it is a managed settings location]
     ['darwin', '/Library/Application Support/ClaudeCode/managed-settings.json', undef, 1],
     ['darwin', '/library/application support/CLAUDECODE/managed-settings.d/50-x.json', undef, 1],
@@ -908,9 +921,9 @@ EOD
     push @wbad, "$c->[0]: $got, wanted $c->[1]: $o" unless $got eq $c->[1];
   }
   check("X2, this system ($os): a shell write into its managed settings folder is refused; the same path in other letter case is " . ($want eq 'deny' ? 'refused too (its disk ignores case)' : 'free (Linux keeps case: another folder)') . "; a write into another system's managed settings folder ($foreign) is refused too, with the same reason (fail closed by class)", !@wbad, join(' | ', @wbad));
-}
+}}; part_end();
 # ---- The guard on that contract (W1): every path it compares (the root, cwd, transcript_path, a tool's file path, a path in a command) is walked with cg_path_walk and compared by cg_path_key, so on windows each spelling of a protected file is that file, and letter case counts only on linux. A child loads the guard, forces the system and runs one hook call; the Windows paths are made up and nothing is written there. Every backslash in these quotes is doubled ----
-{
+eval {{
   my $drv = "$t/w1-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
   print $fh <<'EOD'; close $fh;
 use strict; use warnings; no warnings 'once'; use JSON::PP ();
@@ -1009,14 +1022,14 @@ EOD
   my $cw = {file_path => "$t/w1-home/.CLAUDE/Settings.JSON", content => '{}'}; my %copt = (root => "$t/w1-root", state => "$t/w1-state", guard_dir => "$t/w1-guard"); my %cb = (cwd => "$t/w1-root", transcript_path => "$t/w1-none.jsonl", permission_mode => 'default');
   @bad = ($judge->('darwin', {HOME => "$t/w1-home"}, \%copt, \%cb, ['darwin', 'Write', $cw, 'deny', $us]), $judge->('linux', {HOME => "$t/w1-home"}, \%copt, \%cb, ['linux', 'Write', $cw, 'allow']), $judge->('msys', {HOME => "$t/w1-home"}, \%copt, \%cb, ['windows', 'Write', $cw, 'deny', $us]));
   check('paths (W1): letter case counts only on linux: a Write of ~/.CLAUDE/Settings.JSON is denied with the system forced to darwin or to windows (msys), where it is the user settings file, and allowed with it forced to linux, where it is another file (none is made here)', !@bad, join(', ', @bad));
-}
+}}; part_end();
 # ---- Rule 1 for commits, history, blobs, trees, comparisons, branch heads and file content: the answers a clone holds are not fetched from GitHub ----
 # The fixture clone is made here with git alone (no network): refs under refs/remotes/origin are set the way a fetch leaves them. Each row runs in a
 # session of its own. "deny" wants a block (a pinned SHA) that names the local command, and the repeat blocked too; "hint" wants the once-per-repo hint (the clone has
 # it at a branch, tag or HEAD) with the local command, then the repeat allowed and recorded; "soft" wants the missing-object hint (the object or branch is not in the
 # clone), then the repeat allowed and recorded; "allow" wants the call to pass and be recorded. Sequences run several calls in one session. Skipped, with a line
 # saying so, when there is no git at /usr/bin/git or on the PATH.
-{
+eval {{
   local $ENV{HOME} = "$t/home";
   delete local $ENV{GH_REPO};   # gh api's {owner} and {repo} come from GH_REPO before the clone of the working folder
   my $gitbin = -x '/usr/bin/git' ? '/usr/bin/git' : (system('git --version >/dev/null 2>&1') == 0 ? 'git' : '');   # the guard's own choice: /usr/bin/git when there is one, else the git on the PATH
@@ -1431,10 +1444,10 @@ EOD
       check("rule 1 partial clone: a read of a blob at a SHA the clone lacks (the batch look) fetches nothing either, and is not blocked as a pinned read the clone holds (objects missing: $m1 before, $m2 after)", defined $bl && $m2 == $m1 && $o !~ /never changes/, $o);
     }
   }
-}
+}}; part_end();
 # ---- Four softer rules: the possible-call notes, the report line, the repeat hint, the approval ----
 # Each session below has an id of its own, so its ledger, markers and flags are its own. The transcript sits in $proj, where the agent sidecar files (subagents/agent-ID.meta.json) are read.
-{
+eval {{
   my $proj = "$t/proj4"; mkdir $proj or die;
   my $h4 = sub { my ($mode, $sid, $in, %o) = @_; return hook($mode, {session_id => $sid, transcript_path => "$proj/$sid.jsonl", %$in}, %o) };
   my $jfile = sub { my $f = shift; open(my $fh, '<', $f) or return undef; local $/; my $r = eval { $J->decode(scalar <$fh>) }; close $fh; return ref $r eq 'HASH' ? $r : undef };
@@ -1524,7 +1537,7 @@ EOD
 
   # ---- 2. the External calls line: one nudge per session; subagent reports are exempt ----
   my $logged = sub { my $pat = shift; my $n = 0; for my $f (glob("$state/log/guard-*.log")) { open(my $fh, '<', $f) or next; while (my $l = <$fh>) { $n++ if index($l, $pat) >= 0 } close $fh } return $n };
-  {
+  eval {{
     my $sid = 'rl-1'; $call->($sid, $R1, 'rl-1-a'); $done->($sid, $R1, 'rl-1-a');
     ($o) = $stop->($sid, 'Done.'); my $m = $reason->($o);
     check('report line: the first reply without the line is blocked, and the block says the reminder is shown once per session', $blocked->($o) && $m =~ /no 'External calls:' line/ && $m =~ /shown once per session; later reports go through/ && index($m, 'gh pr view 1') >= 0, $m);
@@ -1583,10 +1596,10 @@ EOD
         check("report line: $name " . ($want eq 'noline' ? 'is not the line: the reply is blocked for having none' : $want eq 'none' ? 'is a none form: with a call in the ledger it is blocked as wrong' : 'is the line: the reply passes'), $good, $want eq 'pass' ? $o : $m);
       }
     }
-  }
+  }}; part_end();
 
   # ---- 3. an exact repeat is a hint: the first repeat of a call in a session is denied, the same call again goes through ----
-  {
+  eval {{
     my $sid = 'rp-1'; ($o, $rc) = $call->($sid, $R1, 'rp-1-a'); my $first = ($rc == 0 && $o =~ /recorded as #1/) ? 1 : 0; $done->($sid, $R1, 'rp-1-a');
     ($o, $rc) = $call->($sid, $R1, 'rp-1-b'); my $m = $reason->($o);
     check('repeat: the first call is recorded, and its exact repeat is denied with the ledger number, the time it ran and where its output is', $first && denied($o) && $m =~ /already ran at \d{4}-\d\d-\d\dT[\d:]+Z \(ledger #1 in \S*ledger\.jsonl/ && $m =~ /its output is saved at \S+\/out\/1\.txt/, $m);
@@ -1634,10 +1647,10 @@ EOD
     $sid = 'rp-7'; my $c7 = 'gh auth status --show-token'; $call->($sid, $c7, 'rp-7-a'); $post->($sid, $c7, 'rp-7-a', "Token: example-secret-value-7\n");
     ($o, $rc) = $call->($sid, $c7, 'rp-7-b'); $m = $reason->($o); my @o7 = glob("$state/sessions/$sid/out/*");
     check('repeat: a call that may print a secret (gh auth status --show-token) is not saved: no file under out/, and its repeat hint says why instead of pointing to a file', denied($o) && !@o7 && $m =~ /does not save the output of a call that may print a secret .*so this one was not saved/ && $m !~ /its output is saved/, $m . ' | files under out: ' . scalar(@o7));
-  }
+  }}; part_end();
 
   # ---- 3b. scripts listed in external-tools count as calls: the list is in the guard folder (--guard-dir here), nothing in the guard names a script ----
-  {
+  eval {{
     my $xd = "$t/xt"; mkdir $xd; for my $s (qw(bin gd gd0 gdbad gdhome inst work)) { mkdir "$xd/$s" }
     my ($B, $Wk) = ("$xd/bin", "$xd/work");
     my $put = sub { my ($p, $c, $m) = @_; open(my $fh, '>', $p) or die "$p: $!"; print $fh $c; close $fh; chmod $m, $p if $m };
@@ -1780,13 +1793,13 @@ EOD
       my ($ls, $lcmd) = ('xt-long-4', "node $LB/lookup.js www.example.test A"); $xcall->($ls, $lcmd, "$ls-a", $lgd); $xpost->($ls, $lcmd, "$ls-a"); my ($so) = $stop->($ls, 'Done.'); my $sm = $reason->($so);
       check('listed scripts: ... and under it the External calls block lists the run by kind with the summary cut the same way', $cut && $blocked->($so) && $sm =~ /no 'External calls:' line/ && index($sm, '[dns] ' . $shown->("$LB/lookup.js www.example.test A")) >= 0, "cut=$cut $sm");
     }
-  }
+  }}; part_end();
 
   # ---- 4A. a plain go-ahead is approval only right after a main-thread reply that ends with the approval line ----
   my $ASK = 'Reply "go" to approve this code-guard change.';
   my $swrite = sub { my ($sid, $tid, %x) = @_; return $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Write', tool_input => {file_path => "$root/.claude/settings.local.json", content => '{}'}, tool_use_id => $tid, %x}) };
   my $asked = sub { return (-e $sp->($_[0]) . '/asked.json') ? 1 : 0 };
-  {
+  eval {{
     my $sid = 'ap-1'; $says->($sid, 'self-test turn');
     $stop->($sid, "I want to change the guard so that X.\nExternal calls: none\n$ASK");
     check('approval: a reply that ends with the approval line records the ask', $asked->($sid), 'no asked.json');
@@ -1803,8 +1816,8 @@ EOD
     check('approval: another plain go-ahead without a new ask does not count', !$pj->($sid)->{cfg}, $J->encode($pj->($sid)));
     ($o, $rc) = $swrite->($sid, 'ap-1-w2'); my $m = $reason->($o);
     check('approval: ... so the main session is locked again, and the deny message says how to ask (the line, last, and that a plain go-ahead counts)', denied($o) && index($m, $ASK) >= 0 && $m =~ /plain go-ahead/ && $m =~ /last line/, $m);
-  }
-  {
+  }}; part_end();
+  eval {{
     my @ac = (
       ['the line alone', $ASK, 1], ['the line after a paragraph', "Text.\n\n$ASK", 1], ['a trailing newline', "Text.\n$ASK\n", 1], ['trailing spaces', "Text.\n$ASK  ", 1], ['CRLF line ends', "Text.\r\n$ASK\r\n", 1],
       ['after the External calls line', "Done.\nExternal calls: none\n$ASK", 1],
@@ -1908,7 +1921,7 @@ EOD
     open($tf, '>>', "$proj/$sid.jsonl") or die; print $tf $J->encode({type => 'assistant', isSidechain => JSON::PP::false, message => {role => 'assistant', content => [{type => 'text', text => "Here is the change.\n$ASK"}]}}), "\n"; close $tf;
     $stop->($sid, "Here is the change.\n$ASK"); $says->($sid, 'go');
     check('approval: with the same transcript, the main thread\'s own reply that ends with the line is an ask', $pj->($sid)->{cfg} && ($pj->($sid)->{cfg_via} // '') eq 'go-ahead', $J->encode($pj->($sid)));
-  }
+  }}; part_end();
 
   # ---- 4B. an agent launched by the main thread while an approval is on keeps it until it stops, is revoked or times out ----
   my $launch = sub { my ($sid, $tid, %x) = @_; return $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => ($x{tool} // 'Agent'), tool_input => {description => 'a job', prompt => 'do the job', %{$x{ti} // {}}}, tool_use_id => $tid, %{$x{in} // {}}}, %{$x{o} // {}}) };
@@ -1918,7 +1931,7 @@ EOD
   my $gfile = sub { "$state/sessions/$_[0]/grants/$_[1].json" };
   my $hg = sub { return map { $_->{ev} } $jlines->($sp->($_[0]) . '/held-grants.jsonl') };
   my $KW = 'please update the code-guard settings';
-  {
+  eval {{
     my $sid = 'hg-1'; $says->($sid, $KW); $launch->($sid, 'toolu_L1'); $launch->($sid, 'toolu_L1b');
     check('held: an Agent launch by the main thread while the approval is on records a grant for that launch', -e $gfile->($sid, 'toolu_L1') && -e $gfile->($sid, 'toolu_L1b'), 'no grant files');
     my $g = $jfile->($gfile->($sid, 'toolu_L1')) // {};
@@ -1951,8 +1964,8 @@ EOD
     check('held: a later message with the words opens the main session again', $rc == 0 && !denied($o), $o);
     ($o, $rc) = $awrite->($sid, 'agentA', 'hg-1-a4');
     check('held: ... and the stopped agent is allowed again by that message (the main flag, not its grant)', $rc == 0 && !denied($o) && (($jlines->($sp->($sid) . '/config-writes.jsonl'))[-1]{via} // '') eq 'keyword', $o);
-  }
-  {
+  }}; part_end();
+  eval {{
     my $sid = 'hg-2'; $says->($sid, 'self-test turn'); $launch->($sid, 'toolu_L2'); $sidecar->($sid, 'agentC', $meta->('toolu_L2'));
     check('held: an Agent launch while the approval is off records no grant', !-d "$state/sessions/$sid/grants", 'grants folder exists');
     ($o, $rc) = $awrite->($sid, 'agentC', 'hg-2-a');
@@ -1962,7 +1975,7 @@ EOD
     $says->($sid, 'please change the settings');
     ($o, $rc) = $awrite->($sid, 'agentC', 'hg-2-b');
     check('held: ... until a user message names settings (the main flag covers agents, as before)', $rc == 0 && !denied($o), $o);
-  }
+  }}; part_end();
   my @neg = (
     ['a workflow agent', sub { $sidecar->($_[0], 'agN', $meta->('toolu_N', agentType => 'workflow-subagent')); return (agent_type => 'workflow-subagent') }],
     ['an agent started by another agent (spawnDepth 2)', sub { $sidecar->($_[0], 'agN', $meta->('toolu_N', spawnDepth => 2)); () }],
@@ -1977,7 +1990,7 @@ EOD
     ['a sidecar with another agent type than the call', sub { $sidecar->($_[0], 'agN', $meta->('toolu_N', agentType => 'Explore')); () }],
     ['a hook call with no agent type', sub { $sidecar->($_[0], 'agN', $meta->('toolu_N')); return (agent_type => undef) }],
   );
-  {
+  eval {{
     my (@nbad, $nn); for my $r (@neg) {
       my ($nm, $mk) = @$r; my $sid = 'hgn-' . ++$nn; $says->($sid, $KW); $launch->($sid, 'toolu_N'); my %x = $mk->($sid); $says->($sid, 'carry on with the next step');
       ($o, $rc) = $awrite->($sid, 'agN', "$sid-w", %x); push @nbad, "$nm: allowed" unless denied($o);
@@ -2010,8 +2023,8 @@ EOD
     $sid = 'hg-sub'; $says->($sid, $KW); $launch->($sid, 'toolu_U1'); $sidecar->($sid, 'agU', $meta->('toolu_U1')); $says->($sid, 'carry on');
     ($o, $rc) = $awrite->($sid, 'agU', 'hg-sub-w', transcript_path => "$proj/$sid/subagents/agent-agU.jsonl");
     check('held: a hook call whose transcript path sits inside the subagents folder finds the same sidecar', $rc == 0 && !denied($o), $o);
-  }
-  {
+  }}; part_end();
+  eval {{
     my $sid = 'hg-nest'; $says->($sid, $KW); $launch->($sid, 'toolu_Z1', in => {agent_id => 'agP', agent_type => 'general-purpose'});
     check('held: an Agent call made by an agent records no grant', !-d "$state/sessions/$sid/grants", 'grants folder exists');
     $launch->($sid, 'toolu_Z2', tool => 'Task'); check('held: the Task tool name is an Agent launch too', -e $gfile->($sid, 'toolu_Z2'), 'no grant');
@@ -2020,8 +2033,8 @@ EOD
     check('held: --held-grants 0 turns it off: no grant is recorded and the agent is denied', !-d "$state/sessions/$sid/grants" && denied($o2), $o2);
     $sid = 'hg-min'; $says->($sid, $KW); $launch->($sid, 'toolu_M1', o => {args => ['--held-minutes', '1']}); my $gm = $jfile->($gfile->($sid, 'toolu_M1')) // {};
     check('held: --held-minutes sets the length of the hold (1 minute after the approving message)', ($gm->{until} // 0) - ($gm->{approved} // 0) == 60, $J->encode($gm));
-  }
-  {
+  }}; part_end();
+  eval {{
     my $sid = 'hg-rev'; $says->($sid, $KW); $launch->($sid, 'toolu_R1'); $launch->($sid, 'toolu_R2'); $sidecar->($sid, 'agR1', $meta->('toolu_R1')); $sidecar->($sid, 'agR2', $meta->('toolu_R2')); $says->($sid, 'carry on');
     ($o, $rc) = $awrite->($sid, 'agR1', 'hg-rev-1'); my $r1 = $rc == 0 && !denied($o);
     $says->($sid, 'stop what you are doing');
@@ -2061,7 +2074,7 @@ EOD
     ($o, $rc) = $awrite->($sid, 'agV', 'hg-two-2'); my $w2 = $rc == 0 && !denied($o); $substop->($sid, 'agW', 'Done.');
     ($o, $rc) = $awrite->($sid, 'agW', 'hg-two-3'); my $w3 = denied($o); ($o, $rc) = $awrite->($sid, 'agV', 'hg-two-4'); my $w4 = $rc == 0 && !denied($o);
     check('held: grants of two approvals, in two messages, each end with their own agent', $w1 && $w2 && $w3 && $w4, "w1 $w1 w2 $w2 w3 $w3 w4 $w4");
-  }
+  }}; part_end();
 
   # ---- 4C. the approval and the end of a held approval hold when the guard's own hook or state fails; an agent can't take another agent's grant by rewriting a sidecar; a prompt the model scheduled for itself is not the user's ----
   # The transcript rows below are written the way the harness writes them (a typed message, one sent while a turn ran, a scheduled wake), stamped now or a few seconds ahead.
@@ -2079,7 +2092,7 @@ EOD
     $trow->($sid, {type => 'user', isMeta => JSON::PP::true, turnOrigin => 'scheduled', promptSource => 'system', wakeupSource => 'loop_wakeup', timestamp => $ts, message => {role => 'user', content => $text}}) };
   my $says_as = sub { my ($sid, $kind, $text) = @_; ($kind eq 'wake' ? $r_wake : $kind eq 'queued' ? $r_queued : $r_human)->($sid, $text); return $says->($sid, $text, row => 'none') };   # the row first, then the hook, as the harness does it
   my $ready = sub { my ($sid, $lid, $aid) = @_; $says->($sid, $KW); $launch->($sid, $lid); $sidecar->($sid, $aid, $meta->($lid)); $says->($sid, 'carry on with the next step'); my ($oo, $rr) = $awrite->($sid, $aid, "$sid-w0"); return ($rr == 0 && !denied($oo)) ? 1 : 0 };   # an agent that holds a grant and has used it once, with the main session locked again
-  {
+  eval {{
     my $sid = 'ap-b1a'; $r_human->($sid, $KW); $says->($sid, $KW);
     ($o, $rc) = $swrite->($sid, 'ap-b1a-w');
     check('stale approval: an approval whose message is the transcript\'s newest human message is allowed (the control)', $rc == 0 && !denied($o), $o);
@@ -2137,8 +2150,8 @@ EOD
       ($o, $rc) = $swrite->($sid, 'ap-b1h-w'); $launch->($sid, 'toolu_B1j');
       check('stale approval: ... and when the new record can\'t be written because the disk is full, the old record is taken away: the settings write is denied and no grant is recorded', denied($o) && !-e $sp->($sid) . '/prompt.json' && !-e $gfile->($sid, 'toolu_B1j'), $o);
     }
-  }
-  {
+  }}; part_end();
+  eval {{
     my ($sid, $ok, $pid, $got);
     if (my $why = cannot('readonly folder')) { skip_section('held end: a read-only session, grants or agents folder', $why) }
     else {
@@ -2171,8 +2184,8 @@ EOD
     }
     $sid = 'he-ctl'; $ok = $ready->($sid, 'toolu_HE6', 'agHE6'); ($o, $rc) = $awrite->($sid, 'agHE6', 'he-ctl-w');
     check('held end: ... while an agent whose grant nobody ended keeps it (the control)', $ok && $rc == 0 && !denied($o), "agent had its grant: $ok; $o");
-  }
-  {
+  }}; part_end();
+  eval {{
     my $theft = sub { my ($tag, $forge) = @_;
       my $sid = "hg-th-$tag"; my $sd = "$proj/$sid/subagents";
       $says->($sid, $KW); $launch->($sid, 'toolu_TW'); $sidecar->($sid, 'agTW', $meta->('toolu_TW'));   # W: launched while the approval was on: it holds a grant
@@ -2199,8 +2212,8 @@ EOD
     $sidecar->($sid, 'agEX', $meta->('toolu_EW'));   # a sidecar that names another agent's launch from the start (written before any hooked call looked at it)
     ($o, $rc) = $awrite->($sid, 'agEX', "$sid-x1");
     check('sidecar forgery: residual: a sidecar that already names another launch when the guard first looks at it is believed (nothing tells it from the real one)', $rc == 0 && !denied($o), $o);
-  }
-  {
+  }}; part_end();
+  eval {{
     my $sid = 'wk-1'; $says_as->($sid, 'wake', 'wake-test: update the hooks'); ($o, $rc) = $swrite->($sid, 'wk-1-w'); $launch->($sid, 'toolu_WK1');
     check('scheduled prompt: a message the model scheduled for itself (a wake) that names hooks approves nothing: the settings write is denied and an Agent launch under it records no grant', denied($o) && !-e $gfile->($sid, 'toolu_WK1'), $o);
     my $wk1 = $reason->($o); $sid = 'vd-typed'; $says_as->($sid, 'typed', 'fix the parser bug'); ($o, $rc) = $swrite->($sid, 'vd-typed-w'); my $vdt = $reason->($o);
@@ -2296,15 +2309,15 @@ EOD
     $sid = 'fc-vscode'; $trow->($sid, {type => 'user', origin => {kind => 'human'}, promptSource => 'sdk', turnOrigin => 'human', entrypoint => 'claude-vscode', userType => 'external', timestamp => $tiso->(0), message => {role => 'user', content => $KW}}); $says->($sid, $KW, row => 'none');
     ($o, $rc) = $swrite->($sid, 'fc-vscode-w');
     check('headless: ... while a message typed in the VS Code extension (promptSource "sdk" too, but a human origin) approves (the control)', $rc == 0 && !denied($o), $o);
-  }
-  {
+  }}; part_end();
+  eval {{
     my $lastlog = sub { my ($lf) = reverse sort glob("$state/log/guard-*.log"); my $l = ''; if (defined $lf && open(my $lh, '<', $lf)) { while (<$lh>) { $l = $_ } close $lh } chomp $l; return $l };
     my $sid = 'lg-1'; $says->($sid, 'self-test turn'); $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => 'ls'}, tool_use_id => 'lg-1-a', agent_id => 'agLG1', agent_type => 'general-purpose'});
     my @f = split /\t/, $lastlog->(), 9;
     check('log: a call by an agent ends its row with the agent id as a ninth column (agent_id=ID)', @f == 9 && $f[8] eq 'agent_id=agLG1' && $f[3] eq 'general-purpose', join('|', @f));
     $call->($sid, 'ls', 'lg-1-b'); @f = split /\t/, $lastlog->(), 9;
     check('log: ... and a call by the main thread has the eight columns it always had', @f == 8 && $f[3] eq 'main', join('|', @f));
-  }
+  }}; part_end();
 
   # ---- 5. audit fixes: the External calls line, hints for relaunch, clone and in flight, fail open, the stop approval, MCP, the advisory ----
   local $ENV{CLAUDE_PID} = $$;   # the "claude process" of a workflow launch is this self-test, which is alive for the whole run
@@ -2325,7 +2338,7 @@ EOD
     open($fh, '>', $hf) or die "history: $!"; print $fh @l; close $fh };
 
   # 5.1 the External calls line: asked only when real calls were made and the reply doesn't list them; the per-call note has no instruction
-  {
+  eval {{
     my $sid = 'al-1'; $says->($sid, 'self-test turn');
     $call->($sid, 'ls -la', 'al-1-ls'); ($o) = $stop->($sid, 'Done.');
     check('report line: a turn with no external call needs no line', !$blocked->($o) && $o !~ /\S/, $o);
@@ -2337,10 +2350,10 @@ EOD
     check('report line: a later turn with no call needs no line either', !$blocked->($o) && $o !~ /\S/, $o);
     $sid = 'al-2'; ($o, $rc) = $call->($sid, $R1, 'al-2-a');
     check('report line: the per-call note names the ledger number and the call, and says nothing about listing it', $rc == 0 && $o =~ /recorded as #1 in the ledger \S*ledger\.jsonl: gh pr view 1/ && $o !~ /List it|External calls/, $o);
-  }
+  }}; part_end();
 
   # 5.2 an identical relaunch of a stopped run is a hint: denied once per earlier run per session, then through; runs 12 hours old or more don't count; resume stays a hard deny
-  {
+  eval {{
     my $sid = 'wf-rl1'; $says->($sid, 'self-test turn');
     my %a = (script => 'return await agent("review one")', args => {items => ['a', 'b', 'c']});
     ($o, $rc) = $wf->($sid, 'wf-rl1-1', %a);
@@ -2368,8 +2381,8 @@ EOD
     check('relaunch: another session that launches the same script and args is told once as well', denied($o) && $mb =~ /same script and args as run wf_rl1a/, $mb);
     ($o, $rc) = $wf->($sid2, 'wf-rl1b-2', %a); check('relaunch: ... and goes through the second time', $rc == 0 && !denied($o), $o);
     $wfpost->($sid2, 'wf-rl1b-2', 'wf_rl1d', 'wtrl1d001'); $wfend->($sid2, 'wf_rl1d');
-  }
-  {
+  }}; part_end();
+  eval {{
     my %b = (script => 'return await agent("review two")', args => {n => 2});
     my $sid = 'wf-rl2'; $says->($sid, 'self-test turn'); $wf->($sid, 'wf-rl2-1', %b); $wfpost->($sid, 'wf-rl2-1', 'wf_rl2a', 'wtrl2a001', %b); $wfend->($sid, 'wf_rl2a', started => 2, done => 1);
     $hist_age->('wf_rl2a', 13 * 3600);
@@ -2390,10 +2403,10 @@ EOD
     open(my $bf, '>', "$state/sessions/$sid/relaunchhint") or die; close $bf;   # a file where the marker folder should be
     my $e4 = $esize->(); ($o, $rc) = $wf->($sid, 'wf-rl4-2', %d);
     check('relaunch: a hint that can not be recorded lets the launch through, and errors.log says why', $rc == 0 && !denied($o) && $etail->($e4) =~ /workflow relaunch hint: the call is allowed \(this rule is about waste, not safety\)/, $o . ' | ' . $etail->($e4)); $wfpost->($sid, 'wf-rl4-2', 'wf_rl4b', 'wtrl4b001', %d); $wfend->($sid, 'wf_rl4b');
-  }
+  }}; part_end();
 
   # 5.2b the earlier run's summary decides "completed" by its own top-level status, however big the summary is
-  {
+  eval {{
     my %cd = (script => 'return await agent("review big")', args => {n => 7}); my $sid = 'wf-rl5'; $says->($sid, 'self-test turn'); $wf->($sid, 'wf-rl5-1', %cd);
     $wfpost->($sid, 'wf-rl5-1', 'wf_rl5a', 'wtrl5a001', %cd); $wfend->($sid, 'wf_rl5a', started => 2, done => 2, status => 'completed', args => {pad => 'x' x 300_000});
     ($o, $rc) = $wf->($sid, 'wf-rl5-2', %cd);
@@ -2401,16 +2414,16 @@ EOD
     $wfpost->($sid, 'wf-rl5-2', 'wf_rl5b', 'wtrl5b001', %cd); $wfend->($sid, 'wf_rl5b', started => 2, done => 1, status => 'killed', args => {rows => [{id => 1, status => 'completed'}]});
     ($o, $rc) = $wf->($sid, 'wf-rl5-3', %cd);
     check('relaunch: a run that was killed is hinted although its args hold "status":"completed"', denied($o) && $reason->($o) =~ /same script and args as run wf_rl5b, which stopped with 1 of 2 agents finished/, $o);
-  }
-  {
+  }}; part_end();
+  eval {{
     my %cd = (script => 'return await agent("review huge")', args => {n => 9}); my $sid = 'wf-rl6'; $says->($sid, 'self-test turn'); $wf->($sid, 'wf-rl6-1', %cd);
     $wfpost->($sid, 'wf-rl6-1', 'wf_rl6a', 'wtrl6a001', %cd); $wfend->($sid, 'wf_rl6a', started => 2, done => 2, status => 'completed', args => {pad => 'x' x 4_100_000});
     ($o, $rc) = $wf->($sid, 'wf-rl6-2', %cd);
     check('relaunch: a run whose summary is over 4 MB is not read whole, so it is not taken for unfinished work (no hint)', $rc == 0 && !denied($o), $o);
-  }
+  }}; part_end();
 
   # 5.2c remote isolation (F39): a Workflow launch whose script asks for remote isolation is refused whatever the spelling, the script read as text: an isolation key, bare, quoted or bracketed, set or assigned to a "remote" string, or an isolation key with a "remote" string elsewhere in the script (a constant); a script that has the words only in other text launches
-  {
+  eval {{
     my @remote = (
       ['the spelling refused before', q{return await agent("x", {isolation: 'remote'})}],
       ['a double-quoted key', q{return await agent("x", { "isolation": "remote" })}],
@@ -2429,10 +2442,10 @@ EOD
     for my $c (@free) { unlink $af; ($o, $rc) = $wf->('wf-iso', 'wf-iso-f' . ++$k, script => $c->[1]); push @ibad, "$c->[0]: " . $reason->($o) unless $rc == 0 && !denied($o) }
     if (defined $saved) { open(my $ah, '>', $af) or die "$af: $!"; print $ah $saved; close $ah } else { unlink $af }
     check('remote isolation (F39): a Workflow launch whose script sets an isolation key to "remote" in any spelling (a quoted or computed key, an assignment, a template string, a line break) or takes it from a constant, or whose tool_input asks for it, is refused for remote isolation; a script with the words only in other text, or with worktree isolation, launches', !@ibad, join(' | ', @ibad));
-  }
+  }}; part_end();
 
   # 5.2 a git clone of a repo that is already cloned is a hint, once per repo per session; a clone from a local path is untouched
-  {
+  eval {{
     for my $r ('clone-hint-a', 'clone-hint-b') { system('mkdir', '-p', "$root/repos/github.com/example-org/$r") == 0 or die }
     my $sid = 'cl-1'; $says->($sid, 'self-test turn'); my $ga = 'git clone https://github.com/example-org/clone-hint-a.git'; my $gb = 'git clone https://github.com/example-org/clone-hint-b';
     ($o, $rc) = $call->($sid, $ga, 'cl-1-a'); my $m = $reason->($o);
@@ -2517,10 +2530,10 @@ EOD
       $so = $scn->('cn-6', "git clone --bundle-uri https://example.com/b.bundle $root/src-local $root/cn6", 'Done.');
       check('clone report: a local clone with a --bundle-uri on the network, then a reply without the External calls line, is nudged (the call is in the ledger)', $blocked->($so), $so);
     }
-  }
+  }}; part_end();
 
   # 5.3 a second identical call while the first is still running: the same once-then-through hint as a repeat; the two share one marker per call
-  {
+  eval {{
     my $sid = 'if-1'; $call->($sid, $R1, 'if-1-a'); ($o, $rc) = $call->($sid, $R1, 'if-1-b');
     check('in flight: the first duplicate is denied with the in-flight message and the hint sentence, not the repeat message', denied($o) && $reason->($o) =~ /already in flight/ && $reason->($o) !~ /already ran/ && $reason->($o) =~ /This is a hint, shown once for this call in this session/, $reason->($o));
     my @mk = glob("$state/sessions/$sid/repeathint/*");
@@ -2544,10 +2557,10 @@ EOD
     check('in flight: a call that started 10 s ago and has not ended is still in flight (the hold is 5 minutes): the same call is denied once with the in-flight hint', denied($o) && $reason->($o) =~ /already in flight/, $reason->($o));
     $sid = 'if-5'; $call->($sid, $R1, 'if-5-a'); $pend->($sid, 301); ($o, $rc) = $call->($sid, $R1, 'if-5-b');
     check('in flight: ... and one that started 301 s ago with no end seen is held no longer: the same call goes through without any hint, recorded as #2', $rc == 0 && !denied($o) && $o =~ /recorded as #2/ && $o !~ /still running|repeat of/, $o);
-  }
+  }}; part_end();
 
   # 5.3b a call that moves to the background (a shell command run from the REPL that passes its timeout): it stays in flight until its output file ends with the closing line, its task notification comes or a TaskStop stops it; then the repeat hint points at that file
-  {
+  eval {{
     my $td = "$t/bgtasks"; mkdir $td unless -d $td;
     my $moved = sub { my ($sid, $cmd, $tid, $task, %x) = @_; my $of = "$td/$task.output"; open(my $fh, '>', $of) or die "$of: $!"; print $fh $x{text} // "first line\n"; close $fh;   # the post hook as it comes for such a call: stdout empty, the task and its output file named
       return $h4->('post', $sid, {hook_event_name => 'PostToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_response => {stdout => '', stderr => '', interrupted => JSON::PP::false, isImage => JSON::PP::false, noOutputExpected => JSON::PP::false, backgroundTaskId => $task, backgroundOutputPath => $of, timedOutAfterMs => 5000}, tool_use_id => $tid}) };
@@ -2590,10 +2603,10 @@ EOD
     $sid = 'bg-6'; $call->($sid, $R1, 'bg-6-a'); $moved->($sid, $R1, 'bg-6-a', 'bgtask06'); $close->('bgtask06', '[exited with code 1]');
     ($o, $rc) = $call->($sid, $R1, 'bg-6-b');
     check('background: a task whose output file ends with a non-zero exit code ended as failed: the same call goes through with no hint', $rc == 0 && !denied($o) && $o =~ /recorded as #2/ && $o !~ /repeat of|same call as/, $o);
-  }
+  }}; part_end();
 
   # 5.4 the waste rules fail open: when the guard's own state, ledger or lock fails, the call is allowed and errors.log says why. The gates stay closed.
-  {
+  eval {{
     my $sid = 'fo-file'; open(my $ff, '>', "$state/sessions/$sid") or die; close $ff;   # a file where the session folder should be
     my $e0 = $esize->(); ($o, $rc) = $call->($sid, $R1, 'fo-file-a');
     check('fail open: with the session state unusable (a file where its folder should be), an external call is allowed', $rc == 0 && !denied($o) && $o !~ /internal error/ && $o !~ /\S/, $o);
@@ -2647,10 +2660,10 @@ EOD
     check('fail closed: with the workflow list locked past its 5 s wait, a Workflow launch is denied as an internal error, not let through (one at a time stays a gate)', defined $wgot && denied($o) && $reason->($o) =~ /internal error, so this call is blocked \(fail closed\)/ && $dt >= 4, "got=" . ($wgot // 'undef') . " seconds=$dt: $o");
     ($o, $rc) = $wf->('wf-fo-c', 'wf-fo-4', script => 'return await agent("fo3")');
     check('fail closed: ... and once the lock is free the launch goes through', $rc == 0 && !denied($o), $o); $wfpost->('wf-fo-c', 'wf-fo-4', 'wf_fo4', 'wtaskfo004'); $wfend->('wf-fo-c', 'wf_fo4');
-  }
+  }}; part_end();
 
   # 5.6 stopping a workflow: only a plain go-ahead right after a reply that ends with the stop line allows it; a stop word in a message does not (F11, the owner's ruling)
-  {
+  eval {{
     my $L = 'ts-launch'; $says->($L, 'self-test turn'); $wf->($L, 'ts-l-1', script => 'return await agent("ts")'); $wfpost->($L, 'ts-l-1', 'wf_ts1', 'wtaskts001');   # a live workflow
     my $sid = 'ts-1'; $says->($sid, 'self-test turn');
     ($o, $rc) = $wfstop->($sid, 'ts-1-a'); my $m = $reason->($o);
@@ -2756,10 +2769,10 @@ EOD
     $sid = 'ts-newer'; $says_as->($sid, 'wake', 'wake-test: check on it'); $r_human->($sid, 'please stop the workflow', 10); ($o, $rc) = $wfstop->($sid, 'ts-newer-a');
     check('stop approval: ... and neither does one typed after the wake whose prompt hook did not run: a stop request read from the transcript allows no TaskStop (F11)', denied($o), $o);
     $wfend->($L, 'wf_ts1');
-  }
+  }}; part_end();
 
   # 5.6b the claude process (X1, W2): ps is run from /bin/ps, else from a folder of PATH; whether the process still runs and when it started are read with what the system has: ps -o lstart on macOS, the same on Linux or else /proc/PID/stat (BusyBox ps has no lstart), ps -W on Windows (Git Bash), where CLAUDE_PID is a Windows pid that Perl's kill 0 cannot see. A child loads the guard, forces the system where a case needs it, and runs fake ps programs written here
-  {
+  eval {{
     my $pb = "$t/procbin"; require File::Path; File::Path::make_path("$pb/path", "$pb/usual", "$pb/empty", "$pb/bb"); require Time::HiRes;
     my $mkps = sub { my ($f, $body) = @_; open(my $fh, '>', $f) or die "$f: $!"; print $fh "#!/bin/sh\n$body\n"; close $fh; chmod 0755, $f or die "chmod $f: $!" };
     $mkps->("$pb/path/ps", "echo 'Sat Jan 15 08:00:00 2028'"); $mkps->("$pb/usual/ps", "echo 'Sun Jan 16 09:00:00 2028'");
@@ -2856,10 +2869,10 @@ EOD
       if (defined $saved) { open(my $ah, '>', $af) or die "$af: $!"; print $ah $saved; close $ah } else { unlink $af }
       check('W2, windows: a Workflow launched from a claude process that Perl cannot see (a Windows process; CLAUDE_PID is its Windows pid) keeps the next launch out while that process runs, and lets it in once the process has ended', join(' | ', @w2) eq 'first launch allowed | second launch while it runs denied | launch after it ended allowed', join(' | ', @w2));
     } else { skip_section('W2 windows: a claude process that only ps -W lists', 'there is one only on Windows (Git Bash)') }
-  }
+  }}; part_end();
 
   # 5.6c the tasks folder (W3, P2): Claude Code writes a background task's output file to the session's tasks folder: beside scratchpad_dir (hook input), under CLAUDE_CODE_TMPDIR when it is set, else under the system's temporary folder (/private/tmp on macOS, TMPDIR or /tmp on Linux, TEMP on Windows, there below claude/ and with Windows paths). A TaskStop of a workflow task the guard did not see start is judged by that file; when no tasks folder of the session is found at all, the task counts as running (a stop is never let through unseen). A Workflow result of a shape the guard does not read is named in errors.log. A child loads the guard and forces each system for the folder lookups
-  {
+  eval {{
     my $w3 = "$t/w3"; require File::Path;
     my $iswin = ($^O eq 'msys' || $^O eq 'cygwin') ? 1 : 0;
     my $winp = sub { my $p = shift; return $p unless $iswin; my $x = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $y = qx(cygpath -w \Q$p\E 2>/dev/null) // ''; chomp $y; $y }; return length($x // '') ? $x : $p };   # a path as Claude Code gives it on this system
@@ -2966,10 +2979,10 @@ EOD
       ($o, $rc) = $call->($sid, $R1, 'w3-bg-b'); my $m = $reason->($o);
       check('W3, windows: a call that moved to the background, whose post names its output file with a Windows path, stays in flight, and the hint names that file', denied($o) && index($m, "still running in the background as task bgw3x01, writing its output to $shown") >= 0, "$shown | $m");
     } else { skip_section('W3 windows: a background output file named with a Windows path', 'Claude Code gives a Windows path only on Windows') }
-  }
+  }}; part_end();
 
   # 5.8 an open ask survives task notifications and empty replies; a reply with other text drops it; a reply that ends with its line records it again; the next user message uses it up
-  {
+  eval {{
     my $note = '<task-notification><task-id>t9</task-id><status>completed</status></task-notification>';
     my @kinds = (['code-guard', $ASK, sub { $pj->($_[0])->{cfg} && ($pj->($_[0])->{cfg_via} // '') eq 'go-ahead' ? 1 : 0 }], ['stop-workflow', $STOP, sub { $pj->($_[0])->{stop_approved} ? 1 : 0 }]);
     my @sc = (
@@ -3006,10 +3019,10 @@ EOD
     check('approval asks: an empty reply leaves the ask file in place', $asked->($sid), 'asked.json is gone');
     $sid = 'an-w'; $says->($sid, 'self-test turn'); $stop->($sid, "Q?\n$STOP"); $says->($sid, 'please change the code-guard settings');
     check('approval asks: the next message uses the stop ask up whatever it says (here it approves by keyword; the go-ahead after it has nothing to use)', !-e $sp->($sid) . '/asked-stop.json' && !$pj->($sid)->{stop_approved}, $J->encode($pj->($sid)));
-  }
+  }}; part_end();
 
   # 5.7 status polls and repeated sends are not repeats; the workflow advisory counts launches only
-  {
+  eval {{
     my @tools = (['mcp__example__status', {id => 'job-1'}], ['McpTaskCheck', {task => 't1'}], ['PushNotification', {message => 'build done'}], ['RemoteTrigger', {action => 'run', trigger_id => 'x'}], ['DesignSync', {file => 'a.fig'}]);
     my (@bad, $n);
     for my $tl (@tools) {
@@ -3027,10 +3040,10 @@ EOD
     check('advisory: the third launch in a session within 12 hours is told so', $rc == 0 && !denied($o) && $o =~ /proxy check for \\"use a workflow only when the task warrants it\\" \(advisory, not a block\): this is workflow number 3 in this session within 12 hours\./, $o);
     check('advisory: ... and the note has nothing about how many times the script calls agent()', $o !~ /agent\(\)|single Agent call|time\(s\)/, $o);
     $wfpost->($sid, 'adv-1-3', 'wf_adv3', 'wtadv3001'); $wfend->($sid, 'wf_adv3');
-  }
+  }}; part_end();
 
   # 5.9 a skill's shell command (the PreSkillShellCommand event): it has no PostToolUse, and the guard's refusals for it carry both forms an answer can take for this event
-  {
+  eval {{
     my $skill = sub { my ($sid, $cmd, $tid, %x) = @_; return $h4->('pre', $sid, {hook_event_name => 'PreSkillShellCommand', tool_name => 'Bash', tool_input => {command => $cmd}, tool_use_id => $tid, command_name => 'pr-status', command_source => 'project', invoked_by => 'user', %x}) };
     my $calls = sub { return scalar grep { ($_->{type} // '') eq 'call' } $jlines->($sp->($_[0]) . '/ledger.jsonl') };
     my $both = sub { my $d = eval { $J->decode($_[0]) }; return (ref $d eq 'HASH' && ref $d->{hookSpecificOutput} eq 'HASH' && ($d->{hookSpecificOutput}{hookEventName} // '') eq 'PreSkillShellCommand' && ($d->{hookSpecificOutput}{permissionDecision} // '') eq 'deny' && ($d->{decision} // '') eq 'block' && ($d->{reason} // '') =~ /^code-guard: / && $d->{reason} eq $d->{hookSpecificOutput}{permissionDecisionReason}) ? 1 : 0 };
@@ -3067,11 +3080,11 @@ EOD
     ($o, $rc) = $h4->('pre', $sid, {hook_event_name => 'PreSkillShellCommand', tool_name => 'Bash', tool_input => {command => $R1}, command_name => 'pr-status', invoked_by => 'other', agent_id => 'a-sk5', agent_type => 'general-purpose'});
     my $e1s = -s "$state/log/errors.log" || 0;
     check('skill shell: a call with no tool_use_id, from a subagent\'s preload, is allowed and recorded without an error', $rc == 0 && $o !~ /\S/ && $calls->($sid) == 1 && $e1s == $e0s, "calls " . $calls->($sid) . " errors.log $e0s -> $e1s: $o");
-  }
+  }}; part_end();
 
 
   # 5.10 the options: each is set on the hook's command line, with the behavior it changes and a control without it
-  {
+  eval {{
     my $rep = sub { my ($sid, $cmd, $tid, @opt) = @_; return $h4->('pre', $sid, {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_use_id => $tid}, @opt) };
     my $age = sub { my ($sid, $secs) = @_; for my $kf (glob($sp->($sid) . '/keys/*')) { my $kj = $jfile->($kf) or next; $kj->{ts} -= $secs; open(my $fh, '>', $kf) or die; print $fh $J->encode($kj); close $fh } };
     my $nhint = sub { return scalar(() = glob($sp->($_[0]) . '/repeathint/*')) };
@@ -3130,11 +3143,11 @@ EOD
     check('option main-stop always: ... and the next such reply goes through (one nudge per session)', !$blocked->($o) && $o !~ /\S/, $o);
     $sid = 'op-ms2'; $says->($sid, 'self-test turn'); ($o) = $stop->($sid, 'Done.');
     check('option main-stop: with the default, a reply with no call and no line is not blocked (the control)', !$blocked->($o) && $o !~ /\S/, $o);
-  }
+  }}; part_end();
 
 
   # 5.4b the waste rules fail open when the guard itself crashes while it classifies a call or decides on it, and when a hint marker can't be written; the workflow list is never replaced by an empty one
-  {
+  eval {{
     my $cmd_ls = {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => 'ls'}};
     for my $fn ('classify_call', 'decide_external') {
       my $cdir = "$t/die-$fn"; mkdir $cdir or die; copy($guard, "$cdir/code-guard.pl") or die;
@@ -3174,10 +3187,10 @@ EOD
     my $f27bad = grep { !/: ok\z/ } @f27;
     check('workflow list: an entry whose pid is no number (a string, a list: a hand edit or a damaged list) is no process, so it is dropped and the next launch goes through, not every launch denied as an internal error (F27); an entry with a live pid still keeps the launch out', !$f27bad && @f27 == 3, join(' | ', @f27));
     unlink "$state/workflows/active.json";
-  }
-}
+  }}; part_end();
+}}; part_end();
 # ---- A Workflow launch that never started (the user declined its permission dialog, and Claude Code sends no event for that): the session's next message or stop ends its reservation, and the refusal meanwhile says what it is ----
-{
+eval {{
   local $ENV{CLAUDE_PID} = $$;   # the "claude process" of a launch is this self-test, which is alive for the whole run
   my @sa = (args => ['--state', "$t/state-wfres"]);   # a workflow list of its own: no launch from the blocks above is in it
   my $wf6 = sub { my ($sid, $tid) = @_; return hook('pre', {hook_event_name => 'PreToolUse', session_id => $sid, tool_name => 'Workflow', tool_input => {script => "return await agent(\"$tid\")"}, tool_use_id => $tid}, @sa) };
@@ -3196,9 +3209,9 @@ EOD
   hook('stop', {hook_event_name => 'Stop', session_id => 'wfres-a', stop_hook_active => JSON::PP::false, last_assistant_message => "Done.\nExternal calls: none"}, @sa);
   ($o, $rc) = $wf6->('wfres-b', 'wfres-b3');
   check('reservation: ... and the session\'s stop ends the one its last launch made: another session can launch', $rc == 0 && !denied($o), $o);
-}
+}}; part_end();
 # ---- The files code-guard reads in Claude Code's projects folder (session transcripts, agents' sidecar files, workflow journals and run summaries): a clear write to one needs the approval; reading them, and writing the other files there, stays free ----
-{
+eval {{
   my $gh = "$t/gihome"; my $P = "$gh/.claude/projects"; my $pj = "$P/-root"; my $gsid = 'gi-1';
   require File::Path; File::Path::make_path("$pj/$gsid/subagents/workflows/wf_gi1", "$pj/$gsid/workflows/hook-eval", "$pj/memory", "$pj/$gsid/tool-results", "$t/gi-src/workflows");
   for my $f ("$pj/$gsid.jsonl", "$pj/$gsid/subagents/agent-a1.jsonl", "$pj/$gsid/subagents/agent-a1.meta.json", "$pj/$gsid/subagents/workflows/wf_gi1/journal.jsonl", "$pj/$gsid/subagents/workflows/wf_gi1/agent-w1.jsonl",
@@ -3280,9 +3293,9 @@ EOD
       check("projects files: $c->[1]: " . ($c->[0] eq 'allow' ? 'allowed' : 'denied'), $c->[0] eq 'allow' ? ($rc == 0 && !denied($o)) : (denied($o) && $why->($o) =~ /too many files to look through/), $o);
     }
   }
-}
+}}; part_end();
 # ---- guard_input and gi_could write the layout of the files code-guard reads twice: the first says which files they are, the second which folders could hold one, and a folder it rules out is neither looked through nor denied, whatever the command. A pattern added to guard_input without its folders in gi_could would let rm -rf or mv of those folders through unseen. So the patterns are read from code-guard-main.pl, a sample path is built from each (every alternative of it), and a child that loads the guard says whether guard_input names the sample and whether gi_could holds for every folder from the projects folder down to it ----
-{
+eval {{
   my $msrc = do { open(my $mh, '<', "$dir/code-guard-main.pl") or die "$dir/code-guard-main.pl: $!"; local $/; <$mh> };
   my ($gbody) = $msrc =~ /^sub guard_input \{(.*?)^\}/ms; $gbody //= '';
   my @gpat = $gbody =~ /\$rel\s*=~\s*m\{([^{}]*)\}/g;
@@ -3332,9 +3345,9 @@ EOD
   for my $h (@hold) { my $a = $ans{"C\t$h->[0]"}; push @prob, 'gi_could is false for ' . $rp->($h->[0]) . ' (it holds ' . $rp->("$P/$h->[1]") . ')' unless $a }
   for my $f (@none) { my $a = $ans{"C\t$f"}; push @prob, 'gi_could holds for ' . $rp->($f) . ', where no file can lie' if $a || !defined $a }
   check('projects files: gi_could holds for every folder from the projects folder down to a sample file of each pattern guard_input tests (' . @gpat . ' patterns read from code-guard-main.pl, ' . @files . ' samples, ' . @hold . ' folders), so a folder that can hold such a file is looked through and not skipped; it does not hold for a folder where none can lie (the control)', !@prob, join(' | ', @prob));
-}
+}}; part_end();
 # ---- The prompt record's time is taken when the prompt hook starts, before its hourly clean-up, which can be slow ----
-{
+eval {{
   my $drv = "$t/e2-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
   print $fh <<'EOD'; close $fh;
 use strict; use warnings; use JSON::PP ();
@@ -3347,9 +3360,9 @@ open(my $rh, '<', "$state/sessions/e2-1/prompt.json") or die "prompt.json: $!\n"
 EOD
   my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E \Q$root\E \Q$state\E \Q$t/e2.jsonl\E 2>&1);
   check('prompt record: its time is taken when the prompt hook starts, not after the clean-up that runs first (a clean-up that takes 10 s leaves the record at the start time)', $out =~ /^epoch=1800000000 ts=2027-01-15T08:00:00Z$/m, $out);
-}
+}}; part_end();
 # ---- A TaskStop of a workflow the guard did not see start: only a run summary (wf_*.json) shows that it finished, not another file saved beside the summaries ----
-{
+eval {{
   my $sj = "$t/proj-sf"; my $ssid = 'sf-1';
   require File::Path; File::Path::make_path("$sj/$ssid/subagents/workflows/wf_sf1", "$sj/$ssid/workflows");
   open(my $jh, '>', "$sj/$ssid/subagents/workflows/wf_sf1/journal.jsonl") or die "journal: $!"; print $jh $J->encode({type => 'started', key => 'k1', label => 'item 1'}), "\n"; close $jh;
@@ -3363,9 +3376,9 @@ EOD
   open(my $wh, '>', "$sj/$ssid/workflows/wf_sfdone.json") or die; print $wh '{"taskId":"wsfabc123","status":"completed"}'; close $wh;
   ($o, $rc) = $sfs->('sf-c');
   check('stop, a run the guard did not see start: ... while a run summary that names it does (the control: a finished run has nothing to stop)', $rc == 0 && !denied($o), $o);
-}
+}}; part_end();
 # ---- The configured root in messages, and the guard's own options: an option name it doesn't know goes to errors.log once a day (it is not ignored without a word) ----
-{
+eval {{
   my $elog = "$state/log/errors.log"; my $esz = sub { -s $elog || 0 }; my $etl = sub { my $from = shift; open(my $eh, '<', $elog) or return ''; seek($eh, $from, 0); local $/; my $x = <$eh> // ''; close $eh; return $x };
   my $sw = sub { my ($sid, %x) = @_; return hook('pre', {hook_event_name => 'PreToolUse', session_id => $sid, tool_name => 'Write', tool_input => {file_path => "$root/.claude/settings.local.json", content => '{}'}, tool_use_id => "$sid-w"}, %x) };
   my $rs = sub { my $d = eval { $J->decode($_[0]) }; return ref $d eq 'HASH' ? ($d->{hookSpecificOutput}{permissionDecisionReason} // '') : '' };
@@ -3389,9 +3402,9 @@ EOD
   my %plk = map { (s/_/-/gr) => 1 } split ' ', $pl // ''; my %pyk = map { $_ => 1 } ($py // '') =~ /'([\w-]+)'/g;
   my @reads = do { my %r = map { (s/_/-/gr) => 1 } $slurp->("$dir/code-guard-main.pl") =~ /\$O\{([a-z0-9_]+)\}/g; sort keys %r };
   check('options: the list of known names in code-guard-main.pl and in merge-settings.py are the same, and hold every option the main file reads', %plk && join(',', sort keys %plk) eq join(',', sort keys %pyk) && !grep({ !$plk{$_} } @reads), 'main: ' . join(',', sort keys %plk) . ' | merge: ' . join(',', sort keys %pyk) . ' | read: ' . join(',', grep { !$plk{$_} } @reads));
-}
+}}; part_end();
 # ---- The hourly clean-up of session folders: a folder goes once nothing in it has been written for 7 days, never the folder of the session whose message runs the clean-up, and a message's own record outlives it ----
-{
+eval {{
   my $ps = "$t/state-prune"; my @pa = (args => ['--state', $ps]); my $pp = "$t/proj-prune"; mkdir $pp or die;   # a state folder of its own: the clean-up below must not touch the other blocks' sessions
   my $pr = sub { my ($mode, $sid, $in) = @_; return hook($mode, {session_id => $sid, transcript_path => "$pp/$sid.jsonl", %$in}, @pa) };
   my $say = sub { my ($sid, $text) = @_; return $pr->('prompt', $sid, {hook_event_name => 'UserPromptSubmit', prompt => $text}) };
@@ -3431,9 +3444,9 @@ EOD
   $say->('pr-own', 'carry on with the next step');   # this message runs the clean-up again
   my $e6kept = 0; if (open my $eh, '<', $el) { while (<$eh>) { $e6kept = 1 if /selftest error line of 6 days ago/ } close $eh }
   check('clean-up: ... and errors.log last written 6 days ago stays (its line is still there after the next clean-up)', $e6 && $e6kept, !$e6 ? 'errors.log could not be written' : -e $el ? 'its line is gone' : 'removed');
-}
+}}; part_end();
 # ---- What it stores: tokens, passwords and credentials in URLs are masked in the ledger and in saved outputs, no file under the state folder keeps one in clear, and the folders it makes are 0700 and its records 0600 ----
-{
+eval {{
   my $ss = "$t/state-store"; my @sa = (args => ['--state', $ss]); my $pj = "$t/proj-store"; mkdir $pj or die;   # a state folder of its own: every file in it is read below
   my $um = umask(022);   # the usual umask, so a mode the guard does not set itself shows as 0755 or 0644
   my $sid = 'st-mask';
@@ -3485,10 +3498,10 @@ EOD
   my @wrong = !$keeps ? () : ((map { $nm->($_) } grep { !-d $_ || $md->($_) ne '0700' } @dirs), (map { $nm->($_) } grep { !-f $_ || $md->($_) ne '0600' } @fs));
   check('what it stores: where the file system keeps modes, the folders it makes are 0700, and the ledger, the saved output, the small JSON state files (keys, pending, prompt.json, a grant, the workflow list) and the logs of held approvals, workflow launches and settings changes are 0600', @fs > 3 && @gr == 1 && !@wrong, @gr != 1 ? scalar(@gr) . ' grant files, not 1' : $keeps ? join(' | ', @wrong) : 'modes are not kept here (a 0700 folder shows ' . $md->($mp) . ', a 0600 file ' . $md->($mf) . '): not checked');
   umask($um) if defined $um;
-}
+}}; part_end();
 # ---- install.sh keeps a copy of every file it replaces, and the hook commands are made for the guard folder and the root it is given ----
 # It runs on a throwaway copy of the folder under test whose selftest.pl passes at once (install.sh runs the self-test of the folder it is in, which would start this one again), with its home, settings file, guard folder and root all inside a throwaway folder.
-{
+eval {{
   my $ib = "$dir/install.sh"; my $mg = "$dir/merge-settings.py"; my $sn = "$dir/settings.snippet.json";
   my $tabs = Cwd::abs_path($t) // $t;
   my $gkey = do {   # the guard's own OS switch and path key: (cg_os(), cg_path_key of each PATH), from a child that loads code-guard-main.pl; with {os => NAME, paths => [...]}, as on the system $^O calls NAME (MSWin32, darwin, linux)
@@ -3836,7 +3849,7 @@ EOD
     my ($gco, $gcrc, $gcmade) = $gtry->('gate-ok', "$gw passed, 0 failed, 3 skipped");
     check('installer: ... and installs when the last line shows 0 failed and at least that many passed, whatever it skipped (the control)', $gw > 0 && $gcrc == 0 && $gcmade, "rc=$gcrc $gco");
   }
-}
+}}; part_end();
 finish();
 exit($fail ? 1 : 0);
 __DATA__
