@@ -16,6 +16,7 @@ my ($pass, $fail) = (0, 0);
 my $skipped = 0; my @skipped_names; my $finished = 0; my $main_pid = $$;   # skipped: sections this system cannot run, each printed as "skip NAME: WHY [CLASS, N checks]", counted here and never counted as passed; finished: set when the totals have been printed; main_pid: the process that runs the sections (the END block below acts only in it)
 my $skipped_checks = 0; my @skip_lines; my @miscounted; my %section_open;   # the checks the skipped sections hold, their skip lines as printed, each section whose checks are not what its skip line counts, and the sections running now (see section below)
 my $AT = '@';   # addresses below are spelled with it, so that the source holds no text shaped like an e-mail address; the strings the guard sees are the same
+our $PERL = $^X =~ m{^/} ? $^X : '/usr/bin/perl';   # the perl that runs this self-test, which install.sh runs with the perl it writes into the hook commands: it starts the guard and every driver below (GX1-1), so the self-test does not need /usr/bin/perl to be there
 sub hook {
   my ($mode, $in, %o) = @_;
   my %h = (session_id => 'selftest', transcript_path => "$t/t.jsonl", cwd => $root, permission_mode => 'default', %$in);
@@ -23,7 +24,7 @@ sub hook {
   my $f = "$t/in.json"; open my $fh, '>', $f or die "$f: $!";
   print $fh ($o{utf8} ? JSON::PP->new->canonical->utf8 : $J)->encode(\%h); close $fh;   # utf8: non-ASCII text goes as UTF-8 bytes, as Claude Code sends it, not as \u escapes
   my %env = %{$o{env} || {}}; local @ENV{keys %env} = values %env;   # env: variables the hook inherits from the user's shell
-  my $cmd = join(' ', map { quotemeta } '/usr/bin/perl', $o{guard} // $guard, $mode, '--root', $o{root} // $root, '--state', $state, @{$o{args} // []}) . ' < ' . quotemeta($f) . ' 2>&1';
+  my $cmd = join(' ', map { quotemeta } $PERL, $o{guard} // $guard, $mode, '--root', $o{root} // $root, '--state', $state, @{$o{args} // []}) . ' < ' . quotemeta($f) . ' 2>&1';
   $cmd = '/bin/sh -c ' . quotemeta('trap "" XFSZ; ulimit -f 0; exec ' . $cmd) if $o{nofile};   # a full disk: every write that grows a file fails, and the signal that would stop the process is ignored so the write returns an error
   my $out = qx($cmd); return ($out, $? >> 8);
 }
@@ -306,6 +307,15 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   check('missing launcher: a skill\'s shell command under the root is blocked too, with both forms of the answer', $rc == 0 && denied($o) && $o =~ /"hookEventName":"PreSkillShellCommand"/ && $o =~ /"decision":"block"/ && $o =~ /"reason":"code-guard: its launcher/, "rc=$rc $o");
 } else { check('snippet: settings.snippet.json can be read (the hook commands and their wiring are checked from it)', 0, "$dir/settings.snippet.json: $!") }
 }}; part_end();
+# ---- The perl the self-test runs (GX1-1): the guard and every driver run with the perl that runs this self-test, never /usr/bin/perl by name ----
+eval {{
+  my $xb = "$t/gx1-bin"; mkdir $xb; my $xl = "$t/gx1-runs.log"; my $xreal = $PERL;   # a perl on another path that notes each run, then runs this perl
+  open(my $xw, '>', "$xb/perl") or die "$xb/perl: $!"; print $xw "#!/bin/sh\necho \"\$*\" >> '$xl'\nexec '$xreal' \"\$@\"\n"; close $xw; chmod 0755, "$xb/perl";
+  my ($xo, $xrc) = do { local $PERL = "$xb/perl"; hook('pre', {hook_event_name => 'PreToolUse', session_id => 'gx1-perl', tool_name => 'Bash', tool_input => {command => 'ls'}, tool_use_id => 'gx1-perl'}) };
+  my $xn = 0; if (open(my $xh, '<', $xl)) { $xn++ while <$xh>; close $xh }
+  my @xby; if (open(my $sf, '<', $0)) { my $ln = 0; while (my $sl = <$sf>) { $ln++; last if $sl =~ /^__DATA__$/; push @xby, $ln if $sl =~ /(?:qx\(|system\(\s*|exec\(\s*|quotemeta \} )'?\/usr\/bin\/perl\b/ } close $sf } else { push @xby, "($0 unreadable: $!)" }
+  check('self-test: it starts the guard and every driver with the perl that runs it (the one install.sh found and writes into the hook commands), never with /usr/bin/perl by name', $xrc == 0 && !denied($xo) && $xn == 1 && !@xby, "rc=$xrc, runs of the other perl: $xn, /usr/bin/perl by name at lines: @xby $xo");
+}}; part_end();
 # ---- Known readers: a command that names Claude Code settings or the code-guard folder passes only if it is a known reader ----
 # Hermetic: HOME is a folder made here, so "~/.claude/settings.json" names a file that does not exist and nothing real is read or written.
 eval {{
@@ -452,7 +462,7 @@ CodeGuard::run('pre', JSON::PP->new->encode({hook_event_name => 'PreToolUse', se
 print "\ndriver done\n";
 EOD
   my $gd = Cwd::abs_path($dir) // $dir;
-  my $kr = sub { my ($jump, $n, $tid) = @_; return scalar qx(/usr/bin/perl \Q$drv\E \Q$gd\E \Q$root\E \Q$state\E \Q$t/t.jsonl\E $jump $n $tid 2>&1) };
+  my $kr = sub { my ($jump, $n, $tid) = @_; return scalar qx(\Q$PERL\E \Q$drv\E \Q$gd\E \Q$root\E \Q$state\E \Q$t/t.jsonl\E $jump $n $tid 2>&1) };
   my $out = $kr->(5, 100, 'kc-1');
   check('known readers, work not time: a pass that the clock says took 5 s (a busy machine) still finishes: a command of 100 home paths is allowed', $out =~ /driver done/ && !denied($out), $out);
   $out = $kr->(0, 10500, 'kc-2');
@@ -817,7 +827,7 @@ EOD
     ['//server/share/x', '/server/share/x', '/server/share/x', '//server/share/x'],
   );
   my $qf = "$t/os-key-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode({os => [sort keys %fam], paths => [map { $_->[0] } @rows]}); close $qh;
-  my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
+  my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(\Q$PERL\E \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
   my ($line) = grep { /\A\{/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
   my $nores = ref $res eq 'HASH' ? '' : 'the child that loads the guard gave no answer: ' . substr($out, 0, 200);
   my $sh = sub { my $v = shift; return 'undef' unless defined $v; return 'a reference' if ref $v; (my $s = $v) =~ s/([^\x20-\x7e])/sprintf('\\x{%x}', ord $1)/ge; return "'$s'" };
@@ -871,7 +881,7 @@ EOD
   my $px = sub { my $p = shift; return [undef, undef] if !defined $p || ref $p; return [$p, $p =~ m{\A/} ? '/' : ''] };   # darwin and linux: the path itself
   my %want = (darwin => [map { $px->($_->[0]) } @rows], linux => [map { $px->($_->[0]) } @rows], windows => [map { [$_->[1], $_->[2]] } @rows]);
   my $qf = "$t/os-walk-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode({os => [sort keys %fam], paths => [map { $_->[0] } @rows]}); close $qh;
-  my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
+  my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(\Q$PERL\E \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
   my ($line) = grep { /\A\{/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
   my $nores = ref $res eq 'HASH' ? '' : 'the child that loads the guard gave no answer: ' . substr($out, 0, 200);
   my $sh = sub { my $v = shift; return 'undef' unless defined $v; return 'a reference' if ref $v; (my $s = $v) =~ s/([^\x20-\x7e])/sprintf('\\x{%x}', ord $1)/ge; return "'$s'" };
@@ -975,7 +985,7 @@ for my $c (@{$q->{rel} || []}) {   # as the settings rule asks whether a reposit
 }
 print JSON::PP->new->canonical->encode(\%r), "\n";
 EOD
-  my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
+  my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(\Q$PERL\E \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
   my ($line) = grep { /\A\{/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
   my $nores = ref $res eq 'HASH' ? '' : 'the child that loads the guard gave no answer: ' . substr($out, 0, 200);
   my (@bad, @gbad); my ($pr, $wr) = $nores ? () : @$res{qw(paths words)};
@@ -1023,7 +1033,7 @@ EOD
   my $one = sub {   # one call in a child, with the system forced to $os: the output and the exit code
     my ($os, $env, $opt, $in, %x) = @_;
     open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode({os => $os, env => $env, opt => $opt, in => $in, %x}); close $qh;
-    my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1); return ($out, $? >> 8);
+    my $out = qx(\Q$PERL\E \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1); return ($out, $? >> 8);
   };
   my $judge = sub {   # rows [label, tool, tool_input, deny or allow, the reason a deny gives], each in a session of its own: the labels of the wrong ones with what they got, then the first one's output
     my ($os, $env, $opt, $base, @rows) = @_; my (@bad, $first);
@@ -1749,7 +1759,7 @@ eval {{
     my $xcl = sub {   # classify a list of commands with a guard folder: one decoded answer each
       my ($gd, @cmds) = @_; my $in = "$t/xt-in.jsonl";
       open(my $fh, '>', $in) or die "$in: $!"; print $fh $J->encode({idx => $_, name => 'Bash', input => {command => $cmds[$_]}, cwd => $root}), "\n" for 0 .. $#cmds; close $fh;
-      my $cl = join(' ', map { quotemeta } '/usr/bin/perl', $guard, 'classify', '--root', $root, '--state', $state, '--guard-dir', $gd) . ' < ' . quotemeta($in) . ' 2>&1';
+      my $cl = join(' ', map { quotemeta } $PERL, $guard, 'classify', '--root', $root, '--state', $state, '--guard-dir', $gd) . ' < ' . quotemeta($in) . ' 2>&1';
       my $out = qx($cl);
       return map { my $r = eval { $J->decode($_) }; ref $r eq 'HASH' ? $r : {items => [], possible => [], err => "not JSON: $_"} } grep { /\S/ } split /\n/, $out;
     };
@@ -2947,7 +2957,7 @@ if (open(my $sh, '<', "/proc/$$/stat")) { my $st = do { local $/; <$sh> }; close
 }
 print JSON::PP->new->canonical->encode(\%r), "\n";
 EOD
-    my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E \Q$pb\E < \Q$qf\E 2>&1);
+    my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(\Q$PERL\E \Q$drv\E \Q$gd\E \Q$pb\E < \Q$qf\E 2>&1);
     my ($line) = grep { /\A\{/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
     my $nores = ref $res eq 'HASH' ? '' : 'the child that loads the guard gave no answer: ' . substr($out, 0, 200);
     my $sv = sub { my $v = shift; return 'undef' unless defined $v; return ref $v eq 'ARRAY' ? '[' . join(', ', map { $_ // 'undef' } @$v) . ']' : ref $v eq 'HASH' ? '{' . join(', ', map { "$_=" . ($v->{$_} // 'undef') } sort keys %$v) . '}' : "'$v'" };
@@ -3056,7 +3066,7 @@ for my $c (@{$q->{dirs}}) {
 }
 print JSON::PP->new->canonical->encode(\%r), "\n";
 EOD
-    my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
+    my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(\Q$PERL\E \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
     my ($line) = grep { /\A\{/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
     my $nores = ref $res eq 'HASH' ? '' : 'the child that loads the guard gave no answer: ' . substr($out, 0, 200);
     my (@bbad, @dbad);
@@ -3471,7 +3481,7 @@ while (my $l = <STDIN>) { chomp $l; my ($k, $p) = split /\t/, $l, 2; my $v = $k 
 EOD
   my $gin = "$t/gi-layout-in.txt"; open(my $ih, '>', $gin) or die "$gin: $!";
   print $ih map { "$_\n" } (map { "F\t$_" } @files), (map { "C\t$_->[0]" } @hold), (map { "C\t$_" } @none); close $ih;
-  my $gd = Cwd::abs_path($dir) // $dir; my $gout = qx(/usr/bin/perl \Q$gdrv\E \Q$gd\E \Q$gh\E < \Q$gin\E 2>&1);
+  my $gd = Cwd::abs_path($dir) // $dir; my $gout = qx(\Q$PERL\E \Q$gdrv\E \Q$gd\E \Q$gh\E < \Q$gin\E 2>&1);
   my %ans; for my $l (split /\n/, $gout) { my @f = split /\t/, $l; $ans{"$f[0]\t$f[1]"} = $f[2] if @f == 3 && $f[0] =~ /\A[FC]\z/ && $f[2] =~ /\A[01]\z/ }
   push @prob, 'the child that loads the guard answered nothing: ' . substr($gout, 0, 100) unless %ans;
   for my $f (@files) { my $a = $ans{"F\t$f"}; push @prob, 'guard_input does not name the sample ' . $rp->($f) unless $a }
@@ -3491,7 +3501,7 @@ $CodeGuard::NOW = 1800000000;
 CodeGuard::run('prompt', JSON::PP->new->encode({hook_event_name => 'UserPromptSubmit', session_id => 'e2-1', transcript_path => $tp, cwd => $root, prompt => 'self-test turn'}), {root => $root, state => $state});
 open(my $rh, '<', "$state/sessions/e2-1/prompt.json") or die "prompt.json: $!\n"; local $/; my $r = JSON::PP->new->decode(scalar <$rh>); print "epoch=$r->{epoch} ts=$r->{ts}\n";
 EOD
-  my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E \Q$root\E \Q$state\E \Q$t/e2.jsonl\E 2>&1);
+  my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(\Q$PERL\E \Q$drv\E \Q$gd\E \Q$root\E \Q$state\E \Q$t/e2.jsonl\E 2>&1);
   check('prompt record: its time is taken when the prompt hook starts, not after the clean-up that runs first (a clean-up that takes 10 s leaves the record at the start time)', $out =~ /^epoch=1800000000 ts=2027-01-15T08:00:00Z$/m, $out);
 }}; part_end();
 # ---- A TaskStop of a workflow the guard did not see start: only a run summary (wf_*.json) shows that it finished, not another file saved beside the summaries ----
@@ -3769,7 +3779,7 @@ EOD
       my ($script, $env, @args) = @_; my %e = (HOME => $ih, ($onwin ? (USERPROFILE => $wform->($ih)) : ()), %$env); delete local $ENV{CLAUDE_CONFIG_DIR}; delete local $ENV{CLAUDE_CODE_GIT_BASH_PATH}; local @ENV{keys %e} = values %e;
       my $c = join(' ', map { quotemeta } '/bin/bash', $script, @args) . ' 2>&1'; my $x = qx($c); return ($x, $? >> 8) };
     my $cmdsof = sub { my $s = eval { $J->decode($slurp->($_[0]) // '') }; return () unless ref $s eq 'HASH' && ref $s->{hooks} eq 'HASH'; return grep { /code-guard\.pl/ } map { $_->{command} // '' } map { @{ref $_ eq 'HASH' && ref $_->{hooks} eq 'ARRAY' ? $_->{hooks} : []} } map { @{ref $_ eq 'ARRAY' ? $_ : []} } values %{$s->{hooks}} };
-    my $realperl = $^X =~ m{^/} ? $^X : '/usr/bin/perl';
+    my $realperl = $PERL;
     my $pb = "$ih/perl-bin"; mkdir $pb; my $plog = "$ih/perl-runs.log";
     open(my $pw, '>', "$pb/perl") or die; print $pw "#!/bin/sh\necho \"\$*\" >> '$plog'\nexec '$realperl' \"\$@\"\n"; close $pw; chmod 0755, "$pb/perl";
     my $pset = "$ih/settings-perl.json"; open(my $psh, '>', $pset) or die; print $psh '{"theme":"dark"}'; close $psh;
