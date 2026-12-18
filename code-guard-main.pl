@@ -758,6 +758,16 @@ sub approval_via {   # '' when the user's latest message approved nothing, else 
   return '' unless $rec->{cfg} && prompt_record_current($in, $rec);   # the transcript is read only while the record says approved
   return (defined $rec->{cfg_via} && !ref $rec->{cfg_via} && length $rec->{cfg_via}) ? $rec->{cfg_via} : 'keyword';
 }
+sub approval_void {   # 'other' or 'unknown' (prompt_origin's words) when the prompt record holds one of the named flags but the transcript does not show it as a message the user typed, so its words approve nothing; else undef. Only for the text of a refusal (F26)
+  my ($in, @flags) = @_; my $d = sdir(); my $rec = read_json("$d/prompt.json");
+  return undef unless ref $rec eq 'HASH' && grep { $rec->{$_} } @flags;
+  my $o = verdict_for($d, $rec) // prompt_origin($in, $rec);
+  return $o eq 'human' ? undef : $o;
+}
+sub void_why {   # why the transcript does not vouch for the message, for a refusal (F26)
+  return $_[0] eq 'other' ? 'the transcript does not show that the user typed it (the prompts at its time are ones the user did not type: a scheduled wake, cron task or loop, or a headless run)'
+                          : "the transcript could not confirm that the user typed it (there is no transcript, it can't be read, or it has no prompt row from that time in its last 4 MiB, as when a long message or large reads come before the first call)";
+}
 sub grant_create {   # the main thread's Agent call passes while the approval flag is on
   my ($in, $ti) = @_;
   return unless held_on();
@@ -1182,8 +1192,11 @@ sub taskstop_pre {
   if ($u->{stop_approved} && $src eq 'UserPromptSubmit record') { $LOG{why} = "workflow stop allowed: the user's plain go-ahead right after the stop line ($src)"; return undef }   # read from the prompt hook's record only; held code-guard grants are not touched
   my $ji = journal_info($wf->{journal});
   my $agent = (defined $in->{agent_id} && length $in->{agent_id}) ? 1 : 0;   # an agent can't reply to the user
-  return {deny => "task $id is a running workflow" . ($wf->{runId} ? " (run $wf->{runId})" : '') . ", and the user's latest message "
-    . ($u->{ts} ? "(at $u->{ts})" : '(none recorded)') . " does not ask to stop it. Rule: never stop a running workflow unless the user's latest message says to. Let it run"
+  my $vo = $src eq 'none' ? approval_void($in, 'stop', 'stop_approved') : undef;   # a stop request the transcript does not show the user typed: the refusal says so, not that the message does not ask (F26)
+  return {deny => "task $id is a running workflow" . ($wf->{runId} ? " (run $wf->{runId})" : '')
+    . (defined $vo ? ', and the latest message would count, but ' . void_why($vo) . ', so it allows no stop' . (!$agent && $vo ne 'other' ? ' (if the user did type it, ask them to send it again as a short message of its own)' : '') . '.'
+                   : ", and the user's latest message " . ($u->{ts} ? "(at $u->{ts})" : '(none recorded)') . ' does not ask to stop it.')
+    . " Rule: never stop a running workflow unless the user's latest message says to. Let it run"
     . ($ji ? "; its journal $wf->{journal} shows $ji->{finished} of $ji->{started} agents finished" : '')
     . ($agent ? '. You are a subagent and cannot ask the user: say in your report to the main thread why it should stop, and the main thread will ask the user.'
               : ". If it should stop, tell the user why, then end your message with this exact line as its last line (after any 'External calls:' line): $STOP_ASK_LINE A plain go-ahead from the user ('go', 'ok', 'yes') right after that message counts as approval, and so does a message of theirs that asks to stop it."),
@@ -1323,14 +1336,17 @@ sub config_gate {
   my $alt = $agent ? '' : ' (or is a plain go-ahead right after your approval line)';
   my $how = $agent ? "You are a subagent and cannot ask the user. Do not make this change: say in your report to the main thread what you wanted to change and why, and the main thread will ask the user. (Recorded in $f.)"
     : "To ask, tell the user what you want to do and why, then end your message with this exact line as its last line (after any 'External calls:' line): $ASK_LINE A plain go-ahead from the user ('go', 'ok', 'yes') right after that message counts as approval; so does any message of theirs that mentions settings, hooks, permissions or code-guard, also written code guard or codeguard. (Recorded in $f.)";
+  my $vo = approval_void($in, 'cfg');   # the record would approve, but the transcript does not show that the user typed it: the refusal says so, not that the message lacks the words (F26)
+  my $isnt = !defined $vo ? ', and it does not.'
+    : '. The latest message would count, but ' . void_why($vo) . ', so it approves nothing.' . (!$agent && $vo ne 'other' ? ' If the user did type it, ask them to send the approval again as a short message of its own.' : '');
   if ($opaque) {
     return {deny => 'this ' . ($in->{tool_name} // 'call') . " runs code the guard can't inspect, or isn't a known reader (" . clip($who // 'command', 60) . "), and it names $why (" . clip($what, 300) . '), so it is treated as a change. That can switch off or alter the hooks that enforce the ' . root_show() . ' rules, so code-guard allows it only when the '
-      . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt, and it does not. To read the file, use cat, grep, jq, head or wc, plain, with no inline code, environment prefix or option that runs another program. $how", why => "config-guard: $detail"};
+      . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt To read the file, use cat, grep, jq, head or wc, plain, with no inline code, environment prefix or option that runs another program. $how", why => "config-guard: $detail"};
   }
   my $risk = $why =~ /code-guard reads/ ? 'code-guard reads that file to tell which messages the user typed, which agent holds an approval and whether a workflow still runs, and a change to it could make the guard misread them (reading it is fine: cat, grep, jq, python3 and the like)'
                                        : 'That can switch off or alter the hooks that enforce the ' . root_show() . ' rules';
   return {deny => 'this ' . ($in->{tool_name} // 'call') . " would $verb $why (" . clip($what, 300) . "). $risk, so code-guard allows it only when the "
-    . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt, and it does not. $how", why => "config-guard: $why"};
+    . "user's latest message mentions settings, hooks, permissions or code-guard, also written code guard or codeguard$alt$isnt $how", why => "config-guard: $why"};
 }
 
 sub write_gate {

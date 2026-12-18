@@ -1381,6 +1381,10 @@ EOD
   {
     my $sid = 'wk-1'; $says_as->($sid, 'wake', 'wake-test: update the hooks'); ($o, $rc) = $swrite->($sid, 'wk-1-w'); $launch->($sid, 'toolu_WK1');
     check('scheduled prompt: a message the model scheduled for itself (a wake) that names hooks approves nothing: the settings write is denied and an Agent launch under it records no grant', denied($o) && !-e $gfile->($sid, 'toolu_WK1'), $o);
+    my $wk1 = $reason->($o); $sid = 'vd-typed'; $says_as->($sid, 'typed', 'fix the parser bug'); ($o, $rc) = $swrite->($sid, 'vd-typed-w'); my $vdt = $reason->($o);
+    check('void approval: the refusal after a wake that names the words says the latest message would count but the transcript does not show that the user typed it, not that the message lacks the words; after a typed message without them it still says it does not (the control)', $wk1 =~ /\. The latest message would count, but the transcript does not show that the user typed it \(/ && $wk1 !~ /and it does not\.|send the approval again/ && denied($o) && $vdt =~ /codeguard \(or is a plain go-ahead right after your approval line\), and it does not\. To ask,/ && $vdt !~ /would count/, "wake: $wk1 | typed: $vdt");
+    $sid = 'vd-opaque'; $says_as->($sid, 'wake', 'wake-test: update the hooks'); ($o, $rc) = $call->($sid, "python3 -c 'import sys; print(1)' $root/.claude/settings.local.json", 'vd-opaque-a'); my $vdo = $reason->($o);
+    check('void approval: ... and so does the refusal of a command that is not a known reader', denied($o) && $vdo =~ /isn't a known reader/ && $vdo =~ /\. The latest message would count, but the transcript does not show that the user typed it \(/ && $vdo !~ /and it does not\./, $vdo);
     $sid = 'wk-2'; $says_as->($sid, 'typed', 'please update the hooks'); ($o, $rc) = $swrite->($sid, 'wk-2-w');
     check('scheduled prompt: the same words typed by the user approve (the control)', $rc == 0 && !denied($o), $o);
     $sid = 'wk-3'; $says_as->($sid, 'queued', 'please update the hooks'); ($o, $rc) = $swrite->($sid, 'wk-3-w');
@@ -1391,6 +1395,10 @@ EOD
     check('scheduled prompt: ... and the user\'s typed "go" is (the control)', $rc == 0 && !denied($o), $o);
     $sid = 'wk-6'; $says->($sid, 'please update the hooks', row => 'none'); ($o, $rc) = $swrite->($sid, 'wk-6-w'); $launch->($sid, 'toolu_WK6');
     check('fail closed: with no transcript to judge by (no file), the record counts for nothing: the settings write is denied and an Agent launch under it records no grant', denied($o) && !-e $gfile->($sid, 'toolu_WK6'), $o);
+    my $vdn = $reason->($o);
+    check('void approval: ... and with no transcript to judge by, the refusal says the transcript could not confirm that the user typed it, and to send the approval again as a short message of its own', $vdn =~ /\. The latest message would count, but the transcript could not confirm that the user typed it \(/ && $vdn =~ /, so it approves nothing\. If the user did type it, ask them to send the approval again as a short message of its own\./ && $vdn !~ /and it does not\./, $vdn);
+    $sid = 'vd-agent'; $says->($sid, 'please update the hooks', row => 'none'); ($o, $rc) = $awrite->($sid, 'agVD', 'vd-agent-w'); my $vda = $reason->($o);
+    check('void approval: ... and an agent\'s refusal says the same, with the subagent\'s instruction and without asking the user to send the approval again', denied($o) && $vda =~ /\. The latest message would count, but the transcript could not confirm that the user typed it \(/ && $vda =~ /You are a subagent and cannot ask the user/ && $vda !~ /send the approval again|and it does not\./, $vda);
     $sid = 'wk-7'; $r_human->($sid, 'please update the hooks'); $trow->($sid, {type => 'user', isMeta => JSON::PP::true, timestamp => $tiso->(0), message => {role => 'user', content => '<command-message>x</command-message>'}}); $says->($sid, 'please update the hooks', row => 'none'); ($o, $rc) = $swrite->($sid, 'wk-7-w');
     check('scheduled prompt: a skill\'s expansion row (a meta row with no origin) beside the typed row does not void the approval', $rc == 0 && !denied($o), $o);
     $sid = 'wk-8'; $r_human->($sid, 'please update the hooks', -3); $says->($sid, 'please update the hooks', row => 'none');
@@ -1432,6 +1440,8 @@ EOD
     $sid = 'fc-scroll'; $says->($sid, $KW);
     { open(my $fh, '>>', "$proj/$sid.jsonl") or die; my $pad = $J->encode({type => 'assistant', timestamp => $tiso->(0), message => {role => 'assistant', content => 'x' x 50000}}); print $fh "$pad\n" for 1 .. 90; close $fh }   # about 4.3 MB before the first call
     check('fail closed: the typed row is more than 4 MiB back at the first call after the message (the verdict was never settled): denied, no grant', $none->($sid, 'FCS'), $o);
+    my $vds = $reason->($o);
+    check('void approval: ... and after a typed message whose row was more than 4 MiB back at the first call (a long message, or large reads before it), the refusal says the transcript could not confirm that the user typed it, and to send the approval again as a short message of its own', $vds =~ /\. The latest message would count, but the transcript could not confirm that the user typed it \(/ && $vds =~ /send the approval again as a short message of its own/ && $vds !~ /and it does not\./, $vds);
     $sid = 'fc-c3'; $trow->($sid, '{"type":"user","origin":{"kind":"human"},"promptSource":"typed","turnOrigin":"human","timestamp":"' . $tiso->(0) . '","message":{"role":"user","content":"' . $KW . ' \ud800"}}'); $says->($sid, $KW, row => 'none');
     ($o, $rc) = $swrite->($sid, 'fc-c3-w');
     check('fail closed: a typed row JSON::PP can\'t decode (a lone surrogate escape) still counts: its own top level says the user typed it, so the settings write is allowed', $rc == 0 && !denied($o), $o);
@@ -1871,6 +1881,8 @@ EOD
     check('stop approval: an agent that tries to stop a workflow is denied, and its message tells it to report to the main thread, not to use the stop line', denied($o) && $am =~ /You are a subagent and cannot ask the user/ && index($am, $STOP) < 0, $am);
     $sid = 'ts-wake'; $says_as->($sid, 'wake', 'wake-test: check the build again; stop polling when it has finished'); ($o, $rc) = $wfstop->($sid, 'ts-wake-a');
     check('stop approval: a message the model scheduled for itself (a wake) that holds stop words does not approve stopping a workflow', denied($o), $o);
+    my $vdw = $reason->($o);
+    check('void approval: ... and the TaskStop refusal after a wake that holds stop words says the latest message would count but the transcript does not show that the user typed it, not that the message does not ask to stop', denied($o) && $vdw =~ /, and the latest message would count, but the transcript does not show that the user typed it \(.*\), so it allows no stop\. Rule:/ && $vdw !~ /does not ask to stop it/, $vdw);
     $sid = 'ts-typed'; $says_as->($sid, 'typed', 'please stop the workflow'); ($o, $rc) = $wfstop->($sid, 'ts-typed-a');
     check('stop approval: ... while the same kind of words typed by the user do (the control)', $rc == 0 && !denied($o), $o);
     $sid = 'ts-norow'; $says->($sid, 'please stop the workflow', row => 'none'); ($o, $rc) = $wfstop->($sid, 'ts-norow-a');
