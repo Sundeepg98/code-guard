@@ -10,7 +10,8 @@ permissions:
 
 concurrency:
   group: self-test-${{ github.ref }}
-  cancel-in-progress: true
+  # a push to a lane branch replaces the run in progress on that branch; a push to any other branch waits for the run in progress (a run already waiting is replaced), so a shared branch's run is never cancelled
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/lane/') }}
 
 jobs:
   self-test:
