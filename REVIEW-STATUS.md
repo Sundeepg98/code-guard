@@ -16,6 +16,7 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 2 adds the OS switch and path key for the cross-platform port. Its GitHub run (50309641796): macOS and Linux 1069 passed, 0 failed; Windows stops at the same symlink step. INSTALL.md still says 977 checks; R5 corrects the counts at the end of this round.
 - Batch 3 adds R1 to R3, the macOS review's follow-ups to F1, F1b and F3. Their lane run (50310903957, before rebasing onto batch 2): macOS and Linux 1089 passed, 0 failed, and the red-check failed exactly the 19 new cases; Windows stops at the same symlink step.
 - Batch 5 adds F11, F19, F20 and F26. Their lane run (50320087287): macOS and Linux 1111 passed, 0 failed; the red-check failed exactly F26's six new cases. F19 and F20 add tests for behaviour the guard already had, so their proof is a run against a copy with that behaviour removed (Linux and Windows), where exactly their new checks fail.
+- Batch 6 adds F47, F48 and the Windows run to the end. Its lane run (50319134469, the same patches before rebasing): Linux 1096 passed, 0 failed, 0 skipped. Windows 1062 passed, 12 failed, 11 skipped: the 12 failures are the installer, render and options checks, which fail on Windows until the installer port lands; they are product failures, so they are not skipped.
 
 ## How to check
 
@@ -27,7 +28,7 @@ perl selftest.pl .
 
 Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check that passes there and fails here is a regression. Each commit message says what it fixes and why.
 
-## Fixed on this branch (11 findings, plus 1 found while fixing, plus 3 from the macOS review)
+## Fixed on this branch (13 findings, plus 1 found while fixing, plus 3 from the macOS review)
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
@@ -46,6 +47,8 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | F19 | medium | Self-test gap: stop words other than "stop", and the negation filter, are untested. | f6d3d199dd59 |
 | F20 | medium | Self-test gap: masking, the 7-day clean-up and the file modes promised in "What it stores" have no case. The modes part cannot be shown on Windows. | f50cf5a98c24 |
 | F26 | low | A void approval's refusal says the message does not mention settings when it does. | 7a220a617ed1 |
+| F47 | low | The Rule-1 block is skipped with one printed line, and the run still exits 0, when /usr/bin/git is missing. | de59ba8062d4 |
+| F48 | low | One unsupported setup call ends the whole self-test. | a8dce4bed412 |
 
 ## Other work on this branch
 
@@ -54,6 +57,8 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - 7ebf80362a2f, external calls: a script listed in an optional `external-tools` file in the guard folder counts as an external call when it runs (a ledger entry, a line the External calls check asks for, the repeat hint), told apart by its kind, its words, the content of the input files and the values of the variables the list names for it. Without the file nothing changes. With or without it, `dig` and `nslookup` run from a script leave a possible-call note, and `perl -e 'alarm shift; exec @ARGV' SECONDS` is read like `timeout`, so the command it starts is the one judged. It adds 27 self-test checks.
 - The OS switch and path key that the cross-platform port builds on (`cg_os`, `cg_path_key`), with 7 checks.
 - The GitHub self-test runs the system Perl on every OS (`/usr/bin/perl`; on macOS that is 5.34.1, not the newer Perl that Homebrew puts first) and prints which Perl it found and which it used. Branches made only to prove a test can fail run on Linux only.
+- The self-test runs to its end on Windows. A check this system cannot set up (symlinks that are copies, read-only folders and files that are not enforced, a disk limit that is not enforced) is skipped with its reason printed and counted; a skip never counts as a pass. The last line reads "N passed, M failed, K skipped".
+- Lane branches run the self-test on Linux and Windows; macOS runs on this branch after each merge.
 
 ## Pending in this round (14, plus 2 from the macOS review)
 
@@ -85,7 +90,7 @@ From the macOS review of F1 to F6, one commit each:
 - R4: INSTALL.md: one sentence on how a lone surrogate escape is read.
 - R5: the check counts in INSTALL.md and in this file.
 
-## Covered by the cross-platform port (7)
+## Covered by the cross-platform port (5)
 
 | Item | Severity | What is wrong |
 |---|---|---|
@@ -93,8 +98,6 @@ From the macOS review of F1 to F6, one commit each:
 | F10 | medium | install.sh and uninstall.sh ignore CLAUDE_CONFIG_DIR. |
 | F24 | low | PowerShell gets only a plain-text settings check, which no doc describes. |
 | F30 | low | Settings files that start with a byte-order mark are not handled. |
-| F47 | low | The Rule-1 block is skipped with one printed line, and the run still exits 0, when /usr/bin/git is missing. |
-| F48 | low | One unsupported setup call ends the whole self-test. |
 | P2 | likely, unconfirmed | Rule set 2 depends on undocumented Workflow output shapes and on /private/tmp, and a mismatch fails open. |
 
 ## Added to this round on 2026-12-18 (17), and one question (P1)
