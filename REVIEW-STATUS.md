@@ -14,6 +14,7 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - On a lane branch a red-check step also runs that branch's selftest.pl against the code at its merge-base with this branch, so a fix's new cases are seen failing in the same run as the fix. Its first run showed F7's and F8's new cases failing against 7ebf80362a2f, on macOS and on Linux.
 - A review of F1 to F6 on macOS, by the owner's Mac session, is on the comms branch: 1029 of 1029 passed at a7a330aab51f; F1b, F2, F4 and F6 hold; F1 and F3 need follow-ups and the check counts in the docs are stale (R1 to R5 below).
 - Batch 2 adds the OS switch and path key for the cross-platform port. Its GitHub run (50309641796): macOS and Linux 1069 passed, 0 failed; Windows stops at the same symlink step. INSTALL.md still says 977 checks; R5 corrects the counts at the end of this round.
+- Batch 3 adds R1 to R3, the macOS review's follow-ups to F1, F1b and F3. Their lane run (50310903957, before rebasing onto batch 2): macOS and Linux 1089 passed, 0 failed, and the red-check failed exactly the 19 new cases; Windows stops at the same symlink step.
 
 ## How to check
 
@@ -25,7 +26,7 @@ perl selftest.pl .
 
 Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check that passes there and fails here is a regression. Each commit message says what it fixes and why.
 
-## Fixed on this branch (7 findings, plus 1 found while fixing)
+## Fixed on this branch (7 findings, plus 1 found while fixing, plus 3 from the macOS review)
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
@@ -37,6 +38,9 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | F6 | medium | A declined Workflow launch held the one-at-a-time slot for 180 s. Fixed for Workflow launches; its other two parts wait on the open question below. | 202494553440 |
 | F7 | medium | Rule 1's look into a partial clone could fetch missing objects from the network. | 699bec2b84e6 |
 | F8 | medium | The 7-day clean-up dated a session folder by its ledger alone, so it could delete a live session's folder mid-turn, its own included. | this commit |
+| R1 | from the macOS review | F1 follow-up: more ways to name a protected folder. | e59dfd4ad8c9 |
+| R2 | from the macOS review | F1b follow-up. | b1b0f1b86702 |
+| R3 | from the macOS review | F3 follow-up: what the call walker does at its limits. | 0dd99218ebad |
 
 ## Other work on this branch
 
@@ -45,7 +49,7 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - 7ebf80362a2f, external calls: a script listed in an optional `external-tools` file in the guard folder counts as an external call when it runs (a ledger entry, a line the External calls check asks for, the repeat hint), told apart by its kind, its words, the content of the input files and the values of the variables the list names for it. Without the file nothing changes. With or without it, `dig` and `nslookup` run from a script leave a possible-call note, and `perl -e 'alarm shift; exec @ARGV' SECONDS` is read like `timeout`, so the command it starts is the one judged. It adds 27 self-test checks.
 - The OS switch and path key that the cross-platform port builds on (`cg_os`, `cg_path_key`), with 7 checks.
 
-## Pending in this round (17, plus 5 from the macOS review)
+## Pending in this round (17, plus 2 from the macOS review)
 
 Code fixes, one commit each, each with self-test cases that fail before the fix and pass after it:
 
@@ -75,9 +79,6 @@ Doc corrections, in one commit:
 | F38 | low | README lists the log's decision values as allow or deny; the code writes more values. |
 
 From the macOS review of F1 to F6, one commit each:
-- R1: F1 follow-up: more ways to name a protected folder.
-- R2: F1b follow-up, optional.
-- R3: F3 follow-up: what the call walker does at its limits.
 - R4: INSTALL.md: one sentence on how a lone surrogate escape is read.
 - R5: the check counts in INSTALL.md and in this file.
 
