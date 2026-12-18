@@ -279,7 +279,15 @@ sub classify_call {
 sub canon { my $v = shift; return defined $v ? $J->encode($v) : 'null' }
 sub local_mcp { my $srv = shift; for my $n (split /\s*,\s*/, $O{local_mcp} // '') { next unless length $n; return 1 if $srv eq $n || $srv =~ /(?:^|_)\Q$n\E$/ } return 0 }
 sub norm_url { my $u = shift // ''; $u =~ s/#.*$//; $u =~ s{^(\w+://)([^/]+)}{lc($1) . lc($2)}e; $u =~ s{/+$}{}; return $u }
-sub github_url { my $u = shift // ''; return $u =~ m{^(?:https?://)?(?:[\w.-]+\.)?(?:github\.com|raw\.githubusercontent\.com)(?::\d+)?(?:[/?#]|$)}i ? 1 : 0 }
+sub url_norm {   # a GitHub URL as the rule-1 patterns read it: https:// before a bare GitHub host, the scheme and host in lower case, no user or password, no default port and no trailing dot on the host; any other text comes back as it was
+  my $u = shift // '';
+  my ($sch, $host, $port, $rest) = $u =~ m{\A(?:([A-Za-z][A-Za-z0-9+.-]*)://)?(?:[^/?#\s\@]*\@)?([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\.?(?::(\d*))?([/?#].*)?\z}s or return $u;
+  my $h = lc $host; return $u unless $h =~ /(?:\A|\.)(?:github\.com|githubusercontent\.com)\z/;
+  $sch = lc($sch // 'https'); return $u unless $sch eq 'https' || $sch eq 'http';
+  $port = undef if defined $port && ($port eq '' || $port eq ($sch eq 'https' ? '443' : '80'));
+  return "$sch://$h" . (defined $port ? ":$port" : '') . ($rest // '');
+}
+sub github_url { my $u = url_norm(shift // ''); return $u =~ m{^(?:https?://)?(?:[\w.-]+\.)?(?:github\.com|raw\.githubusercontent\.com)(?::\d+)?(?:[/?#]|$)}i ? 1 : 0 }
 sub sha40 { return (($_[0] // '') =~ /^[0-9a-f]{40}$/i) ? 1 : 0 }
 sub api_state {   # 1: a GitHub API read of state that changes (PRs, issues, checks, runs, refs, anything at a branch); 0: a read pinned to a commit SHA
   my $ep = shift // ''; $ep =~ s{^/+}{}; my ($path, $q) = split /\?/, $ep, 2; $q //= ''; $path //= '';
@@ -291,7 +299,7 @@ sub api_state {   # 1: a GitHub API read of state that changes (PRs, issues, che
   return 1;
 }
 sub url_state {
-  my $u = shift // '';
+  my $u = url_norm(shift // '');
   return api_state($1) if $u =~ m{^(?:https?://)?api\.github\.com/(.*)$}i;
   return sha40($1) ? 0 : 1 if $u =~ m{^(?:https?://)?raw\.githubusercontent\.com/[\w.-]+/[\w.-]+/([^/?#]+)}i;
   return sha40($1) ? 0 : 1 if $u =~ m{^(?:https?://)?(?:www\.)?github\.com/[\w.-]+/[\w.-]+/(?:blob|raw|tree|commit)/([^/?#]+)}i;
@@ -2722,9 +2730,18 @@ sub pipe_text {
   my @w = map { [resolve($_, $ctx)] } @{$p->{words}}; return undef unless @w;
   my $b = basename1($w[0][0]);
   return undef if grep { $_->[1] } @w;
-  return join(' ', map { $_->[0] } @w[1 .. $#w]) if $b eq 'echo' || $b eq 'printf';
+  my @a = map { $_->[0] } @w[1 .. $#w];
+  if ($b eq 'echo') { my $e = 0; while (@a && $a[0] =~ /\A-([neE]+)\z/) { $e = 1 if $1 =~ /e/; shift @a } my $t = join(' ', @a); $t =~ s/\\n/\n/g if $e; return $t }
+  return printf_text(@a) // join(' ', @a) if $b eq 'printf';   # a format the guard does not follow: its words, as before
   return readable_text(abspath($w[-1][0], $ctx->{cwd})) if $b eq 'cat' && @w == 2;
   return undef;
+}
+sub printf_text {   # what printf prints when its format holds only %s, %% and plain text (\n and \t read as a newline and a tab); undef for any other format
+  my ($f, @a) = @_; ($f, @a) = @a if defined $f && $f eq '--';
+  return undef if !defined $f || $f eq '-v' || $f =~ /%(?![%s])/;
+  my $t = '';
+  while (1) { my $used = 0; (my $x = $f) =~ s{%([%s])}{$1 eq '%' ? '%' : do { $used++; @a ? shift(@a) : '' }}ge; $t .= $x; last unless $used && @a }   # the format is used again while words are left
+  $t =~ s/\\n/\n/g; $t =~ s/\\t/\t/g; return $t;
 }
 sub secret_path {
   my $bn = basename1(shift // '');
@@ -2738,7 +2755,7 @@ sub pkg_script {
   for (1 .. 20) { if (-f "$d/package.json") { $pj = "$d/package.json"; last } last unless $d =~ s{/[^/]+$}{} && length $d }
   return unless $pj;
   my $j = eval { $J->decode(slurp($pj, 2_000_000) // '') }; return unless ref $j eq 'HASH' && ref $j->{scripts} eq 'HASH';
-  for my $n ("pre$name", $name, "post$name") { my $sc = $j->{scripts}{$n}; next unless defined $sc && !ref $sc; analyze_script($sc, {%$ctx, vars => {%{$ctx->{vars}}}, infile => 1}, $depth + 1) }
+  for my $n ("pre$name", $name, "post$name") { my $sc = $j->{scripts}{$n}; next unless defined $sc && !ref $sc; analyze_script($sc, {%$ctx, vars => {%{$ctx->{vars}}}, multi => {}, infile => 1}, $depth + 1) }
   return;
 }
 sub analyze_script {
@@ -2750,13 +2767,92 @@ sub analyze_script {
   }
   my ($cmds, $subs) = lex($s);
   analyze_script($_, $ctx, $depth + 1) for @$subs;
-  for my $c (@$cmds) {
-    my (@w, @d);
-    for my $x (@{$c->{words}}) { my ($v, $dy) = resolve($x, $ctx); push @w, $v; push @d, $dy }
-    while (@w && $w[0] =~ /^([A-Za-z_]\w*)=(.*)$/s) { $ctx->{xenv}{$1} = $d[0] ? undef : $2; if ($d[0]) { delete $ctx->{vars}{$1} } else { $ctx->{vars}{$1} = $2 } shift @w; shift @d }
-    next unless @w;
-    exec_words(\@w, \@d, $c->{heredoc} // $c->{herestring} // stdin_file_text($c, $ctx) // pipe_text($c->{pipe}, $ctx), $ctx, $depth, $c->{pipe} ? 1 : 0);
-    $ctx->{prior} = 1 unless $w[0] =~ m{^(?:.*/)?(?:cd|pushd|popd|export|unset)$};   # a command other than these ran ahead of the ones that follow: it may have written a file one of them reads
+  $ctx->{multi} //= {};   # the loop variables whose values are known, name => [values]
+  my (%end, @open, @lp);   # %end: the first command of a loop => the command that ends it (done); @lp: the loops open at this command, [where it ends, what it bound]
+  for my $i (0 .. $#$cmds) { my $k = loop_kw($cmds->[$i]); if ($k eq 'open') { push @open, $i } elsif ($k eq 'done' && @open) { $end{pop @open} = $i } }
+  for my $i (0 .. $#$cmds) {
+    my $c = $cmds->[$i];
+    loop_unbind($ctx, pop @lp) while @lp && $lp[-1][0] <= $i;
+    push @lp, [$end{$i}, loop_bind($c, $cmds->[$end{$i}], $ctx)] if defined $end{$i};
+    my @raw = @{$c->{words}};
+    my @mv = do { my %s; grep { !$s{$_}++ && $ctx->{multi}{$_} } map { /\x02([^\x03]*)\x03/g } @raw };   # loop variables whose values are known: the command is read once for each value (32 at most)
+    my @cb = ([]);
+    for my $n (@mv) { @cb = map { my $p = $_; map { [@$p, $_] } @{$ctx->{multi}{$n}} } @cb; splice(@cb, 32) if @cb > 32 }
+    my $mre = join('|', map { quotemeta } @mv); my $w0;
+    for my $vals (@cb) {
+      local @{$ctx->{vars}}{@mv} = @$vals; local @{$ctx->{multi}}{@mv};
+      my (@w, @d);
+      for my $x (@raw) { my ($v, $dy) = resolve($x, $ctx); push @w, $v; push @d, ($dy || (@mv && $x =~ /\x02(?:$mre)\x03/)) ? 1 : 0 }   # a word that takes a loop value still counts as built at run time
+      while (@w && $w[0] =~ /^([A-Za-z_]\w*)=(.*)$/s) { $ctx->{xenv}{$1} = $d[0] ? undef : $2; if ($d[0]) { delete $ctx->{vars}{$1} } else { $ctx->{vars}{$1} = $2 } shift @w; shift @d }
+      next unless @w;
+      $w0 //= $w[0];
+      exec_words(\@w, \@d, $c->{heredoc} // $c->{herestring} // stdin_file_text($c, $ctx) // pipe_text($c->{pipe}, $ctx), $ctx, $depth, $c->{pipe} ? 1 : 0);
+    }
+    $ctx->{prior} = 1 if defined $w0 && $w0 !~ m{^(?:.*/)?(?:cd|pushd|popd|export|unset)$};   # a command other than these ran ahead of the ones that follow: it may have written a file one of them reads
+  }
+  loop_unbind($ctx, pop @lp) while @lp;
+}
+sub loop_kw {   # 'open' for the first command of a for, select, while or until loop, 'done' for the command that ends one, '' for any other
+  my @w = @{$_[0]{words}};
+  shift @w while @w && $w[0] =~ /\A(?:do|then|else|elif|\{|!|time)\z/;
+  return '' unless @w;
+  return 'open' if $w[0] =~ /\A(?:for|select|while|until)\z/;
+  return $w[0] eq 'done' ? 'done' : '';
+}
+sub loop_bind {   # at a loop's first command: a for loop's variable takes the words of its list, a while-read loop's the lines piped to it or given to its done, one at a time, when the guard can read them (32 at most); otherwise the variable is unknown inside the loop. Returns what loop_unbind needs
+  my ($c, $dc, $ctx) = @_;
+  my @w = @{$c->{words}};
+  shift @w while @w && $w[0] =~ /\A(?:do|then|else|elif|\{|!|time)\z/;
+  my $kw = shift(@w) // ''; my @b;   # [name, its values or undef]
+  if ($kw eq 'for' || $kw eq 'select') {
+    my $n = shift(@w) // '';
+    if ($n =~ /\A[A-Za-z_]\w*\z/) {
+      my $v;   # undef for select (the user picks) and for a for loop with no list (the script's arguments)
+      if ($kw eq 'for' && @w && $w[0] eq 'in') {
+        shift @w; $v = [];
+        for my $x (@w) {
+          my ($r, $dy) = resolve($x, $ctx);
+          if ($dy || $x =~ /[*\[]/ || $x =~ /\{[^}]*(?:,|\.\.)[^}]*\}/) { $v = undef; last }   # a word built at run time, a file pattern or a brace list
+          push @$v, ($x =~ /\x02/ ? split(' ', $r) : $r);   # a variable's value is split into words
+        }
+        $v = undef if $v && (!@$v || @$v > 32);
+      }
+      push @b, [$n, $v];
+    }
+  } elsif ($kw eq 'while') {
+    shift @w while @w && $w[0] =~ /\A[A-Za-z_]\w*=/;   # IFS= and the like
+    if (@w && $w[0] eq 'read') {
+      shift @w; my ($raw, $ok) = (0, 1);
+      while (@w && $w[0] =~ /\A-/) {
+        my $o = shift @w; last if $o eq '--';
+        if ($o =~ /\A-[rse]+\z/) { $raw = 1 if $o =~ /r/ } elsif ($o =~ /\A-[pt]\z/) { shift @w } else { $ok = 0 }   # -a, -d, -n, -N, -u: not one plain line per value
+      }
+      my @n = grep { /\A[A-Za-z_]\w*\z/ } @w; my $v;
+      if ($ok && @n == 1) {   # several names split each line: not followed
+        my $in;
+        if ($c->{pipe}) { $in = pipe_text($c->{pipe}, $ctx) }
+        elsif ($dc && defined $dc->{heredoc}) { $in = $dc->{heredoc} =~ /[\$\x60]/ ? undef : $dc->{heredoc} }
+        elsif ($dc && defined $dc->{herestring}) { my ($r, $dy) = resolve($dc->{herestring}, $ctx); $in = $dy ? undef : $r }
+        elsif ($dc) { $in = stdin_file_text($dc, $ctx) }
+        if (defined $in && $in !~ /[\x01\x02]/) {
+          $v = [];
+          for my $l (split /\n/, $in) { $l =~ s/\\(.)/$1/g unless $raw; $l =~ s/\A[ \t]+//; $l =~ s/[ \t]+\z//; push @$v, $l if length $l }
+          $v = undef if !@$v || @$v > 32;
+        }
+      }
+      push @b, map { [$_, $v] } @n;
+    }
+  }
+  my %prev;
+  for my $p (@b) { my $n = $p->[0]; $prev{$n} = $ctx->{multi}{$n} unless exists $prev{$n}; delete $ctx->{vars}{$n}; if ($p->[1]) { $ctx->{multi}{$n} = $p->[1] } else { delete $ctx->{multi}{$n} } }
+  return {kw => $kw, b => \@b, prev => \%prev};
+}
+sub loop_unbind {   # at the loop's end: a for loop's variable keeps its last value and a read variable is unknown; a loop of the same name around this one gets its values back
+  my ($ctx, $e) = @_; my $r = $e->[1];
+  for my $p (@{$r->{b}}) {
+    my ($n, $v) = @$p;
+    if (defined $r->{prev}{$n}) { $ctx->{multi}{$n} = $r->{prev}{$n} } else { delete $ctx->{multi}{$n} }
+    if ($r->{kw} eq 'for' && $v) { $ctx->{vars}{$n} = $v->[-1] } else { delete $ctx->{vars}{$n} }
   }
 }
 sub abspath { my ($p, $cwd) = @_; return $p if $p =~ m{^/}; return ($cwd // '.') . "/$p" }
@@ -2800,7 +2896,40 @@ sub exec_words {
     if ($b =~ /^(?:flock|lockf)$/) { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[wt]$/); shift @w; shift @d; next }
     if ($b eq 'script') { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[tFT]$/); shift @w; shift @d; next }
     if ($b eq 'watch') { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[nd]$|^--interval$/); return analyze_script(join(' ', @w), $ctx, $depth + 1) }
-    if ($b eq 'xargs') { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[IinLPsEdJR]$/); return unless @w; next }
+    if ($b eq 'xargs') {   # the program xargs runs, given the words it reads (a run per line with -I, per group with -n or -L), when the guard can read them; else the program alone
+      shift @w; shift @d; my ($rep, $per, $af, $sep);
+      while (@w && $w[0] =~ /\A-./s) {
+        my $o = shift @w; shift @d; last if $o eq '--';
+        my $val = sub { my $x = shift; return $x if defined $x && length $x; shift @d; return shift(@w) // '' };   # an option's value: attached, or the next word
+        if ($o =~ /\A-([IJ])(.*)\z/s) { $rep = $val->($2) }
+        elsif ($o =~ /\A-i(.*)\z/s) { $rep = length $1 ? $1 : '{}' }
+        elsif ($o =~ /\A--replace(?:=(.*))?\z/s) { $rep = (defined $1 && length $1) ? $1 : '{}' }
+        elsif ($o =~ /\A-([nL])(.*)\z/s) { $per = $val->($2) }
+        elsif ($o =~ /\A-l(\d*)\z/) { $per = length $1 ? $1 : 1 }
+        elsif ($o =~ /\A--max-(?:args|lines)(?:=(.*))?\z/s) { $per = $val->($1) }
+        elsif ($o =~ /\A-a(.*)\z/s || $o =~ /\A--arg-file(?:=(.*))?\z/s) { $af = $val->($1) }
+        elsif ($o =~ /\A-d(.*)\z/s || $o =~ /\A--delimiter(?:=(.*))?\z/s) { $sep = $val->($1) }
+        elsif ($o =~ /\A(?:-0|--null)\z/) { $sep = "\0" }
+        elsif ($o =~ /\A-[PsERS](.*)\z/s) { $val->($1) }
+        elsif ($o =~ /\A--(?:max-procs|max-chars|eof|process-slot-var)\z/) { $val->(undef) }
+      }
+      return unless @w;
+      my $in = defined $af ? readable_text(abspath($af, $ctx->{cwd})) : $stdin;
+      my @it;
+      if (defined $in && $in !~ /[\x01\x02]/) {
+        if (defined $rep) { @it = grep { length } map { s/\A[ \t]+//r } split /\n/, $in }
+        elsif (defined $sep) { my $sp = $sep eq '\n' ? "\n" : $sep eq '\t' ? "\t" : $sep eq '\0' ? "\0" : substr($sep, 0, 1); @it = grep { length } split /\Q$sp\E/, $in }
+        else { @it = map { /\A(['"])(.*)\1\z/s ? $2 : $_ } split ' ', $in }
+      }
+      next unless @it;
+      my @runs;   # each run as [word, built at run time] pairs
+      if (defined $rep && length $rep) { for my $x (@it) { push @runs, [map { [$w[$_] =~ s/\Q$rep\E/$x/gr, (index($w[$_], $rep) >= 0 ? 1 : $d[$_])] } 0 .. $#w] } }
+      elsif (defined $per && $per =~ /\A\d+\z/ && $per > 0) { my @x = @it; while (@x) { push @runs, [(map { [$w[$_], $d[$_]] } 0 .. $#w), map { [$_, 1] } splice(@x, 0, $per)] } }
+      else { push @runs, [(map { [$w[$_], $d[$_]] } 0 .. $#w), map { [$_, 1] } @it] }
+      splice(@runs, 32) if @runs > 32;
+      exec_words([map { $_->[0] } @$_], [map { $_->[1] } @$_], undef, $ctx, $depth + 1, 1) for @runs;
+      return;
+    }
     if ($b eq 'parallel') { shift @w; shift @d; take_opts(\@w, \@d, qr/^-[jSI]$/); my @c; while (@w && $w[0] ne ':::') { push @c, shift @w } return analyze_script(join(' ', @c), $ctx, $depth + 1) }
     if ($b eq 'find') {
       for (my $i = 1; $i <= $#w; $i++) {
@@ -2870,7 +2999,7 @@ sub make_target {
     $cur = undef if $l =~ /\S/ && $l !~ /^\s*#/;
   }
   @targets = ($first) if !@targets && defined $first;
-  for my $tg (@targets) { analyze_script($_, {%$ctx, cwd => $dir, vars => {%{$ctx->{vars}}}, infile => 1}, $depth + 1) for @{$rec{$tg} || []} }
+  for my $tg (@targets) { analyze_script($_, {%$ctx, cwd => $dir, vars => {%{$ctx->{vars}}}, multi => {}, infile => 1}, $depth + 1) for @{$rec{$tg} || []} }
   return;
 }
 sub npm_offline {   # 1 when npm runs with the bare flag --offline, which stops npm itself from using the network (the last of --offline, --no-offline and --offline=VALUE wins; words after -- are not npm's; --prefer-offline is another flag and still counts). A package's own lifecycle scripts are not covered by it.
@@ -3023,7 +3152,7 @@ sub analyze_file {
     else { $lang = 'sh' }
   }
   $lang =~ s/[\d.]+$// if $lang =~ /^(?:python|ruby|perl|node)\d/;
-  if ($SHELL{$lang} || $lang eq 'sh') { return analyze_script($t, {%$ctx, vars => {%{$ctx->{vars}}}, infile => 1}, $depth + 1) }
+  if ($SHELL{$lang} || $lang eq 'sh') { return analyze_script($t, {%$ctx, vars => {%{$ctx->{vars}}}, multi => {}, infile => 1}, $depth + 1) }
   return code_scan($t, "$lang script $p", $ctx);
 }
 sub url_local { my $u = shift; return $u =~ m{^(?:file://|https?://(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\])(?::\d+)?(?:/|$))}i ? 1 : 0 }
@@ -3031,7 +3160,7 @@ sub net_cmd {
   my ($b, $w, $ctx) = @_; my @a = @$w[1 .. $#$w];
   return if grep { /^(?:--version|-V|--help|-h|--manual|-M)$/ } @a;
   return if !@a && $b !~ /^(?:telnet|ftp|nc|ncat|socat)$/;
-  my @urls = grep { m{^[a-z][a-z0-9+.-]*://}i || m{^[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:/|$)} } @a;
+  my @urls = grep { m{^[a-z][a-z0-9+.-]*://}i || m{^(?:[^/\s\@]+\@)?[\w-]+(?:\.[\w-]+)+\.?(?::\d+)?(?:/|$)} } @a;   # with a scheme, or a host with a dot (a user before it, a dot after it)
   return if @urls && !grep { !url_local($_) } @urls;
   my $wr = net_writes($b, \@a) ? {skip => 1} : undef;
   my @dn = grep { defined } map { github_local_deny($_, $wr) } @urls;
@@ -3212,7 +3341,7 @@ sub abbr_sha {   # for a 7 to 39 character hex ref that git has already resolved
   return ($t =~ m{^[0-9a-f]{40,64} refs/(?:tags|heads|remotes/origin)/\Q$ref\E$}mi) ? 0 : 1;
 }
 sub github_local_deny {
-  my ($u, $opt) = @_; $u //= '';   # $opt->{skip}: the call is a write, or asks for data a clone doesn't hold, so the commit, history, blob, tree, compare and branch rules don't apply
+  my ($u, $opt) = @_; $u = url_norm($u // '');   # $opt->{skip}: the call is a write, or asks for data a clone doesn't hold, so the commit, history, blob, tree, compare and branch rules don't apply
   my ($org, $repo, $ref, $path);
   if ($u =~ m{^https?://raw\.githubusercontent\.com/([\w.-]+)/([\w.-]+)/([^/]+)/(.+?)(?:\?.*)?$}i) { ($org, $repo, $ref, $path) = ($1, $2, $3, $4) }
   elsif ($u =~ m{^https?://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)/(?:blob|raw|tree)/([^/]+)/?(.*?)(?:[?#].*)?$}i) { ($org, $repo, $ref, $path) = ($1, $2, $3, $4) }
@@ -3474,7 +3603,7 @@ sub gh_cmd {
       elsif ($x =~ /^-([fF])(.+)$/s) { push @fl, [$2, $1 eq 'F' ? 1 : 0] }
       elsif ($x =~ /^--input(?:=|$)/) { $unk = 1; $i++ if $x eq '--input' }
     }
-    my ($ep) = grep { m{^/?repos/} || m{^https?://api\.github\.com/repos/}i } @w[1 .. $#w];   # the endpoint, as a path or as a full API URL
+    my ($ep) = grep { my $n = url_norm($_); $n =~ m{^/?repos/} || $n =~ m{^https?://api\.github\.com/repos/}i } @w[1 .. $#w];   # the endpoint, as a path or as a full API URL
     my ($known, $phs) = (1, undef);
     my $fill = sub {   # gh fills {owner}, {repo} and {branch} (also :owner, :repo and :branch) in the endpoint and in -F values; one the guard can't fill leaves the read unknown
       my $t = shift; return $t unless $t =~ /\{(?:owner|repo|branch)\}|:(?:owner|repo|branch)\b/;
@@ -3484,7 +3613,7 @@ sub gh_cmd {
     };
     my ($epn, $epq);   # the endpoint with its host dropped and its placeholders filled; and as GitHub gets it, with an explicit GET's fields in its query string (undef when that can't be known)
     if (defined $ep) {
-      ($epn = $ep) =~ s{^https?://api\.github\.com/}{}i; $epn = $fill->($epn); $epq = $epn;
+      ($epn = url_norm($ep)) =~ s{^https?://api\.github\.com/}{}i; $epn = $fill->($epn); $epq = $epn;
       if (@fl && ($method // '') eq 'GET') {   # gh sends the fields of a GET as its query string
         my @q;
         for my $f (@fl) {
