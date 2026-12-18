@@ -24,7 +24,7 @@ sub hook {
   my $f = "$t/in.json"; open my $fh, '>', $f or die "$f: $!";
   print $fh ($o{utf8} ? JSON::PP->new->canonical->utf8 : $J)->encode(\%h); close $fh;   # utf8: non-ASCII text goes as UTF-8 bytes, as Claude Code sends it, not as \u escapes
   my %env = %{$o{env} || {}}; local @ENV{keys %env} = values %env;   # env: variables the hook inherits from the user's shell
-  my $cmd = join(' ', map { quotemeta } $PERL, $o{guard} // $guard, $mode, '--root', $o{root} // $root, '--state', $state, @{$o{args} // []}) . ' < ' . quotemeta($f) . ' 2>&1';
+  my $cmd = join(' ', map { quotemeta } $PERL, $o{guard} // $guard, $mode, '--root', $o{root} // $root, '--state', $o{state} // $state, @{$o{args} // []}) . ' < ' . quotemeta($f) . ' 2>&1';
   $cmd = '/bin/sh -c ' . quotemeta('trap "" XFSZ; ulimit -f 0; exec ' . $cmd) if $o{nofile};   # a full disk: every write that grows a file fails, and the signal that would stop the process is ignored so the write returns an error
   my $out = qx($cmd); return ($out, $? >> 8);
 }
@@ -261,12 +261,37 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   my $rtext = ''; if (open(my $rmf, '<', "$dir/README.md")) { local $/; $rtext = <$rmf> // ''; close $rmf }
   my ($rgate) = $rtext =~ /The tools it gates are (.+?) and every MCP tool/s;
   my @rtools = sort map { s/^\s+|\s+$//gr } split /,/, $rgate // '';
-  my $wiring = sub {   # what is wrong in a hooks object: [events, commands and modes], [timeouts], [onFailure], [gated tools]
-    my ($hk) = @_; $hk = {} unless ref $hk eq 'HASH'; my (@m, @to, @fl, @tl); my $n = 0;
+  # What the post hooks see (G21-1): the guard's post hook acts on a call only when its pre hook recorded the call (it leaves the call's pending file),
+  # and on every Workflow result (post_fast), so the PostToolUse and PostToolUseFailure matchers must name exactly the tools whose calls pre records,
+  # and Workflow. Which tools those are is asked of the guard: pre runs here once on each tool the PreToolUse matcher names and on an MCP tool, with an
+  # input it records for that tool, in a state folder of its own and with one session per tool (the same call twice in one session is a repeat)
+  my %g21in = (Bash => {command => 'gh pr view 1 --repo example-org/example-repo'}, WebFetch => {url => 'https://example.com/g21', prompt => 'what it says'},
+    WebSearch => {query => 'g21 hook matchers'}, Write => {file_path => "$t/g21.txt", content => 'x'}, Edit => {file_path => "$t/g21.txt", old_string => 'x', new_string => 'y'},
+    MultiEdit => {file_path => "$t/g21.txt", edits => [{old_string => 'x', new_string => 'y'}]}, NotebookEdit => {notebook_path => "$t/g21.ipynb", new_source => 'x'},
+    PowerShell => {command => 'Invoke-WebRequest -Uri https://example.org/data.json -UseBasicParsing'}, McpTaskCheck => {task => 't1'}, PushNotification => {message => 'build done'},
+    RemoteTrigger => {action => 'run', trigger_id => 'x'}, DesignSync => {file => 'a.fig'}, mcp__example__g21 => {id => 'job-1'});
+  $g21in{Monitor} = $g21in{Bash};   # the inputs the cases below record for each tool (the PowerShell web calls, MCP and tools)
+  my $g21st = "$t/g21-state"; mkdir $g21st;
+  my @g21pre = map { split /\|/ } grep { $_ ne 'mcp__.*' } map { ref $_ eq 'HASH' ? $_->{matcher} // '' : '' } @{$J->decode($tmpl)->{hooks}{PreToolUse} // []};
+  my %g21rec;
+  for my $tn (@g21pre, 'mcp__example__g21') {
+    my ($go) = hook('pre', {hook_event_name => 'PreToolUse', session_id => "g21-$tn", tool_name => $tn, tool_input => $g21in{$tn} // {note => 'g21'}, tool_use_id => "g21-$tn"}, state => $g21st);
+    $g21rec{$tn} = 1 if $go =~ /recorded as #\d/;
+  }
+  my @g21want = sort((grep { $g21rec{$_} } @g21pre), 'Workflow');
+  my %g21tev = map { $_ => 1 } qw(PreToolUse PreSkillShellCommand PostToolUse PostToolUseFailure);   # the events whose groups take a matcher
+  my $wiring = sub {   # what is wrong in a hooks object: [events, commands and modes], [timeouts], [onFailure], [gated tools], [post-tool tools], [fields]
+    my ($hk) = @_; $hk = {} unless ref $hk eq 'HASH'; my (@m, @to, @fl, @tl, @po, @fd); my $n = 0;
     for my $ev (sort keys %$hk) {
       for my $g (@{ref $hk->{$ev} eq 'ARRAY' ? $hk->{$ev} : []}) {
+        if (ref $g eq 'HASH') {
+          push @fd, "$ev group field $_" for grep { $_ ne 'hooks' && !($_ eq 'matcher' && $g21tev{$ev}) } sort keys %$g;
+          push @fd, "$ev group with no matcher" if $g21tev{$ev} && !defined $g->{matcher};
+        }
         for my $c (@{ref $g eq 'HASH' && ref $g->{hooks} eq 'ARRAY' ? $g->{hooks} : []}) {
           my $hc = ref $c eq 'HASH' ? $c : {}; $n++; my ($md) = ($hc->{command} // '') =~ /code-guard\.pl"? (\w+) /;
+          push @fd, "$ev hook field $_" for grep { !/^(?:type|command|timeout|onFailure)$/ } sort keys %$hc;
+          push @fd, "$ev hook type " . ($hc->{type} // 'none') unless ($hc->{type} // '') eq 'command';
           push @m, "$ev runs " . ($md // 'no mode') unless defined $emode{$ev} && ($md // '') eq $emode{$ev};
           push @to, "$ev timeout " . ($hc->{timeout} // 'none') unless ($hc->{timeout} // '') eq '30';
           push @fl, "$ev onFailure " . ($hc->{onFailure} // 'none') if (($hc->{onFailure} // '') eq 'block' ? 1 : 0) != (($emode{$ev} // '') eq 'pre' ? 1 : 0);
@@ -281,7 +306,13 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
     push @tl, "PreToolUse groups @pm" unless @pm == 2 && (grep { $_ eq 'mcp__.*' } @pm) == 1;
     my $sk = ref $hk->{PreSkillShellCommand} eq 'ARRAY' && ref $hk->{PreSkillShellCommand}[0] eq 'HASH' ? $hk->{PreSkillShellCommand}[0]{matcher} // '' : '';
     push @tl, "PreSkillShellCommand matcher $sk" unless $sk eq 'Bash|PowerShell';
-    return [\@m, \@to, \@fl, \@tl];
+    for my $ev (qw(PostToolUse PostToolUseFailure)) {
+      my @gm = map { ref $_ eq 'HASH' ? $_->{matcher} // '' : '' } @{ref $hk->{$ev} eq 'ARRAY' ? $hk->{$ev} : []};
+      my @pt = sort map { split /\|/ } grep { $_ ne 'mcp__.*' } @gm;
+      push @po, "$ev takes @pt" unless "@pt" eq "@g21want";
+      push @po, "$ev groups @gm" unless @gm == 2 && (grep { $_ eq 'mcp__.*' } @gm) == 1;
+    }
+    return [\@m, \@to, \@fl, \@tl, \@po, \@fd];
   };
   my $broken = sub { my ($cut) = @_; my $c = eval { $J->decode($tmpl)->{hooks} }; eval { $cut->($c) } if ref $c eq 'HASH'; return $wiring->($c) };
   my $real = $wiring->(eval { $J->decode($tmpl)->{hooks} });
@@ -295,6 +326,11 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   check('snippet: every hook command has a 30 s timeout; a copy with 60 s on one is caught', !@{$real->[1]} && @{$slow->[1]}, "@{$real->[1]} | caught: @{$slow->[1]}");
   check('snippet: the three pre-tool hooks (PreToolUse for the gated tools and for MCP tools, PreSkillShellCommand) block their call when they fail or time out (onFailure "block"), and no other hook does; copies without it on PreSkillShellCommand and with it on Stop are caught', !@{$real->[2]} && @{$nofail->[2]} && @{$stopfail->[2]}, "@{$real->[2]} | caught: @{$nofail->[2]} | @{$stopfail->[2]}");
   check('snippet: the PreToolUse matcher names exactly the tools README says it gates, a second PreToolUse group takes every MCP tool, and PreSkillShellCommand takes Bash and PowerShell; a copy with one tool dropped from the matcher is caught', !@{$real->[3]} && @{$dropped->[3]}, "@{$real->[3]} | caught: @{$dropped->[3]}");
+  my $postcut = $broken->(sub { $_[0]{PostToolUse}[0]{matcher} =~ s/^Bash\|// });
+  my $iffed = $broken->(sub { $_[0]{PreToolUse}[0]{hooks}[0]{if} = 'Bash(git *)' });
+  my $shelled = $broken->(sub { $_[0]{Stop}[0]{hooks}[0]{shell} = 'powershell' });
+  check('snippet: the PostToolUse and PostToolUseFailure matchers name exactly the tools whose calls the guard records in its pre hook (asked of the guard: pre runs once on each gated tool and on an MCP tool, with an input it records) and Workflow, every result of which the post hook reads, and a second group in each takes every MCP tool; a copy with Bash dropped from the PostToolUse matcher is caught (G21-1)', $g21rec{mcp__example__g21} && @g21want > 1 && !@{$real->[4]} && @{$postcut->[4]}, "the guard records @g21want, and MCP calls: " . ($g21rec{mcp__example__g21} ? 'yes' : 'no') . "; @{$real->[4]} | caught: @{$postcut->[4]}");
+  check('snippet: each hook group holds only its hooks and, on the tool events, its matcher, and each hook only type "command", command, timeout and onFailure; copies with an "if" filter on a pre-tool hook and a "shell" field on Stop are caught (G21-1)', !@{$real->[5]} && @{$iffed->[5]} && @{$shelled->[5]}, "@{$real->[5]} | caught: @{$iffed->[5]}; @{$shelled->[5]}");
   my $sh = sub { my ($cmd, $cwd) = @_; my $f = "$t/sh.json"; open my $fh, '>', $f or die; print $fh $J->encode({session_id => 'selftest', cwd => $cwd, hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => 'ls'}}); close $fh;
     my $out = qx(/bin/sh -c @{[quotemeta $cmd]} < @{[quotemeta $f]} 2>&1); return ($out, $? >> 8) };
   ($o, $rc) = $sh->($h->{PreToolUse}[0]{hooks}[0]{command}, "$root/sub");
