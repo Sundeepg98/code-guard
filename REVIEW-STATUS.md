@@ -36,6 +36,8 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 18 adds the git class: git and gh in any letter case or with .exe, and git-NAME read as git NAME; git started through env -C, env -S, find -exec and the like, or from inline code; a gh alias or extension read as a command whose changes can't be told beforehand; and such a command (a pull, gh pr checkout, an unknown alias) refused in any repository that could hold a protected file, whether or not it tracks one, with a refusal that says to fetch first and then merge or rebase, which are checked. Also the path helper's follow-up. Lane run 50368412265: Linux 1521 passed, 0 failed, 3 skipped; Windows 1504 passed, 0 failed, 12 skipped; the red-check failed exactly the 21 new cases.
 - Batch 18 on this branch (run 50376482429): macOS 1520 passed, 0 failed, 4 skipped; Linux 1521 passed, 0 failed, 3 skipped; Windows 1504 passed, 0 failed, 12 skipped.
 - Batch 19 adds the refusal of a claude start with hooks switched off, as a class: a settings key spelled with escapes, an exported home folder, the Claude Code variables and flag that start it without hooks (setting them, not reading them), a settings env block, USERPROFILE, BASH_ENV, NODE_OPTIONS, PowerShell and wrapper forms, an unreadable settings file and the persistence forms; plus rows for the existing refusals. Lane runs: 50376764050 on batch 18, Windows 1576 passed, 0 failed, 12 skipped, its red-check failing exactly the 41 new deny rows (its Linux job failed in actions/checkout, before the self-test ran); 50369111129 on batch 16, Linux 1563 passed, 0 failed, 3 skipped, Windows 1546 passed, 0 failed, 12 skipped.
+- Batch 19 on this branch (run 50383257269): macOS 1592 passed, 0 failed, 4 skipped; Linux 1593 passed, 0 failed, 3 skipped; Windows 1576 passed, 0 failed, 12 skipped.
+- Batch 20 adds F11's code as the owner decided (only a message that asks for the change counts as approval; only a plain go after code-guard's own stop line lets Claude stop a running workflow; the kept stop sentence is masked before it is cut), and four self-test gaps: the logs' file modes, the kept stop sentence, the error log's clean-up, and a setup call that dies now fails one check instead of ending the run. Lane run 50380290805: Linux 1527 passed, 0 failed, 3 skipped; Windows 1510 passed, 0 failed, 12 skipped; the red-check failed exactly the 11 F11 cases.
 
 ## How to check
 
@@ -59,7 +61,7 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | F6 | medium | A declined Workflow launch held the one-at-a-time slot for 180 s. Fixed for Workflow launches; its other two parts wait on the open question below. | 202494553440 |
 | F7 | medium | Rule 1's look into a partial clone could fetch missing objects from the network. | 699bec2b84e6 |
 | F8 | medium | The 7-day clean-up dated a session folder by its ledger alone, so it could delete a live session's folder mid-turn, its own included. | this commit |
-| F11 | medium | Approval and stop words match anywhere in a message, so a negated or unrelated mention counts. Fixed in the docs; its code part is a question for the owner. | fce99f2b700e |
+| F11 | medium | Approval and stop words match anywhere in a message, so a negated or unrelated mention counts. Fixed as the owner decided: only a message that asks for the change counts as approval, and only a plain go typed after code-guard's own stop line lets Claude stop a running workflow. | fce99f2b700e, 155c45cc0b58, e034341c1d5c |
 | F19 | medium | Self-test gap: stop words other than "stop", and the negation filter, are untested. | f6d3d199dd59 |
 | F20 | medium | Self-test gap: masking, the 7-day clean-up and the file modes promised in "What it stores" have no case. The modes part cannot be shown on Windows. | f50cf5a98c24 |
 | F26 | low | A void approval's refusal says the message does not mention settings when it does. | 7a220a617ed1 |
@@ -122,8 +124,9 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - The self-test workflow replaces a lane branch's run in progress on a new push; on any other branch the new run waits, so a shared run is never cancelled.
 - Git: 4 gap classes closed (3 medium, 1 low): git and gh spellings, git started through other programs, gh aliases and extensions, and commands whose changes can't be told beforehand.
 - Turning hooks off: 7 gap classes closed (2 high, 4 medium, 1 low); every way the fresh check found to start claude with hooks switched off is refused as a class, and reading the variables involved stays allowed.
+- Self-test: 4 gap classes closed (low): the logs' file modes, the kept stop sentence, the error log's clean-up, and a setup call that dies.
 
-## Pending in this round (66 of the 77 gap classes from the fresh checks, plus 4 from the macOS review)
+## Pending in this round (62 of the 77 gap classes from the fresh checks, plus 4 from the macOS review)
 
 From 2026-12-18 each merged batch is re-checked by an agent that wrote none of its code, asking whether the fix closes the whole class of its finding or only the cases listed. These are the classes still open, counted by area and severity; each is fixed with its own cases, and the agent that found it re-runs its check before the fix is merged. Exact routes stay off this branch until their fix ships.
 
@@ -135,12 +138,12 @@ From 2026-12-18 each merged batch is re-checked by an agent that wrote none of i
 | GitHub reads and network calls | 0 | 1 | 9 | B |
 | Scripts listed in external-tools | 0 | 1 | 2 | E |
 | Windows paths and the launcher | 0 | 3 | 2 | A |
-| Workflow rules | 0 | 0 | 10 | P |
+| Workflow rules | 0 | 0 | 10 | D |
 | Installer | 0 | 3 | 14 | I |
 | Session state and refusal wording | 0 | 0 | 3 | A |
-| Self-test | 0 | 0 | 5 | G |
+| Self-test | 0 | 0 | 1 | G |
 | Docs | 0 | 0 | 6 | E |
-| **Total** | **0** | **10** | **56** | |
+| **Total** | **0** | **10** | **49** | |
 
 Also pending: 7 installer follow-ups from the port (lane I), and one workflow-rule question that may come to the owner.
 
@@ -198,8 +201,8 @@ These run in parallel lanes, each item with its own test, on GitHub. P1 would ch
 
 Taken on the lead's recommendations, after the owner's Mac session reviewed them and counts were made over the owner's own messages on one machine (counts only; no message is quoted anywhere):
 
-- F11, approval words: only a message that asks for a change to settings, hooks, permissions or code-guard counts as approval; a mention, a negation or a question does not. Being changed.
-- F11, stop words: a stop word no longer lets Claude stop a running workflow; only a plain go-ahead typed after code-guard's own stop line counts. Being changed.
+- F11, approval words: only a message that asks for a change to settings, hooks, permissions or code-guard counts as approval; a mention, a negation or a question does not. Done in batch 20.
+- F11, stop words: a stop word no longer lets Claude stop a running workflow; only a plain go-ahead typed after code-guard's own stop line counts. Done in batch 20.
 - F3: an MCP tool's read of a settings file keeps needing approval, because a tool's name does not prove it only reads.
 - F6: a declined or cancelled external call will be cleared by the owner's next message (being changed); the in-flight hint for a skill's repeated shell command stays, since Claude Code sends no event when such a command ends.
 - Git: a command whose changes can't be told beforehand (a pull, gh pr checkout, an unknown alias or gh extension) stays refused in any repository under the root that could hold a protected file, whether or not it tracks one; the refusal says to fetch first, then merge or rebase, which are checked.
