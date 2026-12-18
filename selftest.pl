@@ -278,6 +278,127 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   check('installer: the same install.sh --dry-run passes after a message that names code-guard', $rc == 0 && !denied($o), $o);
   hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn'});   # leave the permission words off for the blocks after this one
 }
+# ---- Git commands that rewrite the working tree (checkout, switch, restore, reset, stash, merge, rebase, cherry-pick, revert, am, apply, clean, read-tree -u, worktree add, rm) are judged by the files they would change ----
+# The fixture repositories are made here with git alone. gt tracks a project settings file: its branch "other" changes it and its branch "same" only a README; stash@{1}
+# holds a settings change and stash@{0} a README change; an ignored settings.local.json sits in its tree. gm has its settings file changed and not committed. gn tracks
+# none, and its branch "adds" adds one. gx is outside the root, and gd is a home folder. A deny wants the message to say what git would (or could) rewrite, or that the
+# folder git works in can't be told. Skipped (skip_section) when there is no git at /usr/bin/git or on the PATH, the git the guard asks.
+{
+  local $ENV{HOME} = "$t/home";
+  my $gitbin = -x '/usr/bin/git' ? '/usr/bin/git' : (system('git --version >/dev/null 2>&1') == 0 ? 'git' : '');   # the guard's own choice: /usr/bin/git when there is one, else the git on the PATH
+  if (!$gitbin) { skip_section('git rewrites', 'no git at /usr/bin/git or on the PATH') }
+  else {
+    my ($gt, $gm, $gn, $gx, $gd) = ("$root/gt", "$root/gm", "$root/gn", "$t/outside/gx", "$t/dothome");
+    my $made = eval {
+      local @ENV{qw(GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL)} = ('/dev/null', '/dev/null', 't', "t${AT}example.org", 't', "t${AT}example.org");
+      my $g = sub { my $d = shift; open(my $ph, '-|', $gitbin, '-C', $d, @_) or die "git: $!\n"; my $out = do { local $/; <$ph> }; close $ph or die "git @_ failed\n"; return $out // '' };
+      my $w = sub { my ($d, $f, $body) = @_; system('mkdir', '-p', ($f =~ m{^(.*)/} ? "$d/$1" : $d)) == 0 or die "mkdir $d\n"; open(my $fh, '>', "$d/$f") or die "$f: $!\n"; print $fh $body; close $fh };
+      my $c = sub { my ($d, $msg) = @_; $g->($d, 'add', '-A'); $g->($d, 'commit', '-q', '-m', $msg) };
+      my $init = sub { my ($d, %f) = @_; system('mkdir', '-p', $d) == 0 or die "mkdir $d\n"; system($gitbin, 'init', '-q', $d) == 0 or die "git init $d\n"; $g->($d, 'symbolic-ref', 'HEAD', 'refs/heads/main'); $w->($d, $_, $f{$_}) for sort keys %f; $c->($d, 'first') };
+      my $put = sub { my ($f, $body) = @_; open(my $fh, '>', $f) or die "$f: $!\n"; print $fh $body; close $fh };
+      my ($on, $off) = (qq({"hooks": {}}\n), qq({"disableAllHooks": true}\n));
+      $init->($gt, '.claude/settings.json' => $on, 'README' => "one\n", '.gitignore' => ".claude/settings.local.json\n", 'src/a.txt' => "a\n");
+      $g->($gt, 'checkout', '-q', '-b', 'same'); $w->($gt, 'README', "two\n"); $c->($gt, 'readme');
+      $g->($gt, 'checkout', '-q', '-b', 'other', 'main'); $w->($gt, '.claude/settings.json', $off); $c->($gt, 'settings');
+      $g->($gt, 'checkout', '-q', 'main');
+      $put->("$t/gw-settings.patch", $g->($gt, 'diff', 'main', 'other')); $put->("$t/gw-readme.patch", $g->($gt, 'diff', 'main', 'same'));
+      $put->("$t/gw-settings.mbox", $g->($gt, 'format-patch', '--stdout', 'main..other')); $put->("$t/gw-readme.mbox", $g->($gt, 'format-patch', '--stdout', 'main..same'));
+      $w->($gt, '.claude/settings.json', $off); $g->($gt, 'stash', '-q');   # stash@{1} once the next one is made: a settings change
+      $w->($gt, 'README', "three\n"); $g->($gt, 'stash', '-q');            # stash@{0}: a README change
+      $w->($gt, '.claude/settings.local.json', "{}\n");                     # ignored
+      $init->($gm, '.claude/settings.json' => $on, 'README' => "one\n");
+      $g->($gm, 'checkout', '-q', '-b', 'same'); $w->($gm, 'README', "two\n"); $c->($gm, 'readme'); $g->($gm, 'checkout', '-q', 'main');
+      $w->($gm, '.claude/settings.json', $off);                             # changed, not committed
+      $init->($gn, 'README' => "one\n");
+      $g->($gn, 'checkout', '-q', '-b', 'adds'); $w->($gn, '.claude/settings.json', $off); $c->($gn, 'adds settings'); $g->($gn, 'checkout', '-q', 'main');
+      for my $d ($gx, $gd) { $init->($d, '.claude/settings.json' => $on, 'notes.txt' => "x\n"); $g->($d, 'checkout', '-q', '-b', 'other'); $w->($d, '.claude/settings.json', $off); $c->($d, 'settings'); $g->($d, 'checkout', '-q', 'main') }
+      1;
+    };
+    check('git rewrites: the fixture repositories are made', $made ? 1 : 0, $@);
+    if ($made) {
+      hook('prompt', {hook_event_name => 'UserPromptSubmit', prompt => 'self-test turn'});   # the permission words are off
+      my $k = 0; my $says = qr/which (?:folder )?(?:git|gh) /;
+      for my $r (
+        [deny => $gt, 'git checkout other', 'a checkout of a branch whose settings file differs'],
+        [deny => $gt, 'git switch other', 'a switch to that branch'],
+        [deny => $gt, 'git checkout -b feat2 other', 'a new branch started at that branch'],
+        [deny => $gt, 'git checkout --detach other', 'a detached checkout of that branch'],
+        [deny => $gt, 'git merge other', 'a merge of that branch'],
+        [deny => $gt, 'git rebase other', 'a rebase onto that branch'],
+        [deny => $gt, 'git reset --hard other', 'reset --hard to that branch'],
+        [deny => $gt, 'git reset --har other', 'reset with the option cut short (--har), as git takes it'],
+        [deny => $gt, 'git cherry-pick other', 'a cherry-pick of the commit that changes the settings file'],
+        [deny => $gt, 'git revert other', 'a revert of that commit'],
+        [deny => $gt, 'git stash apply stash@{1}', 'applying the stash that holds a settings change'],
+        [deny => $gt, "git apply $t/gw-settings.patch", 'applying a patch that changes the settings file'],
+        [deny => $gt, "git apply < $t/gw-settings.patch", 'the same patch on standard input from a file'],
+        [deny => $gt, "git am $t/gw-settings.mbox", 'am of a mailbox that changes the settings file'],
+        [deny => $gt, 'git clean -fdx', 'clean -x, which removes the ignored settings.local.json'],
+        [deny => $gt, 'git read-tree -u -m HEAD other', 'read-tree -u to that branch'],
+        [deny => $gt, 'git worktree add ../gt-wt other', 'worktree add of that branch under the root'],
+        [deny => $gt, 'git pull', 'pull, whose changes are not read beforehand, in a repository that tracks a settings file'],
+        [deny => $gt, 'git rm -r -q .', 'rm of the whole tree'],
+        [deny => $gt, 'git checkout other -- .', 'a checkout of every path from that branch'],
+        [deny => $gt, 'git switch --orphan fresh', 'switch --orphan, which empties the tree'],
+        [deny => $gt, 'git fetch -q && git merge same', 'a merge after a fetch on the same line (the fetch can move what it merges)'],
+        [deny => $gt, "printf '' > .git/gw-mark && git checkout same", 'a checkout after a write into the .git folder on the same line'],
+        [deny => $root, "git -C $gt checkout other", 'git -C into the repository'],
+        [deny => $gt, 'git -c alias.co=checkout co other', 'an alias for checkout given with -c'],
+        [deny => $root, "GIT_DIR=$gt/.git GIT_WORK_TREE=$gt git checkout other", 'GIT_DIR and GIT_WORK_TREE naming the repository'],
+        [deny => $gt, 'cd "$(git rev-parse --show-toplevel)" && git checkout same', 'a checkout in a folder the line cannot resolve'],
+        [deny => $gt, 'echo other | xargs git checkout', 'a checkout whose branch comes from xargs'],
+        [deny => $gt, 'git checkout "$GW_BRANCH"', 'a checkout of a branch the line cannot resolve'],
+        [deny => $gt, 'git -c core.hooksPath=/dev/null checkout same', 'a checkout with a -c setting the guard does not follow'],
+        [deny => $gt, 'gh pr checkout 7', 'gh pr checkout, whose branch is not read beforehand'],
+        [deny => $gm, 'git restore .', 'restore of a changed settings file'],
+        [deny => $gm, 'git checkout -- .', 'checkout -- . of a changed settings file'],
+        [deny => $gm, 'git stash', 'stash of a changed settings file'],
+        [deny => $gm, 'git reset --hard', 'reset --hard over a changed settings file'],
+        [deny => $gm, 'git checkout -f same', 'a forced checkout over a changed settings file'],
+        [deny => $gn, 'git checkout adds', 'a checkout of a branch that adds a settings file'],
+        [deny => $gn, 'git merge adds', 'a merge of that branch'],
+        [deny => $root, "git -C $gd checkout other", 'a checkout in a repository at the home folder', $gd],
+        [allow => $gt, 'git checkout same', 'a checkout of a branch that changes only a README'],
+        [allow => $gt, 'git switch same', 'a switch to that branch'],
+        [allow => $gt, 'git checkout -b feature', 'a new branch at HEAD'],
+        [allow => $gt, 'git checkout --orphan fresh', 'checkout --orphan, which keeps the tree'],
+        [allow => $gt, 'git merge same', 'a merge of that branch'],
+        [allow => $gt, 'git rebase same', 'a rebase onto that branch'],
+        [allow => $gt, 'git reset --hard same', 'reset --hard to that branch'],
+        [allow => $gt, 'git cherry-pick same', 'a cherry-pick of its commit'],
+        [allow => $gt, 'git stash apply stash@{0}', 'applying the stash that changes only a README'],
+        [allow => $gt, "git apply $t/gw-readme.patch", 'applying a patch to a README'],
+        [allow => $gt, "git am $t/gw-readme.mbox", 'am of a mailbox that changes a README'],
+        [allow => $gt, "git apply --check $t/gw-settings.patch", 'apply --check only reports'],
+        [allow => $gt, "git apply --cached $t/gw-settings.patch", 'apply --cached changes only the index'],
+        [allow => $gt, 'git clean -fd', 'clean without -x leaves the ignored settings.local.json'],
+        [allow => $gt, 'git clean -n -x', 'clean -n only reports'],
+        [allow => $gt, 'git read-tree other', 'read-tree without -u changes only the index'],
+        [allow => $gt, 'git worktree add ../gt-wt same', 'worktree add of the README branch'],
+        [allow => $gt, 'git rm -r -q --cached .', 'rm --cached keeps the files'],
+        [allow => $gt, 'git checkout same -- .', 'a checkout of every path from the README branch'],
+        [allow => $gt, 'git status && git checkout same', 'a checkout after git status on the same line'],
+        [allow => $gt, 'git checkout nosuchbranch', 'a checkout of a name git does not know (it stops)'],
+        [allow => $gt, 'git status', 'git status'],
+        [allow => $gt, 'git log --oneline -3', 'git log'],
+        [allow => $gt, 'git diff main other', 'git diff'],
+        [allow => $gt, 'git show --stat other', 'git show'],
+        [allow => $gt, 'git branch -a', 'git branch -a'],
+        [allow => $gt, 'git stash list', 'git stash list'],
+        [allow => $root, "git -C $gx checkout other", 'a checkout in a repository outside the root'],
+        [allow => $gm, 'git restore --staged .', 'restore --staged leaves the changed file'],
+        [allow => $gm, 'git checkout same', 'a checkout that carries the changed file along'],
+        [allow => $gn, 'git worktree add ../gn-wt main', 'worktree add of a branch that has no settings file'],
+      ) {
+        my ($want, $cwd, $cmd, $what, $home) = @$r;
+        local $ENV{HOME} = $home // $ENV{HOME};
+        ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $cmd}, tool_use_id => 'gw-' . ++$k, cwd => $cwd});
+        check("git rewrites: $what is " . ($want eq 'deny' ? 'denied' : 'allowed'), $rc == 0 && ($want eq 'deny' ? (denied($o) && $o =~ $says) : !denied($o)), $o);
+      }
+    }
+    system('rm', '-rf', $gt, $gm, $gn, "$t/outside", $gd);   # the root is shared with the blocks after this one
+  }
+}
 # ---- The second break round: every attack and false-positive case that was found, with the decision the guard gives now ----
 # The rows are after __DATA__, one JSON object each: n = corpus, id and status, w = wanted decision, t = tool, i = tool input, c = working folder.
 # @HOME@ and @ROOT@ stand for the folders made here, so nothing real is read or written. A "residual" row records a case the guard still gets

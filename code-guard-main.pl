@@ -1332,6 +1332,7 @@ our $CFG_NOFINAL = 0;   # 1 while the words of rm or unlink are resolved: a symb
 our %CFG_INH;   # what a line passes down to the shell text it runs: taint (environment that changes readers) and shadow (names defined as functions or aliases)
 our %CFG_LINKS;   # symbolic links the line makes (folded path => target), followed when later words are resolved
 our %CFG_FLAG;   # for the command being judged: capped (why a limit was hit), nsub (command substitutions followed), nr (first program that is not a known reader)
+our ($CFG_GITEND, $CFG_GDIRTY) = (undef, 0);   # the git check of a command line: when its time for git's answers ends, and 1 once a command on the line may have moved refs, the index or the stash
 sub cfg_cap { $CFG_FLAG{capped} //= $_[0]; $CFG_FLAG{hidden} //= $_[0] if $_[1]; return }   # a limit was hit; the second argument says commands were left unread (not only some values of a word)
 my @PWU;
 sub cfg_pwu { @PWU = (getpwuid($<))[0, 7] unless @PWU; return @PWU }   # login name and home folder of the user the hook runs as
@@ -1832,7 +1833,7 @@ sub cfg_hookfree {   # how a claude command would start without these hooks, or 
 }
 my %CFG_KEYWORD = map { $_ => 1 } qw(if then else elif fi while until do done in esac { } ! time coproc ]]);
 sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of the installer, or Claude Code start without these hooks
-  my ($cmd, $cwd, $depth) = @_; $depth //= 0; return () if $depth > 4 || !defined $cmd || !length $cmd;
+  my ($cmd, $cwd, $depth, $unk0) = @_; $depth //= 0; return () if $depth > 4 || !defined $cmd || !length $cmd;
   my $cmds = cfg_lex($cmd); my (@hits, %vars, %seen);
   for my $c (@$cmds) {   # values the command assigns anywhere, for $NAME in later words
     my @w = @{$c->{w}}; shift @w while @w && ($w[0] =~ /^(?:export|local|declare|readonly|typeset)$/ || $CFG_KEYWORD{$w[0]}); shift @w while @w && $w[0] =~ /^-/;
@@ -1841,6 +1842,7 @@ sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of 
   }
   my ($cw, %scw, @dstk) = ($cwd);   # follows cd, pushd and popd; a ( ) group or a substitution has a folder of its own
   my $cur = $cwd;   # the folder the command being looked at runs in
+  my ($cwunk, %sunk, $curunk) = ($unk0 ? 1 : 0);   # 1 while that folder can't be told (a cd to a value the line can't resolve): git is not asked about a guessed folder
   my $chk = sub {
     my ($p, $inside) = @_; return unless defined $p && length $p && $p !~ /^-/;
     for my $q (cfg_subst($p, \%vars, $cur)) {
@@ -1851,22 +1853,24 @@ sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of 
   };
   my $cfgdir = $cmd =~ /\bCLAUDE_CONFIG_DIR=/ ? 1 : 0;
   for my $c (@$cmds) {
-    { my $sk = ($c->{outer} ? "$c->{outer}" : '') . '|' . ($c->{grp} // 0); $cur = $sk ne '|0' ? ($scw{$sk} //= $cw) : $cw; }
+    { my $sk = ($c->{outer} ? "$c->{outer}" : '') . '|' . ($c->{grp} // 0); $cur = $sk ne '|0' ? ($scw{$sk} //= $cw) : $cw; $curunk = $sk ne '|0' ? ($sunk{$sk} //= $cwunk) : $cwunk; }
     $chk->($_) for @{$c->{r}};
-    my @w = @{$c->{w}}; my %env;
+    $CFG_GDIRTY = 1 if grep { defined && m{(?:^|/)\.git(?:/|\z)}i } @{$c->{r}};   # a write into a .git folder can move refs or the index
+    my @w = @{$c->{w}}; my (%env, $xa);
     for (1 .. 4) {   # keywords, NAME=value prefixes and wrapper programs (and xargs) in front of the command
-      my ($w2, $en2, $ev2) = cfg_unwrap(@w); @w = @$w2; $env{$en2->[$_]} = $ev2->[$_] for 0 .. $#$en2;
+      my ($w2, $en2, $ev2, $wr2) = cfg_unwrap(@w); @w = @$w2; $env{$en2->[$_]} = $ev2->[$_] for 0 .. $#$en2; $xa = 1 if ($wr2 // '') =~ /(?:^|\s)xargs(?:\s|\z)/;   # cfg_unwrap peels xargs off itself
       last unless @w && basename1($w[0]) eq 'xargs';
-      shift @w; while (@w && $w[0] =~ /^-/) { my $o = shift @w; shift @w if $o =~ /^-[IEdLnPsaJ]$/ && @w }
+      shift @w; $xa = 1; while (@w && $w[0] =~ /^-/) { my $o = shift @w; shift @w if $o =~ /^-[IEdLnPsaJ]$/ && @w }
     }
     next unless @w;
     if ($w[0] =~ /^\$/) { my @sv = cfg_subst($w[0], \%vars, $cur); my ($bad) = grep { my $bb = basename1($_); $CFG_DESTRUCT{$bb} || $CFG_COPY{$bb} || $bb =~ /^(?:tee|sponge|dd|curl|wget|sed|gsed|bash|sh|zsh|eval|claude)$/ } @sv; $w[0] = defined $bad ? $bad : $sv[0] }
     my $b = basename1($w[0]); my @a = @w[1 .. $#w];
-    if ($b eq 'cd' || $b eq 'pushd' || $b eq 'popd') { my $r = cfg_cd($b, \@a, $cur, \%vars, \@dstk); if (defined $r) { $vars{OLDPWD} = [$cur]; $vars{PWD} = [$r]; my $sk = ($c->{outer} ? "$c->{outer}" : '') . '|' . ($c->{grp} // 0); if ($sk ne '|0') { $scw{$sk} = $r } else { $cw = $r } } next }
+    cfg_git_mark($b, \@a) unless $b =~ /^(?:git|git\.exe|gh)\z/;
+    if ($b eq 'cd' || $b eq 'pushd' || $b eq 'popd') { my $u0 = $CFG_UNKCWD; $CFG_UNKCWD = 0; my $r = cfg_cd($b, \@a, $cur, \%vars, \@dstk); my $gu = (!defined $r || $CFG_UNKCWD || cfg_cd_vague(\@a, $cur, \%vars)) ? 1 : 0; $CFG_UNKCWD ||= $u0; my $sk = ($c->{outer} ? "$c->{outer}" : '') . '|' . ($c->{grp} // 0); if ($sk ne '|0') { $sunk{$sk} = $gu } else { $cwunk = $gu } if (defined $r) { $vars{OLDPWD} = [$cur]; $vars{PWD} = [$r]; if ($sk ne '|0') { $scw{$sk} = $r } else { $cw = $r } } next }   # $gu: the folder after it is a guess, which git is not asked about
     if ($b =~ /^(?:bash|sh|zsh|dash|ksh)$/) {
       my $inline = 0;
-      for my $k (0 .. $#a) { if ($a[$k] =~ /^-[a-zA-Z]*c[a-zA-Z]*$/ && defined $a[$k + 1]) { push @hits, cfg_hits($a[$k + 1], $cur, $depth + 1); $inline = 1; last } }
-      push @hits, cfg_hits($c->{here}, $cur, $depth + 1) if length $c->{here};
+      for my $k (0 .. $#a) { if ($a[$k] =~ /^-[a-zA-Z]*c[a-zA-Z]*$/ && defined $a[$k + 1]) { push @hits, cfg_hits($a[$k + 1], $cur, $depth + 1, $curunk); $inline = 1; last } }
+      push @hits, cfg_hits($c->{here}, $cur, $depth + 1, $curunk) if length $c->{here};
       if (!$inline) {
         my ($si) = grep { $a[$_] !~ /^-/ } 0 .. $#a; push @hits, cfg_installer($a[$si], $cur, [@a[$si + 1 .. $#a]]) if defined $si;
         if (!defined $si || grep { $_ eq '-s' } @a) { for my $x (map { (@{$_->{w}}, @{$_->{in} || []}) } @$cmds) { push @hits, cfg_installer($x, $cur, \@a) } }   # the installer fed to the shell through its standard input
@@ -1874,7 +1878,7 @@ sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of 
       next;
     }
     if (($b eq 'source' || $b eq '.') && @a) { push @hits, cfg_installer($a[0], $cur, [@a[1 .. $#a]]); next }
-    if ($b eq 'eval') { push @hits, cfg_hits(join(' ', @a), $cur, $depth + 1); next }
+    if ($b eq 'eval') { push @hits, cfg_hits(join(' ', @a), $cur, $depth + 1, $curunk); next }
     if ($b eq 'claude' || $b eq 'claude-code' || $w[0] =~ m{/claude/versions/[^/]+$} || ($b =~ /^(?:npx|bunx|pnpx)$/ && grep { /claude-code/ } @a)) {
       { my @op = grep { !/^-/ } @a; if (@op >= 2 && (($op[0] =~ /^plugins?$/ && $op[1] =~ /^(?:enable|disable|install|uninstall|remove|update|marketplace)$/) || ($op[0] eq 'config' && $op[1] =~ /^(?:set|add|remove|delete)$/))) { push @hits, ['Claude Code settings (this command edits them)', "claude $op[0] $op[1]", 'change'] } }
       my $hf = cfg_hookfree(\@a, \%env, $cfgdir, $cmd, $cur); push @hits, ['a Claude Code session without these hooks', "claude $hf", 'start'] if $hf; next;
@@ -1882,6 +1886,7 @@ sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of 
     if ($b ne 'claude' && $b !~ /^(?:echo|printf|grep|egrep|fgrep|rg|cat|git|gh|sed|awk|head|tail|less|more|jq|wc|ls|find|which|man|type|test|tr|cut|sort|uniq|diff|tee|sponge)$/) { my $hft = cfg_hookfree_text(join(' ', @a, cfg_code_args($b, \@a))); push @hits, ['a Claude Code session without these hooks', "claude $hft", 'start'] if $hft }   # claude started by another program, in a terminal multiplexer or from inline code
     if (($b eq 'launchctl' && grep { $_ eq 'CLAUDE_CONFIG_DIR' } @a) || (@{$c->{r}} && grep { /CLAUDE_CONFIG_DIR\s*=/ } @w)) { push @hits, ['a Claude Code session without these hooks', 'CLAUDE_CONFIG_DIR set for later sessions', 'start'] }
     push @hits, cfg_installer($w[0], $cur, \@a);
+    if ($b =~ /^(?:git|git\.exe|gh)\z/) { push @hits, cfg_git_tree(\@a, $cur, $curunk, \%env, \%vars, $depth, $c, $b eq 'gh', $xa) unless @hits; next }   # git that rewrites the working tree: the protected files it would change
     if ($b eq 'tee' || $b eq 'sponge') { $chk->($_) for grep { !/^-/ } @a; next }
     if ($CFG_DESTRUCT{$b}) { local $CFG_NOFINAL = ($b eq 'rm' || $b eq 'unlink') ? 1 : 0; my $end = 0; for (@a) { if (!$end && $_ eq '--') { $end = 1; next } $chk->(/^-/ ? "./$_" : $_, 1) if $end || !/^-/ } next }   # after --, a name that starts with a dash is a name (the folders in ~/.claude/projects do)
     if ($CFG_COPY{$b}) {
@@ -1933,6 +1938,406 @@ sub cfg_git_ok {   # git with a read-only subcommand and no option that runs a p
   return 0 unless $CFG_GIT_RO{$sub};
   return 0 if grep { /^(?:--output(?:=|$)|--ext-diff$|--textconv$|-O|--open-files-in-pager|--paginate$|--exec-path|--config-env)/ } @a;
   return 1;
+}
+# ---------- git commands that rewrite the working tree ----------
+# checkout, switch, restore, reset --hard, stash, merge, rebase, cherry-pick, revert, am, apply, clean, read-tree -u, worktree add and rm can replace,
+# delete or create a settings file in a repository without naming it. Before such a command runs, code-guard asks git which files it would change: what
+# differs between HEAD and the commit a checkout, merge or reset goes to; what a stash, patch, cherry-pick or revert carries; what a clean or an rm
+# removes. Each protected file among them is judged as a write to it. A command whose effect can't be read beforehand (pull, bisect, submodule,
+# sparse-checkout, rebase -i, gh pr checkout, an alias or git-<name> program it does not know, a value the line can't resolve, a rewrite after another
+# git command on the line that moves refs or the index) counts as changing every protected file the repository tracks. Its own git asks with no optional
+# locks, no network and no fsmonitor, at most 3 s a question and 8 s a command line; when git can't answer, a repository that could hold a protected file
+# is judged as changed. A replay asks nothing: today's repositories are not the ones the replayed commands met.
+my %CFG_GIT_PURE = map { $_ => 1 } qw(status log show diff rev-parse rev-list ls-files ls-tree cat-file show-ref for-each-ref describe shortlog blame
+  annotate grep check-ignore check-attr check-mailmap check-ref-format merge-base name-rev diff-tree diff-files diff-index count-objects whatchanged help
+  version var cherry range-diff show-branch verify-commit verify-tag verify-pack fsck ls-remote format-patch archive bugreport get-tar-commit-id column
+  difftool);   # move no ref, no index entry and no file
+my %CFG_GIT_KEEP = map { $_ => 1 } (keys %CFG_GIT_PURE, qw(add stage commit fetch push remote branch tag config notes reflog replace update-ref
+  symbolic-ref update-index write-tree commit-tree mktree mktag hash-object init clone mv send-email request-pull credential daemon rerere bundle
+  unpack-objects fast-export fast-import index-pack pack-objects merge-file merge-tree mailinfo mailsplit interpret-trailers patch-id stripspace
+  upload-pack receive-pack upload-archive shell show-index gc repack prune prune-packed pack-refs maintenance commit-graph multi-pack-index));   # rewrite no file of the working tree (add and mv change the index, commit moves HEAD: they still mark the line)
+my %CFG_GIT_ALL = map { $_ => 1 } qw(pull bisect sparse-checkout submodule filter-branch mergetool checkout-index citool gui instaweb);   # rewrite it in ways not read beforehand
+my %CFG_GIT_OPTS = (   # per subcommand: the short options that take a value, the long options that do, the long flags
+  checkout => ['bB', [qw(orphan conflict pathspec-from-file)], [qw(force merge patch detach ours theirs quiet progress overlay guess track ignore-skip-worktree-bits ignore-other-worktrees overwrite-ignore recurse-submodules pathspec-file-nul)]],
+  switch => ['cC', [qw(create force-create orphan conflict)], [qw(detach force discard-changes merge guess track quiet progress recurse-submodules ignore-other-worktrees)]],
+  restore => ['s', [qw(source conflict pathspec-from-file)], [qw(staged worktree ours theirs merge patch overlay ignore-unmerged ignore-skip-worktree-bits quiet progress recurse-submodules pathspec-file-nul)]],
+  reset => ['', [qw(pathspec-from-file)], [qw(hard soft mixed merge keep quiet intent-to-add patch recurse-submodules refresh pathspec-file-nul)]],
+  stash => ['m', [qw(message pathspec-from-file)], [qw(include-untracked all keep-index staged patch quiet index pathspec-file-nul)]],
+  merge => ['mFsX', [qw(message file strategy strategy-option into-name cleanup)], [qw(abort continue quit commit squash ff ff-only edit stat verify autostash allow-unrelated-histories rerere-autoupdate signoff quiet verbose progress log)]],
+  rebase => ['xsXC', [qw(onto exec strategy strategy-option empty whitespace)], [qw(abort continue skip quit edit-todo show-current-patch root interactive autosquash autostash keep-base merge apply fork-point force-rebase quiet verbose stat update-refs reapply-cherry-picks ignore-whitespace ignore-date committer-date-is-author-date rerere-autoupdate signoff rebase-merges)]],
+  'cherry-pick' => ['mX', [qw(mainline strategy strategy-option cleanup)], [qw(abort continue skip quit commit edit ff allow-empty allow-empty-message keep-redundant-commits signoff rerere-autoupdate)]],
+  am => ['pC', [qw(directory exclude include whitespace resolvemsg patch-format quoted-cr empty)], [qw(abort continue skip quit resolved show-current-patch threeway keep signoff quiet reject)]],
+  apply => ['pC', [qw(directory exclude include whitespace build-fake-ancestor)], [qw(check stat numstat summary apply cached index intent-to-add threeway reverse reject unidiff-zero allow-empty inaccurate-eof recount verbose quiet unsafe-paths add ignore-space-change ignore-whitespace)]],
+  clean => ['e', [qw(exclude)], [qw(force interactive dry-run quiet)]],
+  'read-tree' => ['', [qw(prefix exclude-per-directory index-output)], [qw(reset dry-run trivial aggressive empty sparse-checkout recurse-submodules quiet)]],
+  worktree => ['bB', [qw(reason)], [qw(force detach checkout lock orphan guess-remote track quiet relative-paths)]],
+  rm => ['', [qw(pathspec-from-file)], [qw(cached force dry-run ignore-unmatch sparse quiet pathspec-file-nul)]],
+);
+$CFG_GIT_OPTS{revert} = $CFG_GIT_OPTS{'cherry-pick'};
+my %CFG_GIT_LOOK = map { $_ => 1 } qw(cat tac head tail less more grep egrep fgrep rg jq wc shasum sha1sum sha256sum sha512sum md5 md5sum cksum stat ls file diff cmp
+  test [ [[ readlink realpath basename dirname du nl od hexdump strings xxd tree echo printf pwd true false cd pushd popd);   # programs that only read what they name
+sub cfg_git_mark {   # a program other than git that names a path in a .git folder, and is not one that only reads, can move refs or the index: a tree rewrite after it on the line is not read beforehand
+  my ($b, $a) = @_; return if $CFG_GIT_LOOK{$b};
+  $CFG_GDIRTY = 1 if grep { m{(?:^|/)\.git(?:/|\z)}i } @$a;
+}
+sub cfg_cd_vague {   # 1 when a cd, pushd or popd word holds a span the line can't resolve (a variable, a substitution, a glob): cfg_cd then gives a protected folder the span could denote, the right guess for a writer's words but not a folder git can be asked about
+  my ($a, $cw, $vars) = @_; my @args = @{$a || []}; shift @args while @args && $args[0] =~ /^-[LPe@]+$/;
+  for my $d (@args) { for my $v (cfg_subst(cfg_cwdsyn($d, $cw, $vars), $vars, $cw)) { return 1 if cfg_expand($v) =~ /[\$\x60*?\[{(]/ } }
+  return 0;
+}
+sub cfg_git_split {   # (subcommand, [its words], {C => [-C folders], c => [-c settings], ps => [pathspec options], git-dir, work-tree, odd => an option it does not follow}) of the words after git; no subcommand for an option that only prints
+  my @a = @{$_[0]}; my %g = (C => [], c => [], ps => []);
+  while (@a) {
+    my $x = $a[0];
+    if ($x eq '-C' || $x eq '-c') { shift @a; push @{$g{$x eq '-C' ? 'C' : 'c'}}, shift(@a) // ''; next }
+    if ($x =~ /^--(git-dir|work-tree)=(.*)\z/s) { shift @a; $g{$1} = $2; next }
+    if ($x =~ /^--(git-dir|work-tree)\z/) { shift @a; $g{$1} = shift(@a) // ''; next }
+    if ($x =~ /^--(?:literal|glob|noglob|icase)-pathspecs\z/) { push @{$g{ps}}, shift @a; next }
+    if ($x =~ /^(?:-p|--paginate|-P|--no-pager|--no-replace-objects|--no-optional-locks|--no-lazy-fetch|--no-advice)\z/) { shift @a; next }
+    return (undef, [], \%g) if $x =~ /^(?:--version|--help|-h|-v|--html-path|--man-path|--info-path|--exec-path)\z/;
+    last if $x !~ /^-/;
+    shift @a; $g{odd} = 1; shift @a if $x =~ /^--(?:namespace|config-env|attr-source|super-prefix)\z/;   # --bare, --namespace, --exec-path=, --config-env and the like
+  }
+  my $sub = shift @a; return ($sub, \@a, \%g);
+}
+sub cfg_git_pure {   # a git subcommand that moves no ref and no index entry, so a tree rewrite after it on the line still meets what git is asked about now
+  my ($sub, $a) = @_; return 1 if $CFG_GIT_PURE{$sub};
+  my @p = grep { !/^-/ } @$a; my $o = join(' ', grep { /^-/ } @$a);
+  return 1 if $sub eq 'branch' && $o !~ /(?:^|\s)(?:-[a-zA-Z]*[dDmMcCfu]|--(?:delete|move|copy|force|set-upstream|unset-upstream|edit-description|track|no-track|create-reflog|recurse-submodules))/ && (!@p || $o =~ /(?:^|\s)(?:-[a-zA-Z]*[lar]|--(?:list|all|remotes|contains|no-contains|merged|no-merged|points-at))/);
+  return 1 if $sub eq 'tag' && $o !~ /(?:^|\s)(?:-[a-zA-Z]*[dfasmFu]|--(?:delete|force|annotate|sign|message|file|local-user|create-reflog|edit|cleanup|trailer))/ && (!@p || $o =~ /(?:^|\s)(?:-[a-zA-Z]*l|--(?:list|contains|no-contains|merged|no-merged|points-at))/);
+  return 1 if $sub eq 'stash' && @p && $p[0] =~ /^(?:list|show)\z/;
+  return 1 if $sub eq 'remote' && (!@p || $p[0] =~ /^(?:show|get-url)\z/);
+  return 1 if $sub eq 'config' && ($o =~ /(?:^|\s)(?:--(?:get|get-all|get-regexp|get-urlmatch|list|get-color|get-colorbool)|-l)(?:\s|=|\z)/ || (@p && $p[0] =~ /^(?:get|list)\z/) || (@p == 1 && $o !~ /--(?:unset|add|replace-all|rename-section|remove-section|edit)|(?:^|\s)-e(?:\s|\z)/));
+  return 1 if ($sub eq 'worktree' || $sub eq 'sparse-checkout') && @p && $p[0] eq 'list';
+  return 1 if ($sub eq 'notes' || $sub eq 'reflog' || $sub eq 'submodule') && (!@p || $p[0] =~ /^(?:list|show|get-ref|exists|status|summary)\z/);
+  return 1 if $sub eq 'symbolic-ref' && @p == 1 && $o !~ /(?:^|\s)(?:-d|--delete)(?:\s|\z)/;
+  return 0;
+}
+sub cfg_git_opts {   # ({name => [values]}, [words], [paths after --]) of a subcommand's arguments; $sv: the short options that take a value; $lv, $lf: the long options that do and the long flags. A long option cut short, as git allows, counts as each known one it begins
+  my ($a, $sv, $lv, $lf) = @_; my (%o, @p, @ps, $dd); my %lv = map { $_ => 1 } @$lv; my @known = (@$lv, @$lf);
+  for (my $k = 0; $k < @$a; $k++) {
+    my $x = $a->[$k];
+    if ($dd) { push @ps, $x; next }
+    if ($x eq '--') { $dd = 1; next }
+    if ($x =~ /^--([^=]+)(?:=(.*))?\z/s) {
+      my ($n, $v, $neg) = ($1, $2, 0);
+      my @m = grep { $_ eq $n } @known;
+      if (!@m && $n =~ /^no-(.+)\z/s) { my $pn = $1; @m = grep { index($_, $pn) == 0 } @known; $neg = 1 if @m }
+      @m = grep { index($_, $n) == 0 } @known unless @m;
+      @m = ($n) unless @m;
+      if ($neg) { for my $m (@m) { delete $o{$m}; push @{$o{"no-$m"}}, 1 } next }
+      $v = $a->[++$k] // '' if !defined $v && grep { $lv{$_} } @m;
+      push @{$o{$_}}, $v // 1 for @m;
+      next;
+    }
+    if ($x =~ /^-(.+)\z/s) { my @ch = split //, $1; while (@ch) { my $ch = shift @ch; if (index($sv, $ch) >= 0) { push @{$o{$ch}}, (@ch ? join('', @ch) : ($a->[++$k] // '')); last } push @{$o{$ch}}, 1 } next }
+    push @p, $x;
+  }
+  return (\%o, \@p, \@ps);
+}
+sub cfg_git_plan {   # what a git subcommand rewrites, from its words alone: undef for no file of the working tree, 'all' when that can't be told beforehand, 'alias' for a name that is no builtin, else a list of questions for git
+  my ($sub, $a) = @_;
+  return 'all' if $CFG_GIT_ALL{$sub};
+  return undef if $CFG_GIT_KEEP{$sub};
+  my $spec = $CFG_GIT_OPTS{$sub} or return 'alias';
+  my ($o, $pp, $ps) = cfg_git_opts($a, @$spec);
+  my @p = $sub =~ /^(?:checkout|switch|merge|rebase|cherry-pick|revert|worktree)\z/ ? (map { $_ eq '-' ? '@{-1}' : $_ } @$pp) : @$pp;   # - is the branch before
+  my $on = sub { for (@_) { return 1 if $o->{$_} } return 0 };
+  my $last = sub { for (@_) { return $o->{$_}[-1] if $o->{$_} } return undef };
+  return 'all' if $on->(qw(pathspec-from-file recurse-submodules));
+  if ($sub eq 'checkout' || $sub eq 'switch') {
+    my $sw = $sub eq 'switch'; my $force = $on->(qw(force f discard-changes merge m));
+    return 'all' if $on->(qw(patch p));
+    my $to = sub { return $force ? [['index', $_[0], []]] : [['tree', 'HEAD', $_[0]]] };
+    if ($sw ? $on->(qw(c C create force-create)) : $on->(qw(b B))) { return @p > 1 ? 'all' : @p ? $to->($p[0]) : $force ? $to->('HEAD') : undef }
+    if ($on->('orphan')) { return [['tracked', []]] if $sw; return @p > 1 ? 'all' : @p ? $to->($p[0]) : undef }
+    if (@$ps) { return 'all' if $sw || @p > 1; return @p ? [['index', $p[0], $ps]] : [['files', $ps]] }
+    if ($on->(qw(detach d))) { return @p > 1 ? 'all' : $to->(@p ? $p[0] : 'HEAD') }
+    return $force ? $to->('HEAD') : undef unless @p;
+    return [['co1', $p[0], $force, $sw]] if @p == 1;
+    return $sw ? 'all' : [['co2', [@p]]];
+  }
+  if ($sub eq 'restore') {
+    return 'all' if $on->(qw(patch p));
+    my ($st, $wt) = ($on->(qw(staged S)), $on->(qw(worktree W)));
+    return undef if $st && !$wt;
+    my @u = (@p, @$ps); return undef unless @u;
+    my $src = $last->(qw(source s));
+    return defined $src ? [['index', $src, \@u]] : $st ? [['index', 'HEAD', \@u]] : [['files', \@u]];
+  }
+  if ($sub eq 'reset') {
+    return [['index', @p ? $p[0] : 'HEAD', []]] if $on->('hard');
+    return @p ? [['tree', 'HEAD', $p[0]]] : [['index', 'HEAD', []]] if $on->(qw(merge keep));
+    return undef;   # soft, mixed, with paths or -p: only the index and HEAD move
+  }
+  if ($sub eq 'stash') {
+    my $s = @p ? $p[0] : 'push';
+    return undef if $s =~ /^(?:list|show|drop|clear|create|store)\z/;
+    if ($s eq 'push' || $s eq 'save') {
+      my @u = (($s eq 'push' ? @p[1 .. $#p] : ()), @$ps);
+      my @q = (['index', 'HEAD', \@u]); push @q, ['others', ($on->(qw(all a)) ? 'all' : 'std'), \@u] if $on->(qw(include-untracked u all a));
+      return \@q;
+    }
+    return [['stash', $p[1] // 'stash@{0}', 0]] if $s eq 'pop' || $s eq 'apply';
+    return [['stash', $p[2] // 'stash@{0}', 1]] if $s eq 'branch';
+    return 'all';
+  }
+  if ($sub eq 'merge') {
+    return undef if $on->(qw(continue quit));
+    return [['index', 'HEAD', []]] if $on->('abort');
+    return [map { ['mtree', $_] } (@p ? @p : ('@{upstream}'))];
+  }
+  if ($sub eq 'rebase') {
+    return undef if $on->(qw(quit edit-todo show-current-patch));
+    return 'all' if $on->(qw(abort continue skip root interactive i));   # -i: the todo list, and the editor that writes it, are not read
+    my @q = map { ['shell', $_] } (@{$o->{x} || []}, @{$o->{exec} || []});
+    my $up = @p ? $p[0] : '@{upstream}';
+    push @q, ['tree', 'HEAD', $last->('onto') // $up], ['log', [$up . '..' . (@p > 1 ? $p[1] : 'HEAD')]];
+    push @q, ['tree', 'HEAD', $p[1]] if @p > 1;
+    return \@q;
+  }
+  if ($sub eq 'cherry-pick' || $sub eq 'revert') {
+    return undef if $on->('quit');
+    return 'all' if $on->(qw(abort continue skip));
+    return @p ? [['log', [@p]]] : undef;
+  }
+  if ($sub eq 'am' || $sub eq 'apply') {
+    if ($sub eq 'am') { return undef if $on->(qw(quit show-current-patch)); return 'all' if $on->(qw(abort continue skip resolved r)) }
+    else { return undef if $on->('cached') || ($on->(qw(check stat numstat summary)) && !$on->('apply')) }
+    return [['patch', [@p], $last->('p') // 1, $last->('directory')]];
+  }
+  if ($sub eq 'clean') {
+    return undef if $on->(qw(dry-run n));
+    return 'all' if $on->(qw(interactive i));
+    return [['others', ($on->('X') ? 'ignored' : $on->('x') ? 'all' : 'std'), [@p, @$ps]]];
+  }
+  if ($sub eq 'read-tree') {
+    return undef unless $on->('u') && !$on->(qw(dry-run n));
+    return 'all' if $on->(qw(prefix empty)) || @p > 2 || !@p;
+    return @p == 2 ? [['tree', $p[0], $p[1]]] : [['index', $p[0], []]];
+  }
+  if ($sub eq 'worktree') {
+    return undef unless @p && $p[0] eq 'add';
+    return undef if $on->(qw(no-checkout orphan));
+    return 'all' if @p < 2;
+    return [['wt', $p[1], $p[2], $on->(qw(b B))]];
+  }
+  if ($sub eq 'rm') {
+    return undef if $on->(qw(cached dry-run n));
+    return [['tracked', [@p, @$ps]]];
+  }
+  return 'all';
+}
+sub cfg_git_patch_names {   # the file names a patch or a mailbox of patches changes (diff --git, --- and +++, rename and copy lines), with $strip leading parts taken off and $dir put in front
+  my ($t, $strip, $dir) = @_; $strip = 1 unless defined $strip && $strip =~ /^\d+\z/; my %n;
+  my $unq = sub { my $s = shift; return $s unless $s =~ /^"(.*)"\z/s; $s = $1; $s =~ s/\\([0-7]{3}|.)/length($1) == 3 ? chr(oct $1) : $1 eq 'n' ? "\n" : $1 eq 't' ? "\t" : $1/ge; utf8::decode($s); return $s };
+  my $cut = sub { my ($s, $k) = @_; my @c = grep { length } split m{/+}, $unq->($s); return () if @c <= $k; my $r = join('/', @c[$k .. $#c]); return (defined $dir && length $dir) ? ("$dir/$r") : ($r) };
+  for my $l (split /\r?\n/, $t // '') {
+    if ($l =~ /^diff --git ("(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*"|\S+)\s*\z/) { my ($x, $y) = ($1, $2); $n{$_} = 1 for $cut->($x, $strip), $cut->($y, $strip) }
+    elsif ($l =~ /^(?:---|\+\+\+) ("(?:[^"\\]|\\.)*"|[^\t]+?)(?:\t.*)?\z/) { my $f = $1; $n{$_} = 1 for $f eq '/dev/null' ? () : $cut->($f, $strip) }
+    elsif ($l =~ /^(?:rename|copy) (?:from|to) (.+)\z/) { $n{$_} = 1 for $cut->($1, 0) }
+  }
+  return keys %n;
+}
+sub cfg_git_rel {   # true when a repository at this folder can hold a protected file: the folder is in, above or the same as a protected folder, under the root, or above a Claude config, project or managed folder
+  my $T = shift; return 0 unless defined $T && length $T;
+  return 1 if cfg_inside_root($T) || protected_target("$T/x") || protected_target("$T/settings.json") || protected_target("$T/.claude/settings.json");
+  my $k = cg_path_key($T); return 0 unless defined $k; $k .= '/' unless $k =~ m{/\z};
+  pt_init();
+  for my $d ((map { ($_, real_path($_, '/')) } grep { defined && length } $ENV{CLAUDE_CONFIG_DIR}, $ENV{CLAUDE_PROJECT_DIR}), @{$PT{managed_dirs}}) { my $dk = cg_path_key($d); return 1 if defined $dk && index($dk, $k) == 0 }
+  return 0;
+}
+sub cfg_git_q {   # (exit code, output) of one question to git, asked in $dir with the command's own repository options; dies when git can't start, takes too long or says too much
+  my ($dir, $sel, $ge, $userps, @q) = @_; require POSIX;
+  my $git = $O{git} // (-x '/usr/bin/git' ? '/usr/bin/git' : 'git');
+  my $now = Time::HiRes::time(); $CFG_GITEND //= $now + 8;
+  my $secs = $CFG_GITEND - $now; $secs = 3 if $secs > 3; die "git took too long for this command line\n" if $secs <= 0;
+  my @argv = map { my $x = $_; utf8::encode($x); $x } ($git, '-C', $dir, @$sel, '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.quotePath=false', '-c', 'log.showSignature=false', @q);
+  my %env = map { my ($k, $v) = ($_, $ge->{$_}); utf8::encode($v); ($k => $v) } keys %$ge;
+  pipe(my $rin, my $rout) or die "pipe: $!\n";
+  my $pid = fork; die "fork: $!\n" unless defined $pid;
+  if (!$pid) {
+    close $rin; open(STDOUT, '>&', $rout) or POSIX::_exit(127); open(STDIN, '<', '/dev/null'); open(STDERR, '>', '/dev/null');
+    git_child_env(); delete @ENV{grep { /^GIT_(?:CONFIG(?:_PARAMETERS|_COUNT|_KEY_\d+|_VALUE_\d+)?|TRACE\w*|EXTERNAL_DIFF|PAGER|EDITOR|SEQUENCE_EDITOR|ASKPASS|SSH\w*)\z/ } keys %ENV};
+    delete @ENV{grep { /^GIT_\w+_PATHSPECS\z/ } keys %ENV} unless $userps;   # its own pathspecs use magic, which a literal-pathspecs setting turns off
+    @ENV{keys %env} = values %env; $ENV{LC_ALL} = 'C';
+    { no warnings; exec { $argv[0] } @argv } POSIX::_exit(127);
+  }
+  close $rout;
+  my ($buf, $fds, $end) = ('', '', Time::HiRes::time() + $secs); vec($fds, fileno($rin), 1) = 1;
+  while (1) {
+    my $left = $end - Time::HiRes::time();
+    if ($left <= 0) { kill 'KILL', $pid; waitpid $pid, 0; close $rin; die "git did not answer within $secs s\n" }
+    my $n = select(my $ready = $fds, undef, undef, $left); next if $n <= 0;
+    my $got = sysread($rin, my $chunk, 65536); die "read: $!\n" unless defined $got; last unless $got; $buf .= $chunk;
+    if (length $buf > 4_194_304) { kill 'KILL', $pid; waitpid $pid, 0; close $rin; die "git's answer was over 4 MB\n" }
+  }
+  close $rin; waitpid $pid, 0; my $st = $?;
+  die "git could not start\n" if ($st >> 8) == 127 || ($st & 127);
+  return ($st >> 8, $buf);
+}
+sub cfg_git_tree {   # [why, what, 'change'] for the protected files a git command (or gh pr checkout, gh pr merge -d, gh repo sync) would rewrite in a working tree
+  my ($a, $cur, $unk, $env, $vars, $depth, $c, $gh, $xa) = @_;
+  return () if $REPLAY;
+  return () if $gh && !grep { /^(?:checkout|merge|sync)\z/ } @$a;   # other gh commands leave the clone's files alone
+  if (!$gh && !$xa) { my ($s0, $r0) = cfg_git_split($a); if (defined $s0 && $CFG_GIT_KEEP{$s0}) { $CFG_GDIRTY = 1 unless cfg_git_pure($s0, $r0); return () } }   # a subcommand that rewrites no file (commit, add, push): only whether it moves refs or the index counts, so its words are not resolved
+  my $one = sub { my @v = uniq(map { cfg_expand($_) } cfg_subst($_[0] // '', $vars, $cur)); return (@v == 1 && $v[0] !~ /[\$\x60]/) ? $v[0] : undef };   # a word's one known value
+  my @w = map { $one->($_) } @$a; my $odd = (grep { !defined } @w) ? 1 : 0; @w = map { $_ // "\x00" } @w;
+  $odd = 1 if $xa;   # xargs adds words the line does not show
+  my ($sub, $rest, $g);
+  if ($gh) {
+    my (@p, @f); my @x = @w;
+    while (@x) { my $y = shift @x; if ($y =~ /^(?:-[RsbtF]|--(?:repo|source|branch|subject|body|body-file|author-email|match-head-commit))\z/) { shift @x; next } if ($y =~ /^-/) { push @f, $y; next } push @p, $y }
+    return () unless @p >= 2 && (($p[0] eq 'pr' && $p[1] eq 'checkout') || ($p[0] eq 'repo' && $p[1] eq 'sync' && @p == 2)
+      || ($p[0] eq 'pr' && $p[1] eq 'merge' && grep { /^(?:-[a-zA-Z]*d[a-zA-Z]*|--delete-branch(?:=true)?)\z/ } @f));   # gh pr merge -d switches the clone to the default branch
+    ($sub, $rest, $g) = ("gh $p[0] $p[1]", [], {C => [], c => [], ps => []});
+  } else { ($sub, $rest, $g) = cfg_git_split(\@w) }
+  ($sub, $rest) = ("\x00", []) if $xa && !$gh && !(defined $sub && length $sub);   # xargs supplies the subcommand
+  return () unless defined $sub && length $sub;
+  my $moved = $CFG_GDIRTY;
+  $CFG_GDIRTY = 1 if $gh || !cfg_git_pure($sub, $rest);   # a tree rewrite later on the line meets refs or an index this one may have moved
+  my $plan = ($gh || $sub eq "\x00") ? 'all' : cfg_git_plan($sub, $rest);
+  $plan = 'all' if $xa && !$gh && !$CFG_GIT_KEEP{$sub} && (!defined $plan || ref $plan);   # its words come from xargs
+  return () unless defined $plan;
+  my $hint = $sub eq 'pull' ? 'pull' : '';
+  for my $kv (@{$g->{c}}) { next if $kv =~ /^alias\./i || $kv =~ /^(?:color|advice|user|log|pager|commit|push|fetch|gc|init)\.[\w.-]*(?:=|\z)|^core\.(?:quotepath|abbrev|precomposeunicode|pager)(?:=|\z)/i; $odd = 1 }   # another -c setting can change what the command does
+  $plan = 'all' if ref $plan && ($odd || $g->{odd});
+  if ($moved && ref $plan) { $plan = [['all'], grep { $_->[0] eq 'others' } @$plan]; $hint = 'moved' }
+  my %ge; my $unkrepo = 0;
+  for my $k (sort keys %$env) {
+    next unless $k =~ /^GIT_/;
+    if ($k =~ /^GIT_CONFIG/) { $plan = [['all']] if ref $plan; next }
+    next unless $k =~ /^GIT_(?:DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM|LITERAL_PATHSPECS|GLOB_PATHSPECS|NOGLOB_PATHSPECS|ICASE_PATHSPECS)\z/;
+    my $v = $one->($env->{$k}); if (defined $v) { $ge{$k} = $v } else { $unkrepo = 1 }
+  }
+  my %gv;   # the same names assigned earlier on the line reach git only when exported: asked both ways
+  for my $k (grep { /^GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR)\z/ && !exists $ge{$_} } keys %$vars) { my @v = @{$vars->{$k} || []}; my $v = @v == 1 ? $one->($v[0]) : undef; if (defined $v) { $gv{$k} = $v } else { $unkrepo = 1 } }
+  my ($gcwd, $absC) = ($cur, 0);
+  for my $d (@{$g->{C}}) { if ($d eq "\x00") { $unkrepo = 1; last } next unless length $d; my $dk = cg_path_key($d) // ''; $absC = 1 if $dk =~ m{^(?:/|[a-z]:/)}i; $gcwd = real_path($d, $gcwd) // $gcwd }
+  $unkrepo = 1 if grep { defined $g->{$_} && $g->{$_} eq "\x00" } qw(git-dir work-tree);
+  $unkrepo = 1 if $unk && !$absC;
+  my $name = $gh ? $sub : $sub eq "\x00" ? 'git' : "git $sub";
+  return (["a settings or guard path (code-guard can't tell which folder $name works in: name the folder as a plain path)", $name, 'change']) if $unkrepo;
+  my (@hits, %seen);
+  for my $ge (\%ge, (%gv ? ({%ge, %gv}) : ())) {
+    my @h = eval { cfg_git_ask($plan, $sub, $rest, {g => $g, gcwd => $gcwd, ge => $ge, c => $c, one => $one, depth => $depth, hint => $hint, name => $name, nal => 0, moved => $moved}) };
+    if ($@) { my $e = $@; $e =~ s/\s+\z//; note_error("settings rule: asking git about $name failed: " . substr($e, 0, 200)); return (["a settings or guard path (code-guard could not ask git what $name rewrites: " . substr($e, 0, 100) . ')', "$name in $gcwd", 'change']) }
+    for my $h (@h) { push @hits, $h unless $seen{$h->[1]}++ }
+  }
+  return @hits;
+}
+sub cfg_git_ask {   # the protected files the plan's questions find, asked of git in the repository that holds the folder (or the one the command's options name), as [why, what, 'change']
+  my ($plan, $sub, $rest, $x) = @_;
+  my ($g, $gcwd, $ge, $name, $hint) = @$x{qw(g gcwd ge name hint)};
+  my @sel = map { "--$_=$g->{$_}" } grep { defined $g->{$_} } qw(git-dir work-tree);
+  my $T0;
+  unless (@sel || defined $ge->{GIT_DIR} || (defined $ENV{GIT_DIR} && length $ENV{GIT_DIR})) {   # no .git above the folder: git stops, nothing is rewritten
+    my $d = $gcwd; my $hm = $ENV{HOME} // '';
+    return () if $d =~ m{^/(?:home|net)(?:/|\z)} && $hm !~ m{^/(?:home|net)(?:/|\z)};   # automounted: nothing is looked up there, as in real_path
+    while (1) { my $gd = ($d =~ s{/+\z}{}r) . '/.git'; utf8::encode($gd); if (-e $gd) { $T0 = $d; last } last if $d !~ m{/[^/]}; $d =~ s{/[^/]*\z}{}; $d = '/' unless length $d }
+    return () unless defined $T0;
+  }
+  my $Q = sub { my $u = shift; return cfg_git_q($gcwd, [@sel, ($u ? @{$g->{ps}} : ())], $ge, $u, @_) };
+  my ($rc, $out);
+  if (!eval { ($rc, $out) = $Q->(0, 'rev-parse', '--is-inside-work-tree', '--show-prefix'); 1 }) { die $@ if cfg_git_rel($T0 // $gcwd); return () }
+  return () if $rc;   # not a repository git can use here: the command stops too
+  my ($in, $pre) = split /\n/, $out, -1; my $T;
+  if (($in // '') eq 'true') { my $n = () = ($pre // '') =~ m{[^/]+}g; $T = real_path(join('/', $gcwd, ('..') x $n), '/') }
+  else { my ($rc2, $top) = $Q->(0, 'rev-parse', '--show-toplevel'); return () if $rc2; $top =~ s/\n\z//; utf8::decode($top); $T = real_path($top, $gcwd) }
+  return () unless defined $T;
+  if (!ref $plan && $plan eq 'alias') {   # an alias: -c alias.NAME=... on the line, else the repository's own
+    return () if $x->{nal} > 3;
+    my ($v) = map { /^alias\.\Q$sub\E=(.*)\z/is ? ($1) : () } reverse @{$g->{c}};
+    if (!defined $v) { my ($arc, $ao) = $Q->(0, 'config', '--get', "alias.$sub"); $v = $arc ? undef : ($ao =~ s/\n\z//r) }
+    if (!defined $v) { $plan = 'all' }   # a git-<name> program: what it rewrites is not known
+    elsif ($v =~ /^!(.*)\z/s) { my $sc = $1; return cfg_hits(join(' ', $sc, map { $_ eq "\x00" ? '"$CODE_GUARD_UNKNOWN"' : shq($_) } @$rest), $T, $x->{depth} + 1) }   # a shell alias runs from the top of the tree
+    else {
+      my ($s2, $r2, $g2) = cfg_git_split([(grep { length } split /\s+/, $v), @$rest]); return () unless defined $s2;
+      my $p2 = cfg_git_plan($s2, $r2); return () unless defined $p2;
+      $p2 = 'all' if ref $p2 && ($g2->{odd} || grep { $_ eq "\x00" } @$r2);
+      my $h2 = $x->{hint}; if ($x->{moved} && ref $p2) { $p2 = [['all'], grep { $_->[0] eq 'others' } @$p2]; $h2 = 'moved' }
+      return cfg_git_ask($p2, $s2, $r2, {%$x, name => "git $s2", hint => $h2, nal => $x->{nal} + 1});
+    }
+  }
+  my $rel = cfg_git_rel($T);
+  my @Q = ref $plan ? @$plan : (['all']);
+  my (%rv, $empty, @hits);
+  my $rev = sub {   # the object a name peels to (commit, or tree), undef when git can't resolve the name here (the command stops then too)
+    my ($r, $t) = @_; $t //= 'commit'; return undef if !defined $r || $r =~ /^-|\x00|\s/; my $k = "$r\0$t";
+    if (!exists $rv{$k}) { my ($rc3, $o) = $Q->(0, 'rev-parse', '-q', '--verify', $r . '^{' . $t . '}'); $rv{$k} = (!$rc3 && $o =~ /^([0-9a-f]{40,64})/) ? $1 : undef }
+    return $rv{$k};
+  };
+  my $etree = sub { $empty //= do { my ($rc3, $o) = $Q->(0, 'hash-object', '-t', 'tree', '--stdin'); (!$rc3 && $o =~ /^([0-9a-f]{40,64})/) ? $1 : die "git gave no empty tree\n" } };
+  my $head = sub { $rev->('HEAD') // $etree->() };   # an unborn branch: the empty tree
+  my $dwim = sub { my $y = shift; return undef if !defined $y || $y =~ /^-|\x00|\s|[*?\[]/; my ($rc3, $o) = $Q->(0, 'for-each-ref', '--format=%(objectname)', "refs/remotes/*/$y"); my @s = $rc3 ? () : ($o =~ /^([0-9a-f]{40,64})$/mg); return @s == 1 ? $s[0] : undef };   # a branch only one remote has: checkout, switch and worktree add make it
+  my @ps = (cfg_inside_root($T) || protected_target("$T/x")) ? () : (':(top,glob,icase)**/settings*.json', ':(top,glob,icase)**/managed-settings*.json', ':(top,glob,icase)**/managed-settings.d/**', ':(top,glob,icase)**/managed-mcp.json', ':(top,glob,icase)**/com.anthropic.claudecode*');
+  my $names = sub { my $u = shift; my ($rc3, $o) = $Q->($u, @_); return undef if $rc3; return [grep { length } map { my $y = $_; utf8::decode($y); $y =~ s/^\n+|\n+\z//g; $y } split /\0/, $o] };   # undef when git refuses the question
+  my $judge = sub { my ($base, $how, $list) = @_; (my $b2 = $base) =~ s{/+\z}{}; for my $p (@$list) { my $abs = "$b2/$p"; my $why = protected_target($abs) // gi_hit($abs, 0) // next; push @hits, [$why, "$abs, which $name $how", 'change']; return if @hits >= 3 } };
+  my $all = sub {
+    my $l = $names->(0, 'ls-files', '-z', '--full-name', '--', @ps) // die "git ls-files failed\n";
+    $judge->($T, 'could rewrite (' . ($hint eq 'pull' ? 'code-guard cannot tell beforehand what a pull brings: run git fetch on its own first, then git merge or git rebase, which it checks against what was fetched'
+      : $hint eq 'moved' ? 'a git command before it on the line moves refs or the index, so code-guard cannot tell beforehand what this one changes: run it on its own line'
+      : 'code-guard cannot tell beforehand what it changes') . ')', $l);
+  };
+  my $diff = sub { my $l = $names->(@_); if ($l) { $judge->($T, 'would rewrite', $l) } else { $all->() } };
+  for my $q (@Q) {
+    my ($k, @y) = @$q;
+    next if !$rel && $k ne 'wt' && $k ne 'shell';
+    if ($k eq 'all') { $all->() }
+    elsif ($k eq 'shell') { push @hits, cfg_hits($y[0], $T, $x->{depth} + 1) }   # rebase --exec runs it at the top of the tree
+    elsif ($k eq 'tree') { my ($A, $B) = (($y[0] eq 'HEAD' ? $head->() : $rev->($y[0], 'tree')), $rev->($y[1], 'tree')); next unless defined $A && defined $B; $diff->(0, 'diff-tree', '-r', '--name-only', '-z', '--no-renames', $A, $B, '--', @ps) }
+    elsif ($k eq 'mtree') {   # a merge brings what the other side changed since the merge bases
+      my $B = $rev->($y[0]); next unless defined $B;
+      my ($H, @M) = ($rev->('HEAD')); if (defined $H) { my ($rc3, $o) = $Q->(0, 'merge-base', '--all', $H, $B); @M = $o =~ /^([0-9a-f]{40,64})$/mg if !$rc3 }
+      @M = ($etree->()) unless @M;
+      for my $m (@M) { $diff->(0, 'diff-tree', '-r', '--name-only', '-z', '--no-renames', $m, $B, '--', @ps); last if @hits >= 3 }
+    }
+    elsif ($k eq 'index') { my $C = $y[0] eq 'HEAD' ? $head->() : $rev->($y[0], 'tree'); next unless defined $C; my @u = @{$y[1]}; $diff->(@u ? 1 : 0, 'diff-index', '--name-only', '-z', '--no-renames', $C, '--', @u ? @u : @ps) }
+    elsif ($k eq 'files') { my @u = @{$y[0]}; $diff->(@u ? 1 : 0, 'diff-files', '--name-only', '-z', '--', @u ? @u : @ps) }
+    elsif ($k eq 'log') { my @r = @{$y[0]}; if (@r && !grep { /^-|\x00|\s/ } @r) { $diff->(0, 'log', '--no-walk=unsorted', '-m', '--format=', '--name-only', '-z', '--no-renames', @r, '--', @ps) } else { $all->() } }
+    elsif ($k eq 'others' || $k eq 'tracked') {
+      my ($m, $u) = $k eq 'others' ? @y : ('', $y[0]); my @u = @$u;
+      my @e = $k eq 'tracked' ? () : $m eq 'ignored' ? ('--others', '-i', '--exclude-standard') : $m eq 'std' ? ('--others', '--exclude-standard') : ('--others');
+      my $l = $names->(@u ? 1 : 0, 'ls-files', '-z', '--full-name', @e, '--', @u ? @u : @ps);
+      if ($l) { $judge->($T, 'would remove', $l) } else { $all->() }
+    }
+    elsif ($k eq 'stash') {   # the stash's changes to tracked files, its index and the untracked files it saved; stash branch also checks out the commit it was made on
+      my ($s, $br) = @y; my $S = $rev->($s); next unless defined $S;
+      my ($P, $I, $U) = ($rev->("$S^1"), $rev->("$S^2"), $rev->("$S^3"));
+      if (!defined $P) { $all->(); next }
+      my @pairs = ([$P, $S]); push @pairs, [$P, $I] if defined $I; push @pairs, [$head->(), $P] if $br;
+      my (@l, $bad); for my $pr (@pairs) { my $z = $names->(0, 'diff-tree', '-r', '--name-only', '-z', '--no-renames', @$pr, '--', @ps); if (!$z) { $bad = 1; last } push @l, @$z }
+      if (!$bad && defined $U) { my $z = $names->(0, 'ls-tree', '-r', '--name-only', '--full-tree', '-z', $U); if ($z) { push @l, @$z } else { $bad = 1 } }
+      if ($bad) { $all->() } else { $judge->($T, 'would rewrite', \@l) }
+    }
+    elsif ($k eq 'co1') {   # checkout X: a commit, else files the index has under that name, else a branch only one remote has
+      my ($X, $force, $sw) = @y; my $C = $rev->($X);
+      if (!defined $C && !$sw) { my $l = $names->(1, 'ls-files', '-z', '--full-name', '--', $X); if ($l && @$l) { $diff->(1, 'diff-files', '--name-only', '-z', '--', $X); next } }
+      $C //= $dwim->($X); next unless defined $C;   # none of these: git stops
+      if ($force) { $diff->(0, 'diff-index', '--name-only', '-z', '--no-renames', $C, '--', @ps) } else { $diff->(0, 'diff-tree', '-r', '--name-only', '-z', '--no-renames', $head->(), $C, '--', @ps) }
+    }
+    elsif ($k eq 'co2') { my @p = @{$y[0]}; my $C = $rev->($p[0], 'tree'); if (defined $C) { $diff->(1, 'diff-index', '--name-only', '-z', '--no-renames', $C, '--', @p[1 .. $#p]) } else { $diff->(1, 'diff-files', '--name-only', '-z', '--', @p) } }
+    elsif ($k eq 'patch') {
+      my ($files, $strip, $dir) = @y; my @txt; my $c = $x->{c} || {};
+      my @src = @$files ? (map { [$_] } @$files) : ((length($c->{here} // '') ? ([undef, $c->{here}]) : ()), (length($c->{hs} // '') ? ([undef, $c->{hs}]) : ()), (map { [$x->{one}->($_) // "\x00"] } @{$c->{in} || []}));
+      for my $s (@src) { my $t = defined $s->[0] ? ($s->[0] eq "\x00" ? undef : readable_text(real_path($s->[0], $gcwd))) : $s->[1]; if (!defined $t) { @txt = (); last } push @txt, $t }
+      if (!@txt) { $all->(); next }   # a patch on a pipe, or one that can't be read, is not read beforehand
+      my %n; for my $t (@txt) { $n{$_} = 1 for cfg_git_patch_names($t, $strip, $dir) }
+      $judge->($T, 'would rewrite', [sort keys %n]); $judge->($gcwd, 'would rewrite', [sort keys %n]) if @hits < 3;   # outside a work tree a patch's names start at the folder it runs in
+    }
+    elsif ($k eq 'wt') {   # worktree add: the new tree's files, where they differ from HEAD, land under the new folder
+      my ($path, $commit, $newb) = @y; my $np = real_path($path, $gcwd); next unless defined $np;
+      if (my $why = protected_target("$np/x")) { push @hits, [$why, "$np, which $name would fill", 'change']; next }
+      next unless cfg_git_rel($np);
+      if (!defined $commit && !$newb) { my $bn = basename1($path); $commit = (length $bn && defined $rev->("refs/heads/$bn")) ? "refs/heads/$bn" : 'HEAD' }
+      my $C = $rev->($commit // 'HEAD') // $dwim->($commit); next unless defined $C;   # an unknown commit: git stops
+      my $l = $names->(0, 'diff-tree', '-r', '--name-only', '-z', '--no-renames', $head->(), $C, '--', @ps);
+      if ($l) { $judge->($np, 'would write', $l) } else { $all->() }
+    }
+    else { $all->() }
+    last if @hits >= 3;
+  }
+  return @hits;
 }
 my %CFG_PLAIN = map { $_ => 1 } qw(echo printf true false : pwd cd pushd popd export unset set shift read declare local readonly typeset return exit break continue wait sleep type command);
 my %CFG_SHELLS = map { $_ => 1 } qw(sh bash zsh dash ksh mksh fish csh tcsh);
@@ -2682,7 +3087,7 @@ sub bash_config_gate {   # D2 for Bash and Monitor: writes to settings files or 
   $cmd =~ tr/\0//d;   # a NUL byte cannot reach a program argument; dropping it keeps '~/.cla<NUL>ude/settings.json' protected and keeps Perl from warning about NUL in a path
   if (length($cmd) > 262_144) { my $c2 = $cmd =~ /\.claude\/projects/i ? cfg_strip_projects($cmd) : $cmd; return config_gate($in, 'a command longer than 256 KB', 'Claude Code settings or the code-guard files (too long to check)') if $c2 =~ /\.claude\/settings|disableAllHooks|CLAUDE_CONFIG_DIR|code-guard/ }
   my $cwd = $in->{cwd}; $cwd = '/' unless defined $cwd && !ref $cwd && length $cwd;
-  %CFG_FLAG = (); %CFG_LINKS = (); %PT_STATC = (); %CFG_LIVE = (); $CFG_UNKCWD = 0; $CFG_DOTS = ($cmd =~ /g_*l_*o_*b_*d_*o_*t_*s|d_*o_*t_*g_*l_*o_*b|\((?:#q)?[A-Za-z.^\/=@*+<>0-9-]*D[A-Za-z.^\/=@*+<>0-9-]*\)/i) ? 1 : 0;
+  %CFG_FLAG = (); %CFG_LINKS = (); %PT_STATC = (); %CFG_LIVE = (); $CFG_UNKCWD = 0; $CFG_GDIRTY = 0; $CFG_GITEND = undef; $CFG_DOTS = ($cmd =~ /g_*l_*o_*b_*d_*o_*t_*s|d_*o_*t_*g_*l_*o_*b|\((?:#q)?[A-Za-z.^\/=@*+<>0-9-]*D[A-Za-z.^\/=@*+<>0-9-]*\)/i) ? 1 : 0;
   my ($h) = cfg_hits($cmd, $cwd);
   if (!$h) {
     %CFG_RPC = ();

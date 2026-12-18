@@ -27,7 +27,7 @@ The folder you install from (the package folder) stays when the installed copy i
 | external-tools | Not in the package: your own list of scripts to count as external calls, kept in the guard folder (see "Counting your own scripts"); install.sh never replaces it |
 
 Requirements: macOS only (README.md, "Platform"); /usr/bin/perl (core modules only), /bin/sh, /bin/bash and python3 for install and
-uninstall, and /usr/bin/git for rule 1's look into a clone; Claude Code 2.1.332 or later (`onFailure: "block"` needs 2.1.295;
+uninstall, and /usr/bin/git for rule 1's look into a clone and the settings rule's look at what a git command would rewrite; Claude Code 2.1.332 or later (`onFailure: "block"` needs 2.1.295;
 the PreSkillShellCommand group of the snippet needs 2.1.332: on an older version a skill's shell commands run unguarded, and
 2.1.331 opens each session with a warning dialog about the unknown event). To keep an older version from starting, set the
 managed setting `requiredMinimumVersion` to "2.1.332".
@@ -246,7 +246,7 @@ settings.snippet.json before installing, or add them again afterwards.
 | main-stop | when-ledger | Check the main thread's report only when the ledger has real calls that no checked report has covered yet (`always`: every turn, so a turn with no real call needs the line too; not the default) |
 | wf-many | 3 | From this many workflow launches in a session within 12 hours, the launch note reminds that a workflow must be warranted |
 | max-out-kb | 512 | Size cap for each saved output, counted in characters (a character that is not ASCII takes up to 4 bytes); 0 turns saving off |
-| git | /usr/bin/git | The git that rule 1 runs in a clone to see whether it holds the commit, tree, blob, branch or file a GitHub read asks for |
+| git | /usr/bin/git | The git that rule 1 runs in a clone to see whether it holds the commit, tree, blob, branch or file a GitHub read asks for, and that the settings rule runs to see which files a git command would rewrite |
 | probe-secs | 5 | How long one check by that git may take; past it the call is allowed and the reason goes to log/errors.log |
 | rule1-secs | 8 | How long all the clone checks of one command may take together (a command with about a thousand reads would pass the 30 s hook limit and be blocked); past it the rest of that command's reads are allowed unchecked, and log/errors.log says so once |
 | held-grants | 1 | 0 turns the held approval off: an agent then loses write access to the settings and guard files with your next message without the words, as before |
@@ -294,7 +294,17 @@ Bash and Monitor commands get three checks:
    below refuses it (bash and python3 are not known readers); `--settings`, `--dest` and `--root` take the next word as their value, even when it
    is `--dry-run`); a `claude` start without these hooks (`--bare`,
    `--setting-sources` without user, `--settings` that sets disableAllHooks,
-   CLAUDE_CONFIG_DIR).
+   CLAUDE_CONFIG_DIR); a git command that rewrites the working tree (checkout, switch, restore, reset
+   --hard, stash, merge, rebase, cherry-pick, revert, am, apply, clean, read-tree -u, worktree add, rm;
+   also gh pr checkout) where it would change a protected file. Before the command runs, code-guard asks
+   git in that repository which files differ between HEAD and the commit the command goes to, what a
+   stash, patch or picked commit carries, and what a clean or an rm removes. A pull, a rebase -i, an
+   alias or git-NAME program it does not know, a word the line can't resolve, or a rewrite that follows
+   another git command on the same line that moves refs or the index counts as changing every protected
+   file the repository tracks; a git command in a folder the line can't resolve (a cd to a command
+   substitution) is refused. Its git asks with no optional locks and no network, for at most 3 s a
+   question and 8 s a command line; when git can't answer about a repository that could hold a
+   protected file, the command is refused. Plain reads (status, log, diff, show) are not asked about.
 2. **Known readers.** A command that names a protected path (or the folder that holds it) passes
    only if every command that names it is a known reader and nothing writes to it. "Names"
    covers arguments, inline code (`-c`, `-e`, also attached as `-c'code'`), here-document and
