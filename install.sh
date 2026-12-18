@@ -39,6 +39,17 @@ while [ $# -gt 0 ]; do
 done
 files="code-guard.pl code-guard-main.pl settings.snippet.json merge-settings.py selftest.pl install.sh uninstall.sh README.md INSTALL.md CLAUDE.example.md"
 for f in $files; do [ -f "$here/$f" ] || { echo "missing $here/$f" >&2; exit 1; }; done
+# The settings file's folder must be there: CLAUDE_CONFIG_DIR naming a folder that does not exist (a typo, or a folder not made yet), or --settings
+# naming a file in one, stops the install here, before anything is copied. ~/.claude is the one exception: it is made below when it is missing
+sdir="$(dirname "$settings")"
+if [ ! -d "$sdir" ] && [ "$sdir" != "$home/.claude" ]; then
+  if [ -n "$cfg" ] && [ "$settings" = "$cfg/settings.json" ]; then
+    echo "CLAUDE_CONFIG_DIR is $cfg, a folder that does not exist (Claude Code reads its settings from that folder while CLAUDE_CONFIG_DIR is set): correct or unset it, make that folder, or name the settings file with --settings; nothing was copied to $dest and no settings file was changed" >&2
+  else
+    echo "the folder of the settings file $settings, $sdir, does not exist; nothing was copied to $dest and no settings file was changed" >&2
+  fi
+  exit 1
+fi
 # The perl the hooks run: /usr/bin/perl, or else the first perl on PATH. The compile check and the self-test below run with it too
 perl=/usr/bin/perl
 [ -x "$perl" ] || perl="$(command -v perl || true)"
@@ -100,7 +111,7 @@ elif [ "${nskip:-0}" != "$nlines" ]; then why="its last line counts ${nskip:-0} 
 elif [ "$passed" -lt "$need" ]; then why="$passed checks passed, and an install needs $need: the $want INSTALL.md gives under Check it, less the $less checks of the sections skipped by design here"
 fi
 [ -z "$why" ] || { echo "self-test failed: $why. Its last line reads \"${last:-nothing}\"; nothing was copied to $dest and $settings was not changed" >&2; exit 1; }
-mkdir -p "$dest/state"; chmod 700 "$dest" "$dest/state"
+mkdir -p "$dest/state"; chmod 700 "$dest" "$dest/state"; [ -d "$sdir" ] || mkdir -p "$sdir"   # ~/.claude, the one settings folder made when it is missing
 if ! [ "$here" -ef "$dest" ]; then   # the same folder under any spelling of its path (a link, other letter case) is not copied onto itself
   stage="$(mktemp -d "$dest/.stage.XXXXXX")"; trap 'rm -rf "$stage"' EXIT
   for f in $files; do cp "$here/$f" "$stage/$f"; done

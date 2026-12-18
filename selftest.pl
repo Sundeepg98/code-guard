@@ -3645,7 +3645,7 @@ EOD
   my ($icls, $iwhy) = (!-f $ib || !-f $mg || !-f $sn) ? ('package', "no install.sh, merge-settings.py or settings.snippet.json in $dir")
     : (!-x '/bin/bash' || !@py) ? ('tools', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)')
     : ($tform !~ m{^/[A-Za-z0-9 ._+,()\@~/-]+$}) ? ('path', 'the path of the throwaway folder has characters the hook commands cannot carry') : ('', '');
-  if (my $inst_sec = section('installer copies', 61, $icls, $iwhy)) {   # 61 checks: every check below, those of the sections inside it too
+  if (my $inst_sec = section('installer copies', 63, $icls, $iwhy)) {   # 63 checks: every check below, those of the sections inside it too
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
     my $wform = sub {   # Windows only: the path /x/y of Git Bash as a Windows program is given it, C:/x/y
       my ($p) = @_; my $w = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $x = qx(cygpath -m \Q$p\E); chomp $x; $x }; $w =~ s{\\}{/}g; return $w };
@@ -3924,6 +3924,15 @@ EOD
     check('installer: with no --settings, install.sh puts the hooks into the settings.json of CLAUDE_CONFIG_DIR when that is set, and writes nothing under ~/.claude; with it unset, into ~/.claude/settings.json', $carc == 0 && @cfa == $ncmd && !-e "$cha/.claude" && $ccrc == 0 && @cfc == $ncmd, "set: rc=$carc commands " . scalar(@cfa) . (-e "$cha/.claude" ? ', and ~/.claude was written' : '') . "; $cao | unset: rc=$ccrc commands " . scalar(@cfc) . "; $cco");
     my ($cuo, $curc) = $runi->("$ih/guard-cfg/uninstall.sh", \%cenv);
     check('uninstaller: with no --settings, uninstall.sh takes the hooks out of the settings.json of CLAUDE_CONFIG_DIR when that is set', $curc == 0 && -e "$cdir/settings.json" && !$cmdsof->("$cdir/settings.json") && !-e "$cha/.claude", "rc=$curc $cuo");
+    # a CLAUDE_CONFIG_DIR that names a folder that does not exist (a typo, or a folder not made yet), or a --settings in such a folder, stops install.sh
+    # before anything is copied, and it names the folder; ~/.claude is the one settings folder it makes when it is missing (the guard folder elsewhere)
+    my $cmiss = "$ih/cfg-missing";
+    my ($cmo, $cmrc) = $runi->("$pk/install.sh", {%cenv, CLAUDE_CONFIG_DIR => $cfgw->($cmiss)}, '--dest', "$ih/guard-cfg-miss", '--root', $ir1);
+    my ($cso, $csrc) = $runi->("$pk/install.sh", {%cenv}, '--settings', "$ih/no-such-folder/settings.json", '--dest', "$ih/guard-cfg-miss2", '--root', $ir1);
+    check('installer: a CLAUDE_CONFIG_DIR that names a folder that does not exist, and a --settings in a folder that does not exist, stop install.sh before anything is copied, naming the folder, and no settings file or folder is made', $cmrc != 0 && $cmo =~ /CLAUDE_CONFIG_DIR is \S*cfg-missing, a folder that does not exist/ && $cmo =~ /nothing was copied/ && !-e "$ih/guard-cfg-miss" && !-e $cmiss && !-e "$cha/.claude" && $csrc != 0 && $cso =~ /\S*no-such-folder, does not exist/ && !-e "$ih/guard-cfg-miss2" && !-e "$ih/no-such-folder", "CLAUDE_CONFIG_DIR: rc=$cmrc $cmo | --settings: rc=$csrc $cso");
+    my $chn = "$ih/cfg-home-n"; mkdir $chn;   # a home with no ~/.claude yet
+    my ($cno, $cnrc) = $runi->("$pk/install.sh", {HOME => $chn, ($onwin ? (USERPROFILE => $wform->($chn)) : ())}, '--dest', "$ih/guard-cfg-n", '--root', $ir1);
+    check('installer: ... and with CLAUDE_CONFIG_DIR unset and no ~/.claude yet, it makes ~/.claude and puts the hooks into ~/.claude/settings.json, the guard folder being elsewhere (the control)', $cnrc == 0 && $cmdsof->("$chn/.claude/settings.json") == $ncmd, "rc=$cnrc $cno");
     my ($ocfg, $ohome) = ("$ih/oneline-cfg", "$ih/oneline-home2"); mkdir $_ for $ocfg, $ohome, "$ohome/.claude";
     my $hooked = '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]},{"hooks":[{"type":"command","command":"G=/x; exec /usr/bin/perl \"$G/code-guard.pl\" stop"}]}]}}';
     for my $f ("$ocfg/settings.json", "$ohome/.claude/settings.json") { open(my $fh, '>', $f) or die "$f: $!"; print $fh $hooked; close $fh }

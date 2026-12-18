@@ -52,9 +52,12 @@ From a terminal, in the package folder:
 The script:
 1. reads the settings file and merges the hooks into it in memory, writing nothing, so that a settings file it can't read as
    JSON (a UTF-8 byte-order mark at its start is fine) or a snippet it can't install stops it here with nothing changed; then
-   it checks that the Perl files compile;
+   it checks that the Perl files compile. A settings file in a folder that does not exist stops it before that, naming the
+   folder: CLAUDE_CONFIG_DIR set to a folder that is not there (a typo, or one not made yet), or --settings in one. The one
+   folder it makes when it is missing is ~/.claude;
 2. runs selftest.pl on the folder it is in (about 5 minutes on macOS and Linux, up to 9 on a busy Mac, and 13 to 15 on a GitHub Windows runner, so run it from a terminal), and stops, with nothing copied and settings.json untouched, if any check fails: the self-test must exit 0, and its last line must show 0 failed and at least the passed checks given under "Check it" less the checks of the parts it skipped (a skipped check never counts as passed). A part may be skipped only for a reason that is by design on this system (see "Check it"); any other skip stops the install too;
-3. copies everything to ~/.claude/code-guard (mode 0700) and creates ~/.claude/code-guard/state; each file is
+3. copies everything to ~/.claude/code-guard (mode 0700) and creates ~/.claude/code-guard/state (the guard folder stays
+   there when CLAUDE_CONFIG_DIR is set: only the settings file follows that variable, and --dest moves the folder); each file is
    copied into a hidden staging folder inside the guard folder first. Before any file is replaced, a copy of each one that is
    about to be goes into ~/.claude/code-guard/backup-before-install-YYYYmmdd-HHMMSS (with -2, -3 and so on when that
    name is taken; mode 0700); the output names that folder, and a first install replaces nothing and makes none. Then each file is
