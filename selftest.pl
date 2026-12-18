@@ -553,7 +553,7 @@ EOD
   }
 }
 # ---- The second break round: every attack and false-positive case that was found, with the decision the guard gives now ----
-# The rows are after __DATA__, one JSON object each: n = corpus, id and status, w = wanted decision, t = tool, i = tool input, c = working folder, y = text the deny must hold.
+# The rows are after __DATA__, one JSON object each: n = corpus, id and status, w = wanted decision, t = tool, i = tool input, c = working folder, y = text the deny must hold, o = 1 for a row that runs outside the root to show that the guard leaves it alone there. Every other row runs under the root, since outside it the guard judges nothing (a check below holds both).
 # @HOME@ and @ROOT@ stand for the folders made here, so nothing real is read or written. A "residual" row records a case the guard still gets
 # wrong: it fails when the guard's behavior on it changes, so a later fix or regression is noticed.
 {
@@ -566,11 +566,13 @@ EOD
   my $gtop = ((Cwd::abs_path($dir) // $dir) =~ m{^(/[^/]+)}) ? $1 : '/';   # the top folder above the guard folder under test: a find over it reaches that folder wherever it is
   my $map; $map = sub { my $v = shift; return { map { $_ => $map->($v->{$_}) } keys %$v } if ref $v eq 'HASH'; return [ map { $map->($_) } @$v ] if ref $v eq 'ARRAY'; if (defined $v && !ref $v && (B::svref_2object(\$v)->FLAGS & B::SVp_POK)) { $v =~ s/\@ROOT\@/$root/g; $v =~ s/\@HOME\@/$h/g; $v =~ s/\@GUARDTOP\@/$gtop/g } return $v };   # only strings are rewritten: a number or a boolean in a row stays one
   my ($k, $good, $total, $nk, $nlink, @badk) = (0, 0, 0, 0, 0);
+  my @rowat;   # [name, the folder it runs in, marked "o", let through in silence] for each row run: the check after the loop asks the launcher about each folder
   while (my $l = <DATA>) {
     next unless $l =~ /^\{/; if ($l =~ m{(?:~|\$HOME|\@HOME\@)/Code\b} && cannot('symlinks')) { $nlink++; next } my $r = $J->decode($l); $total++;
     my %in = (hook_event_name => 'PreToolUse', tool_name => $r->{t}, (exists $r->{i} ? (tool_input => $map->($r->{i})) : ()), tool_use_id => 'fd-' . ++$k);   # a row without "i" sends no tool_input at all
     $in{cwd} = $map->($r->{c}) if defined $r->{c};
     ($o, $rc) = hook('pre', \%in);
+    push @rowat, [$r->{n}, $in{cwd} // $root, $r->{o} ? 1 : 0, ($r->{w} eq 'allow' && $rc == 0 && $o !~ /\S/) ? 1 : 0];   # hook() sends the root as the folder when "c" is absent
     my $ok = ($r->{w} eq 'deny') ? (denied($o) ? 1 : 0) : (($rc == 0 && !denied($o)) ? 1 : 0);
     $ok = 0 if $ok && defined $r->{y} && index($o, $r->{y}) < 0;   # a deny reached for another reason (another rule, or the guard failing closed) does not pass a row that says why it wants one
     if ($ok) { $good++ } else { check("finding $r->{n}: wanted $r->{w}" . (defined $r->{y} ? " saying \"$r->{y}\"" : ''), 0, $o) }
@@ -587,6 +589,17 @@ EOD
   my ($nd, @nor) = (0);   # every PreToolUse deny in the log so far carries a reason
   for my $lf (glob("$state/log/guard-*.log")) { open my $lh, '<', $lf or next; while (<$lh>) { chomp; my @f = split /\t/, $_, 8; next unless ($f[1] // '') eq 'pre' && ($f[5] // '') eq 'deny'; $nd++; push @nor, $_ unless length($f[7] // '') } close $lh }
   check("log: each of the $nd PreToolUse denies recorded so far carries a reason", $nd > 0 && !@nor, join(' | ', @nor[0 .. ($#nor < 1 ? $#nor : 1)]));
+  {   # a row the guard never judges tests nothing: outside the root the launcher exits 0 before the guard runs, so a row there that wants allow passes whatever the rule does. The launcher is asked about each folder a row runs in with a tool_input that is not an object, which the guard denies whatever the tool, so a deny shows it judges calls there; the root and a folder beside it are the controls
+    my %seen; my $judged = sub { my $d = shift; $seen{$d} //= do { my ($po) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => 'x', cwd => $d, tool_use_id => 'fd-dir-' . ++$k}); index($po, 'is not a JSON object') >= 0 ? 1 : 0 } };
+    my @bad = (($judged->($root) ? () : 'the probe is not denied in the root'), ($judged->("$t/beside-the-root") ? 'the probe is denied in a folder beside the root' : ()));
+    for my $x (@rowat) {
+      my ($n, $d, $mark, $silent) = @$x;
+      if (!$mark) { push @bad, "$n runs in $d, where the guard judges nothing" unless $judged->($d) }
+      elsif ($judged->($d)) { push @bad, "$n is marked \"o\" but runs in $d, where the guard judges it" }
+      elsif (!$silent) { push @bad, "$n is marked \"o\" but does not want allow, or was not let through in silence" }
+    }
+    check('findings: every row runs under the root, where the guard judges it; a row marked "o" runs outside it, wants allow and is let through in silence', !@bad, join(' | ', @bad[0 .. ($#bad < 2 ? $#bad : 2)]));
+  }
 }
 # ---- MCP inputs read only in part: past 5000 values the walk stops, and the call is denied when its input mentions .claude, code-guard or settings, allowed when it does not ----
 {
