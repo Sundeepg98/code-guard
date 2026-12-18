@@ -32,7 +32,10 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 - Batch 16 adds F23, F28 and F29 (wrappers, the command-substitution limit, a work budget for the known-readers check), F41 to F43 (self-test gaps), a self-test check that every findings row runs inside the root, W4 (links to settings files, from sh and PowerShell), the refusal of writes to Claude Code's policy registry keys on Windows, and the fix to F5's copy check. Lane runs: 50356438953 (F23 to F43, on batch 13), Linux 1411 passed, Windows 1392 passed, failing only F18-07 to F18-10, fixed in batch 14; 50362022566 (W4 and the registry keys), Linux 1444 passed, Windows 1427 passed, failing only F5's copy check; 50364348411 (that check's fix), Linux 1371 passed, 0 failed, 3 skipped. Each red-check failed exactly its new cases.
 - Batch 16 on this branch (run 50368048258): macOS 1490 passed, 0 failed, 4 skipped; Linux 1491 passed, 0 failed, 3 skipped; Windows 1474 passed, 0 failed, 12 skipped. The first run with no failure on all three systems.
 - Batch 17 adds the docs for macOS, Linux and Windows (W11), with the policy registry keys described as a protection, and a change to the self-test workflow: a push to this branch now waits for the run in progress instead of cancelling it. Lane run 50368997983: Linux 1491 passed, 0 failed, 3 skipped; Windows 1474 passed, 0 failed, 12 skipped. Docs and workflow only, so the red-check matches.
+- Batch 17 on this branch (run 50375514283): macOS 1490 passed, 0 failed, 4 skipped; Linux 1491 passed, 0 failed, 3 skipped; Windows 1474 passed, 0 failed, 12 skipped.
 - Batch 18 adds the git class: git and gh in any letter case or with .exe, and git-NAME read as git NAME; git started through env -C, env -S, find -exec and the like, or from inline code; a gh alias or extension read as a command whose changes can't be told beforehand; and such a command (a pull, gh pr checkout, an unknown alias) refused in any repository that could hold a protected file, whether or not it tracks one, with a refusal that says to fetch first and then merge or rebase, which are checked. Also the path helper's follow-up. Lane run 50368412265: Linux 1521 passed, 0 failed, 3 skipped; Windows 1504 passed, 0 failed, 12 skipped; the red-check failed exactly the 21 new cases.
+- Batch 18 on this branch (run 50376482429): macOS 1520 passed, 0 failed, 4 skipped; Linux 1521 passed, 0 failed, 3 skipped; Windows 1504 passed, 0 failed, 12 skipped.
+- Batch 19 adds the refusal of a claude start with hooks switched off, as a class: a settings key spelled with escapes, an exported home folder, the Claude Code variables and flag that start it without hooks (setting them, not reading them), a settings env block, USERPROFILE, BASH_ENV, NODE_OPTIONS, PowerShell and wrapper forms, an unreadable settings file and the persistence forms; plus rows for the existing refusals. Lane runs: 50376764050 on batch 18, Windows 1576 passed, 0 failed, 12 skipped, its red-check failing exactly the 41 new deny rows (its Linux job failed in actions/checkout, before the self-test ran); 50369111129 on batch 16, Linux 1563 passed, 0 failed, 3 skipped, Windows 1546 passed, 0 failed, 12 skipped.
 
 ## How to check
 
@@ -118,14 +121,15 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 - The docs say code-guard runs on macOS, Linux and Windows, and where the three differ (W11).
 - The self-test workflow replaces a lane branch's run in progress on a new push; on any other branch the new run waits, so a shared run is never cancelled.
 - Git: 4 gap classes closed (3 medium, 1 low): git and gh spellings, git started through other programs, gh aliases and extensions, and commands whose changes can't be told beforehand.
+- Turning hooks off: 7 gap classes closed (2 high, 4 medium, 1 low); every way the fresh check found to start claude with hooks switched off is refused as a class, and reading the variables involved stays allowed.
 
-## Pending in this round (73 of the 77 gap classes from the fresh checks, plus 4 from the macOS review)
+## Pending in this round (66 of the 77 gap classes from the fresh checks, plus 4 from the macOS review)
 
 From 2026-12-18 each merged batch is re-checked by an agent that wrote none of its code, asking whether the fix closes the whole class of its finding or only the cases listed. These are the classes still open, counted by area and severity; each is fixed with its own cases, and the agent that found it re-runs its check before the fix is merged. Exact routes stay off this branch until their fix ships.
 
 | Area | High | Medium | Low | Lane |
 |---|---|---|---|---|
-| Turning hooks off: the refusal of a claude start without hooks | 2 | 4 | 1 | D |
+| Turning hooks off: the refusal of a claude start without hooks | 0 | 0 | 0 | D |
 | Git commands that rewrite a settings file | 0 | 0 | 3 | P |
 | PowerShell | 0 | 2 | 2 | B |
 | GitHub reads and network calls | 0 | 1 | 9 | B |
@@ -136,7 +140,7 @@ From 2026-12-18 each merged batch is re-checked by an agent that wrote none of i
 | Session state and refusal wording | 0 | 0 | 3 | A |
 | Self-test | 0 | 0 | 5 | G |
 | Docs | 0 | 0 | 6 | E |
-| **Total** | **2** | **14** | **57** | |
+| **Total** | **0** | **10** | **56** | |
 
 Also pending: 7 installer follow-ups from the port (lane I), and one workflow-rule question that may come to the owner.
 
