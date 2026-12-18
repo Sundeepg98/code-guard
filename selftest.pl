@@ -3620,6 +3620,8 @@ eval {{
   for my $s (qw(pr-own pr-live pr-idle pr-keep pr-six)) { $say->($s, 'self-test turn'); $gcall->($s, "$s-a") }   # each has a ledger and a saved output
   $ageall->($sd->('pr-own')); $ageall->($sd->('pr-idle'));   # nothing written in them for 8 days: a session left open, and one that is over
   $ageall->($sd->('pr-six'), time - 6 * 86400);   # nothing written in it for 6 days: still inside the 7
+  $say->('pr-out8', 'self-test turn'); $gcall->('pr-out8', 'pr-out8-a');   # written 6 days ago, but for a saved output and its out folder, 8 days ago (G8-1)
+  $ageall->($sd->('pr-out8'), time - 6 * 86400); $age->(glob($sd->('pr-out8') . '/out/*.txt')); $age->($sd->('pr-out8') . '/out');
   $age->($sd->('pr-live') . '/ledger.jsonl');   # its last external call was 8 days ago ...
   $say->('pr-live', 'please update the settings');   # ... and it approved a settings change seconds ago
   $age->(glob($sd->('pr-keep') . '/out/*.txt'));   # a session in use with an old saved output
@@ -3639,6 +3641,8 @@ eval {{
   check('clean-up: in a folder that stays, a saved output written 8 days ago is removed', $nout > 0 && -d $sd->('pr-keep') && !@left, "outputs before $nout, after: @left");
   my @six = glob($sd->('pr-six') . '/out/*.txt');
   check('clean-up: a folder in which nothing was written for 6 days stays, with its ledger and its saved output (pr-idle, 8 days, is the other side)', -s $sd->('pr-six') . '/ledger.jsonl' && @six == 1, 'folder: ' . (-d $sd->('pr-six') ? 'kept' : 'gone') . "; outputs: @six");
+  my @o8 = glob($sd->('pr-out8') . '/out/*.txt'); my $om = (stat($sd->('pr-out8') . '/out'))[9];
+  check('clean-up (G8-1): removing an old saved output is no activity in the folder that held it: in a folder last written 6 days ago, the output of 8 days ago goes and its out folder keeps its time of 8 days ago, so the folder goes at its own 7 days, not 7 days after the clean-up', -d $sd->('pr-out8') && !@o8 && defined $om && $om <= $old + 2, 'folder: ' . (-d $sd->('pr-out8') ? 'kept' : 'gone') . "; outputs: @o8; out folder written " . (defined $om ? (time - $om) . ' s ago' : 'never (none)'));
   check('clean-up: a decision log dated 8 days ago is removed, and one dated 6 days ago stays', !-e $lg{8} && -e $lg{6}, join(', ', map { "$_ days: " . (-e $lg{$_} ? 'kept' : 'gone') } 8, 6));
   my $eold = 0; if (open my $eh, '<', $el) { while (<$eh>) { $eold = 1 if /selftest error line of 8 days ago/ } close $eh }
   check('clean-up: errors.log last written 8 days ago is removed (its old line is gone; a later error starts a new file)', !$eold, -e $el ? 'its old line is still there' : 'removed');

@@ -990,7 +990,9 @@ sub prune_state {   # at most once an hour, from UserPromptSubmit; $keep is the 
   for my $d (bglob(gq($sr) . '*')) {
     next unless index($d, $sr) == 0 && substr($d, length $sr) =~ /^[\w.-]+$/ && substr($d, length $sr) !~ /^\.\.?$/ && -d $d && !-l $d;   # only session folders (S5)
     if (!(defined $keep && $d eq $keep) && !sess_recent($d, $cut)) { File::Path::remove_tree($d); next }   # a folder goes once nothing in it was written for 7 days (F8)
-    for my $f (bglob(gq($d) . '/out/*.txt')) { my $fm = (stat $f)[9] // next; unlink $f if $fm < $cut }   # saved outputs by their own age (S4)
+    my @ot = (stat "$d/out")[8, 9]; my $gone = 0;   # the out folder's times: removing a file in it sets them to now, and the clean-up's own removals are no activity (G8-1)
+    for my $f (bglob(gq($d) . '/out/*.txt')) { my $fm = (stat $f)[9] // next; $gone++ if $fm < $cut && unlink $f }   # saved outputs by their own age (S4)
+    utime(@ot, "$d/out") if $gone && @ot == 2;
   }
   for my $f (bglob(gq("$O{state}/pending") . '/*')) { my $m = (stat $f)[9] // next; unlink $f if $m < now() - 86400 }
   my $day = strftime('%Y%m%d', gmtime($cut));
