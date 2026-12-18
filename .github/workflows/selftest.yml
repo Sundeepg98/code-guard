@@ -1,0 +1,36 @@
+name: self-test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  self-test:
+    name: self-test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run the self-test
+        run: |
+          set -eu
+          rt="$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then rt="$(cygpath -u "$RUNNER_TEMP")"; fi
+          home="$(mktemp -d "$rt/home.XXXXXX")"
+          tmp="$(mktemp -d "$rt/tmp.XXXXXX")"
+          HOME="$home" TMPDIR="$tmp" perl selftest.pl "$PWD"
