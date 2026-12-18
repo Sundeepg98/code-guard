@@ -3,6 +3,7 @@
 # so it makes no network calls and leaves nothing behind. It runs local git, bash and python3 only on throwaway folders it makes.
 # Usage: perl selftest.pl [GUARD_DIR]   (default ~/.claude/code-guard)
 use strict; use warnings;
+$| = 1;   # each line as it is printed, also into a pipe: install.sh reads the self-test's last line through tee
 use JSON::PP (); use B (); use Cwd (); use File::Temp qw(tempdir); use File::Copy qw(copy);
 my $dir = shift // "$ENV{HOME}/.claude/code-guard";
 my $guard = "$dir/code-guard.pl";
@@ -134,10 +135,51 @@ check('a crash inside the guard blocks the call (fail closed)', $rc == 0 && deni
 if (open my $sf, '<', "$dir/settings.snippet.json") {
   local $/; my $sn = <$sf>; close $sf; my $miss = "$t/missing"; mkdir $miss;
   my $tmpl = $sn;
-  $sn =~ s/\@GUARD_DIR\@/$miss/g; $sn =~ s/\@ROOT\@/$root/g;
+  $sn =~ s/\@GUARD_DIR\@/$miss/g; $sn =~ s/\@ROOT\@/$root/g; $sn =~ s/\@PERL\@/\/usr\/bin\/perl/g; $sn =~ s/\@KEY\@/cat/g; $sn =~ s/\@ROOT_KEY\@/$root/g;   # the path key's filter and the root's key: cat and the root as it is here (merge-settings.py's own are checked with the installer)
   my $h = $J->decode($sn)->{hooks};
   my @tcmds = map { $_->{command} // '' } map { @{$_->{hooks} // []} } map { @$_ } values %{$J->decode($tmpl)->{hooks}};   # every hook command of the template
   check('snippet: it is a template: the guard folder and the root are placeholders in every hook command, and no home folder is written out', @tcmds >= 8 && !grep({ index($_, '@GUARD_DIR@') < 0 || index($_, '@ROOT@') < 0 } @tcmds) && $tmpl !~ m{/(?:Users|home)/}, scalar(@tcmds) . ' commands; ' . ($tmpl =~ m{(/(?:Users|home)/\S{0,30})} ? $1 : 'no home path'));
+  check('snippet: the perl that runs the guard is a placeholder too: @PERL@, where each hook command tests it and where it runs it, filled in when the hooks are installed', @tcmds == 10 && !grep({ index($_, '[ -x @PERL@ ]') < 0 || index($_, 'exec @PERL@ "') < 0 || m{/bin/perl} } @tcmds), scalar(@tcmds) . ' commands; ' . substr($tcmds[0] // '', 0, 200));
+  # What README promises rides on these fields (F21): the tools it gates, a pre-tool hook that blocks its call when it fails or runs past 30 s, and the mode each event runs.
+  # Each check also runs on copies of the template with one field broken, which it must catch, so that a check that reads nothing fails.
+  my %emode = (PreToolUse => 'pre', PreSkillShellCommand => 'pre', PostToolUse => 'post', PostToolUseFailure => 'postfail', UserPromptSubmit => 'prompt', Stop => 'stop', SubagentStop => 'substop');
+  my $rtext = ''; if (open(my $rmf, '<', "$dir/README.md")) { local $/; $rtext = <$rmf> // ''; close $rmf }
+  my ($rgate) = $rtext =~ /The tools it gates are (.+?) and every MCP tool/s;
+  my @rtools = sort map { s/^\s+|\s+$//gr } split /,/, $rgate // '';
+  my $wiring = sub {   # what is wrong in a hooks object: [events, commands and modes], [timeouts], [onFailure], [gated tools]
+    my ($hk) = @_; $hk = {} unless ref $hk eq 'HASH'; my (@m, @to, @fl, @tl); my $n = 0;
+    for my $ev (sort keys %$hk) {
+      for my $g (@{ref $hk->{$ev} eq 'ARRAY' ? $hk->{$ev} : []}) {
+        for my $c (@{ref $g eq 'HASH' && ref $g->{hooks} eq 'ARRAY' ? $g->{hooks} : []}) {
+          my $hc = ref $c eq 'HASH' ? $c : {}; $n++; my ($md) = ($hc->{command} // '') =~ /code-guard\.pl"? (\w+) /;
+          push @m, "$ev runs " . ($md // 'no mode') unless defined $emode{$ev} && ($md // '') eq $emode{$ev};
+          push @to, "$ev timeout " . ($hc->{timeout} // 'none') unless ($hc->{timeout} // '') eq '30';
+          push @fl, "$ev onFailure " . ($hc->{onFailure} // 'none') if (($hc->{onFailure} // '') eq 'block' ? 1 : 0) != (($emode{$ev} // '') eq 'pre' ? 1 : 0);
+        }
+      }
+    }
+    push @m, "$n commands" unless $n == 10;
+    push @m, 'events ' . join(',', sort keys %$hk) unless join(',', sort keys %$hk) eq join(',', sort keys %emode);
+    my @pm = map { ref $_ eq 'HASH' ? $_->{matcher} // '' : '' } @{ref $hk->{PreToolUse} eq 'ARRAY' ? $hk->{PreToolUse} : []};
+    my @st = sort map { split /\|/ } grep { $_ ne 'mcp__.*' } @pm;
+    push @tl, "PreToolUse gates @st; README: @rtools" unless @rtools >= 10 && "@st" eq "@rtools";
+    push @tl, "PreToolUse groups @pm" unless @pm == 2 && (grep { $_ eq 'mcp__.*' } @pm) == 1;
+    my $sk = ref $hk->{PreSkillShellCommand} eq 'ARRAY' && ref $hk->{PreSkillShellCommand}[0] eq 'HASH' ? $hk->{PreSkillShellCommand}[0]{matcher} // '' : '';
+    push @tl, "PreSkillShellCommand matcher $sk" unless $sk eq 'Bash|PowerShell';
+    return [\@m, \@to, \@fl, \@tl];
+  };
+  my $broken = sub { my ($cut) = @_; my $c = eval { $J->decode($tmpl)->{hooks} }; eval { $cut->($c) } if ref $c eq 'HASH'; return $wiring->($c) };
+  my $real = $wiring->(eval { $J->decode($tmpl)->{hooks} });
+  my $swap = $broken->(sub { $_[0]{UserPromptSubmit}[0]{hooks}[0]{command} =~ s/code-guard\.pl" prompt /code-guard.pl" stop /; $_[0]{Stop}[0]{hooks}[0]{command} =~ s/code-guard\.pl" stop /code-guard.pl" prompt / });
+  my $extra = $broken->(sub { push @{$_[0]{Stop}}, $_[0]{Stop}[0] });
+  my $slow = $broken->(sub { $_[0]{PreToolUse}[1]{hooks}[0]{timeout} = 60 });
+  my $nofail = $broken->(sub { delete $_[0]{PreSkillShellCommand}[0]{hooks}[0]{onFailure} });
+  my $stopfail = $broken->(sub { $_[0]{Stop}[0]{hooks}[0]{onFailure} = 'block' });
+  my $dropped = $broken->(sub { $_[0]{PreToolUse}[0]{matcher} =~ s/\|McpTaskCheck\b// });
+  check('snippet: ten hook commands, each event wired to the mode it needs (PreToolUse and PreSkillShellCommand pre, PostToolUse post, PostToolUseFailure postfail, UserPromptSubmit prompt, Stop stop, SubagentStop substop); copies with the prompt and stop modes swapped and with a hook group added are caught', !@{$real->[0]} && @{$swap->[0]} && @{$extra->[0]}, "@{$real->[0]} | caught: @{$swap->[0]} | @{$extra->[0]}");
+  check('snippet: every hook command has a 30 s timeout; a copy with 60 s on one is caught', !@{$real->[1]} && @{$slow->[1]}, "@{$real->[1]} | caught: @{$slow->[1]}");
+  check('snippet: the three pre-tool hooks (PreToolUse for the gated tools and for MCP tools, PreSkillShellCommand) block their call when they fail or time out (onFailure "block"), and no other hook does; copies without it on PreSkillShellCommand and with it on Stop are caught', !@{$real->[2]} && @{$nofail->[2]} && @{$stopfail->[2]}, "@{$real->[2]} | caught: @{$nofail->[2]} | @{$stopfail->[2]}");
+  check('snippet: the PreToolUse matcher names exactly the tools README says it gates, a second PreToolUse group takes every MCP tool, and PreSkillShellCommand takes Bash and PowerShell; a copy with one tool dropped from the matcher is caught', !@{$real->[3]} && @{$dropped->[3]}, "@{$real->[3]} | caught: @{$dropped->[3]}");
   my $sh = sub { my ($cmd, $cwd) = @_; my $f = "$t/sh.json"; open my $fh, '>', $f or die; print $fh $J->encode({session_id => 'selftest', cwd => $cwd, hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => 'ls'}}); close $fh;
     my $out = qx(/bin/sh -c @{[quotemeta $cmd]} < @{[quotemeta $f]} 2>&1); return ($out, $? >> 8) };
   ($o, $rc) = $sh->($h->{PreToolUse}[0]{hooks}[0]{command}, "$root/sub");
@@ -148,7 +190,7 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   check('missing launcher: Stop is never blocked', $rc == 0 && $o !~ /\S/, "rc=$rc $o");
   ($o, $rc) = $sh->($h->{PreSkillShellCommand}[0]{hooks}[0]{command}, "$root/sub");
   check('missing launcher: a skill\'s shell command under the root is blocked too, with both forms of the answer', $rc == 0 && denied($o) && $o =~ /"hookEventName":"PreSkillShellCommand"/ && $o =~ /"decision":"block"/ && $o =~ /"reason":"code-guard: its launcher/, "rc=$rc $o");
-}
+} else { check('snippet: settings.snippet.json can be read (the hook commands and their wiring are checked from it)', 0, "$dir/settings.snippet.json: $!") }
 # ---- Known readers: a command that names Claude Code settings or the code-guard folder passes only if it is a known reader ----
 # Hermetic: HOME is a folder made here, so "~/.claude/settings.json" names a file that does not exist and nothing real is read or written.
 {
@@ -2646,8 +2688,8 @@ EOD
     check('option allow-refresh: with it off (the default) the commented repeat is denied once, without that sentence', denied($o) && $reason->($o) !~ /If the data must be fresher/, $o);
     $sid = 'op-sm1'; $prime->($sid, $R1); $age->($sid, 61); ($o, $rc) = $rep->($sid, $R1, "$sid-b", args => ['--state-minutes', 1]);
     check('option state-minutes 1: a PR read that ran 61 s ago may run again (recorded as #2)', $rc == 0 && !denied($o) && $o =~ /recorded as #2/, $o);
-    $sid = 'op-sm2'; $prime->($sid, $R1); $age->($sid, 59); ($o, $rc) = $rep->($sid, $R1, "$sid-b", args => ['--state-minutes', 1]);
-    check('option state-minutes 1: ... and one that ran 59 s ago is denied once, and the hint names the window as 1 minutes', denied($o) && $reason->($o) =~ /after 1 minutes/, $o);
+    $sid = 'op-sm2'; $prime->($sid, $R1); $age->($sid, 50); ($o, $rc) = $rep->($sid, $R1, "$sid-b", args => ['--state-minutes', 1]);   # 10 s inside the window: a slow start of the repeat must not let it lapse
+    check('option state-minutes 1: ... and one that ran 50 s ago is denied once, and the hint names the window as 1 minutes', denied($o) && $reason->($o) =~ /after 1 minutes/, $o);
     $sid = 'op-sm3'; $prime->($sid, $CURL); $age->($sid, 61); ($o, $rc) = $rep->($sid, $CURL, "$sid-b", args => ['--state-minutes', 1]);
     check('option state-minutes 1: ... a content call that ran 61 s ago is still denied (the window is for state calls only)', denied($o) && $reason->($o) =~ /already ran/, $o);
     $sid = 'op-tt1'; $prime->($sid, $CURL); $age->($sid, 61 * 60); ($o, $rc) = $rep->($sid, $CURL, "$sid-b", args => ['--ttl-hours', 1]);
@@ -3041,15 +3083,44 @@ EOD
 {
   my $ib = "$dir/install.sh"; my $mg = "$dir/merge-settings.py"; my $sn = "$dir/settings.snippet.json";
   my $tabs = Cwd::abs_path($t) // $t;
+  my $gkey = do {   # the guard's own OS switch and path key: (cg_os(), cg_path_key of each PATH), from a child that loads code-guard-main.pl; with {os => NAME, paths => [...]}, as on the system $^O calls NAME (MSWin32, darwin, linux)
+    my $kd = "$t/inst-os-key.pl"; open(my $kh, '>', $kd) or die "$kd: $!";
+    print $kh <<'EOD'; close $kh;
+use strict; use warnings; use JSON::PP ();
+my ($dir, $in) = @ARGV; do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
+open(my $fh, '<', $in) or die "$in: $!"; my $J = JSON::PP->new->ascii->canonical->allow_nonref; my $q = $J->decode(do { local $/; <$fh> }); close $fh;
+if (ref $q eq 'HASH') { no warnings 'once'; $CodeGuard::OSNAME = $q->{os}; $q = $q->{paths} }   # {os, paths}: the keys on that system
+print $J->encode([CodeGuard::cg_os(), map { CodeGuard::cg_path_key($_) } @$q]), "\n";
+EOD
+    my $n = 0;
+    sub { my $in = "$t/inst-os-key-" . ++$n . '.json'; open(my $fh, '>', $in) or die "$in: $!"; print $fh $J->encode(@_ == 1 && ref $_[0] eq 'HASH' ? $_[0] : [@_]); close $fh;
+      my $o = qx(\Q$^X\E \Q$kd\E \Q$dir\E \Q$in\E 2>&1); my $r = eval { $J->decode($o) }; return ref $r eq 'ARRAY' ? @$r : () } };
+  my $onwin = (($gkey->())[0] // '') eq 'windows';   # Windows (Git Bash's perl): there Python is a Windows program, and the hook commands hold Windows forms of the paths
+  my @py = system('python3 --version >/dev/null 2>&1') == 0 ? ('python3') : ();   # the Python install.sh runs: python3; on Windows the first of python3, python and py -3 that runs Python 3
+  if ($onwin) { @py = (); for my $c (['python3'], ['python'], ['py', '-3']) { if (system(join(' ', map { quotemeta } @$c) . q{ -c 'import sys; sys.exit(sys.version_info[0] != 3)' >/dev/null 2>&1}) == 0) { @py = @$c; last } } }
   if (!-f $ib || !-f $mg || !-f $sn) { skip_section('installer copies', "no install.sh, merge-settings.py or settings.snippet.json in $dir") }
-  elsif (!-x '/bin/bash' || system('python3 --version >/dev/null 2>&1') != 0) { skip_section('installer copies', 'no /bin/bash or python3') }
+  elsif (!-x '/bin/bash' || !@py) { skip_section('installer copies', 'no /bin/bash or no Python 3 (python3, and on Windows python or py -3)') }
   elsif ($tabs !~ m{^/[A-Za-z0-9._/-]+$}) { skip_section('installer copies', 'the path of the throwaway folder has characters the hook commands cannot carry') }
   else {
     my $slurp = sub { open(my $fh, '<', $_[0]) or return undef; local $/; my $x = <$fh>; close $fh; return $x };
+    my $wform = sub {   # Windows only: the path /x/y of Git Bash as a Windows program is given it, C:/x/y
+      my ($p) = @_; my $w = defined &Cygwin::posix_to_win_path ? Cygwin::posix_to_win_path($p) : do { my $x = qx(cygpath -m \Q$p\E); chomp $x; $x }; $w =~ s{\\}{/}g; return $w };
+    my $samekey = sub {   # each pair [P, Q] names one path by the guard's path key (cg_path_key), Q with symbolic links resolved
+      my @k = $gkey->(map { ($_->[0], Cwd::abs_path($_->[1]) // $_->[1]) } @_); shift @k; return 0 unless @_ && @k == 2 * @_;
+      while (@k) { my ($x, $y) = splice(@k, 0, 2); return 0 unless defined $x && defined $y && $x eq $y } return 1 };
+    # a hook command's guard folder and root are the folders GDIR and RDIR: on macOS and Linux the same strings (symbolic links resolved); on Windows
+    # the guard folder as Git Bash writes it (/c/x) and the root as Claude Code sends it (C:/x), each with the path key of that folder
+    my $holds = sub { my ($cmd, $gdir, $rdir) = @_; my ($g) = $cmd =~ /^G=(\S+);/; my ($r) = $cmd =~ / --root (\S+) /;
+      return 0 unless defined $g && defined $r;
+      return $onwin ? ($g =~ m{^/[a-z]/} && $r =~ m{^[A-Z]:/} && $samekey->([$g, $gdir], [$r, $rdir])) : ($g eq (Cwd::abs_path($gdir) // $gdir) && $r eq (Cwd::abs_path($rdir) // $rdir)) };
+    my $pycmd = sub {   # the command line that runs Python on ARGS, as install.sh runs it: on Windows with Git Bash's conversion of arguments off and each path given as C:/x, except the perl that goes into the hook commands
+      my @a = @_; my @o; while (@a) { my $x = shift @a; if ($onwin && $x eq '--perl' && @a) { push @o, $x, shift @a; next } push @o, ($onwin && $x =~ m{^/}) ? $wform->($x) : $x }
+      return join(' ', ($onwin ? ('MSYS_NO_PATHCONV=1', q{MSYS2_ARG_CONV_EXCL='*'}) : ()), map({ quotemeta } @py, '-I'), map { quotemeta } @o) };
     my ($fl) = ($slurp->($ib) // '') =~ /^files="([^"]+)"/m; my @files = split ' ', $fl // '';
     my $pk = "$t/inst-pkg"; mkdir $pk or die;
     for my $f (@files) { copy("$dir/$f", "$pk/$f") or die "copy $f: $!"; chmod((-x "$dir/$f" ? 0755 : 0644), "$pk/$f") }
-    open(my $sfh, '>', "$pk/selftest.pl") or die; print $sfh "#!/usr/bin/perl\nexit 0;\n"; close $sfh;
+    my ($gwant) = ($slurp->("$dir/INSTALL.md") // '') =~ /^The last line should read "(\d+) passed, 0 failed/m;   # the count of passed checks install.sh's gate asks for
+    open(my $sfh, '>', "$pk/selftest.pl") or die; print $sfh "#!/usr/bin/perl\nprint qq{\\n" . ($gwant // 0) . " passed, 0 failed\\n};\nexit 0;\n"; close $sfh;   # a self-test that passes
     my $ih = "$t/inst-home"; mkdir $ih or die; my ($idest, $iset, $ir1, $ir2) = ("$ih/guard", "$ih/settings.json", "$ih/root-a", "$ih/root-b"); mkdir $_ for $idest, $ir1, $ir2;
     my ($ad, $a1, $a2) = map { Cwd::abs_path($_) // $_ } $idest, $ir1, $ir2;   # the paths as the hook commands hold them (symbolic links resolved)
     open(my $stf, '>', $iset) or die; print $stf '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]}]}}'; close $stf;
@@ -3060,7 +3131,7 @@ EOD
     my %first = map { $_ => $slurp->("$idest/$_") } @files; my @bad1 = grep { !defined $first{$_} || $first{$_} ne ($slurp->("$pk/$_") // "\0") } @files; my @bk1 = glob("$idest/backup-*");
     check('installer: a first install copies every file into the guard folder, makes no backup folder (it replaces nothing) and exits 0', $r1 == 0 && @files >= 8 && !@bad1 && !@bk1 && $o1 !~ /kept a copy/, "rc=$r1 files=" . scalar(@files) . " different=@bad1 backups=@bk1 $o1");
     my @c1 = $guardcmds->(); my $s1 = eval { $J->decode($slurp->($iset)) } // {};
-    check('installer: the hook commands are made for the guard folder and the root it was given, with no placeholder left, and the rest of the settings file stays', @c1 == $ncmd && $ncmd >= 8 && !grep({ index($_, "G=$ad;") != 0 || index($_, " --root $a1 ") < 0 || /\@(?:GUARD_DIR|ROOT)\@/ } @c1) && ($s1->{theme} // '') eq 'dark' && @{$s1->{hooks}{Stop}} == 2 && $slurp->($iset) =~ /echo mine/, scalar(@c1) . " of $ncmd commands; " . substr($c1[0] // '', 0, 120));
+    check('installer: the hook commands are made for the guard folder and the root it was given, with no placeholder left, and the rest of the settings file stays', @c1 == $ncmd && $ncmd >= 8 && !grep({ !$holds->($_, $idest, $ir1) || /\@(?:GUARD_DIR|ROOT|PERL|KEY|ROOT_KEY)\@/ } @c1) && ($s1->{theme} // '') eq 'dark' && @{$s1->{hooks}{Stop}} == 2 && $slurp->($iset) =~ /echo mine/, scalar(@c1) . " of $ncmd commands; " . substr($c1[0] // '', 0, 120));
     # the second install: new files over old ones, with a stray file in the folder, and decoy folders on every name the dated folder could get in the next minute
     for my $f ('INSTALL.md', 'README.md') { open(my $nf, '>>', "$pk/$f") or die; print $nf "\nsecond version\n"; close $nf }
     open(my $xf, '>', "$idest/stray.txt") or die; print $xf "not part of the package\n"; close $xf;
@@ -3071,24 +3142,159 @@ EOD
     my @bad2 = $bk2 ? grep { ($slurp->("$bk2/$_") // "\0") ne $first{$_} } @files : @files;
     check('installer: a second install keeps a copy of every file it replaces in a dated folder that its output names, byte for byte as they were', $r2 == 0 && $bk2 && -d $bk2 && $n2 == @files && !@bad2 && (($slurp->("$idest/INSTALL.md") // '') eq ($slurp->("$pk/INSTALL.md") // "\0")) && $slurp->("$idest/INSTALL.md") ne $first{'INSTALL.md'}, "rc=$r2 folder=" . ($bk2 // 'none') . " different=@bad2 $o2");
     my ($bst) = ($bk2 // '') =~ m{(backup-before-install-\d{8}-\d{6})(?:-\d+)?$}; my $taken = $bst && $decoy{"$idest/$bst"};
-    check('installer: ... the folder is private (0700), is a new name (the decoys on the names for the next minute were not reused or touched; when one had the name its clock gave, the new name has a -N suffix), and holds nothing but those files', $bk2 && ((stat $bk2)[2] & 0777) == 0700 && !$decoy{$bk2} && (!$taken || $bk2 =~ m{backup-before-install-\d{8}-\d{6}-\d+$}) && !grep({ my @e = glob("$_/*"); @e } keys %decoy) && join(',', sort map { s{.*/}{}r } glob("$bk2/*")) eq join(',', sort @files), "folder=" . ($bk2 // 'none') . " holds " . join(',', map { s{.*/}{}r } glob(($bk2 // '/nonexistent') . '/*')));
+    check('installer: ... the folder is private (0700), is a new name (the decoys on the names for the next minute were not reused or touched; when one had the name its clock gave, the new name has a -N suffix), and holds nothing but those files', $bk2 && ($onwin || ((stat $bk2)[2] & 0777) == 0700) && !$decoy{$bk2} && (!$taken || $bk2 =~ m{backup-before-install-\d{8}-\d{6}-\d+$}) && !grep({ my @e = glob("$_/*"); @e } keys %decoy) && join(',', sort map { s{.*/}{}r } glob("$bk2/*")) eq join(',', sort @files), "folder=" . ($bk2 // 'none') . " holds " . join(',', map { s{.*/}{}r } glob(($bk2 // '/nonexistent') . '/*')));
+    print "note: on Windows the mode 0700 of that folder is not checked: NTFS under Git Bash keeps no Unix mode, and the folder is private through the permissions of the user profile it is in\n" if $onwin;
     my @sb = glob("$iset.code-guard-backup-*");
     check('installer: ... a stray file in the guard folder is left alone and not copied, and the settings file is backed up beside it as before', $slurp->("$idest/stray.txt") eq "not part of the package\n" && !-e "$bk2/stray.txt" && @sb >= 2, "settings backups: " . scalar(@sb));
+    # a settings backup whose name is taken gets the suffix INSTALL.md gives (F36): decoys on the names the next minute could give, then one run of merge-settings.py
+    my $bset = "$ih/suffix.json"; open(my $bsh, '>', $bset) or die; print $bsh '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"G=/cg-selftest/guard; exec /usr/bin/perl \"$G/code-guard.pl\" stop"}]}]}}'; close $bsh;   # one code-guard hook to take out, so it writes
+    for my $s (0 .. 60) { open(my $dh, '>', "$bset.code-guard-backup-" . $stamp->(time + $s)) or die; close $dh }
+    my ($bout, $brc0) = do { my $c = $pycmd->($mg, 'uninstall', $bset) . ' 2>&1'; my $x = qx($c); ($x, $? >> 8) };
+    my ($bsuf) = $bout =~ /code-guard-backup-\d{8}-\d{6}-(\d+)/; my ($dsuf) = ($slurp->("$dir/INSTALL.md") // '') =~ /settings\.json\.code-guard-backup-YYYYmmdd-HHMMSS \(with -(\d+), -\d+ and so on when that name is taken\)/;
+    check('installer: a settings backup whose name is taken gets the suffix INSTALL.md gives, the one merge-settings.py writes', $brc0 == 0 && defined $bsuf && defined $dsuf && $bsuf eq $dsuf, "rc=$brc0 written -" . ($bsuf // 'none') . ', INSTALL.md -' . ($dsuf // 'none') . " $bout");
     # the third install runs from the installed folder, for another root: the hook commands are made again from the template, not left as they were
     my @bkdirs = glob("$idest/backup-before-install-*"); my ($o3, $r3) = $inst->("$idest/install.sh", $ir2); my @c3 = $guardcmds->();
-    check('installer: an install run from the installed folder for another root makes the hook commands for that root (the old ones are replaced, none twice), copies nothing and keeps no new backup folder', $r3 == 0 && @c3 == $ncmd && !grep({ index($_, " --root $a2 ") < 0 || index($_, $a1) >= 0 } @c3) && $o3 !~ /kept a copy/ && @bkdirs == (() = glob("$idest/backup-before-install-*")), "rc=$r3 commands " . scalar(@c3) . " of $ncmd; $o3");
+    check('installer: an install run from the installed folder for another root makes the hook commands for that root (the old ones are replaced, none twice), copies nothing and keeps no new backup folder', $r3 == 0 && @c3 == $ncmd && !grep({ !$holds->($_, $idest, $ir2) || ($onwin ? /root-a/ : index($_, $a1) >= 0) } @c3) && $o3 !~ /kept a copy/ && @bkdirs == (() = glob("$idest/backup-before-install-*")), "rc=$r3 commands " . scalar(@c3) . " of $ncmd; $o3");
+    # install.sh run from the guard folder under another spelling of its path (F5's class): compared as strings the two looked like two folders, and it
+    # copied the folder onto itself and kept a needless backup. A symbolic link to it, or where the letter case does not count, its name in other letter case
+    { my $al = "$ih/GUARD"; my $why = '';
+      unless (-d $al && join(',', (stat $al)[0, 1]) eq join(',', (stat $idest)[0, 1])) { $al = "$ih/guard-alias"; $why = cannot('symlinks'); symlink($idest, $al) unless $why }
+      if ($why) { skip_section('installer: an install run from the guard folder under another spelling of its path', $why) }
+      else { my $nbk = () = glob("$idest/backup-before-install-*"); my ($o, $rc) = $inst->("$al/install.sh", $ir2); my @c = $guardcmds->();
+        check('installer: an install run from the guard folder under another spelling of its path (a symbolic link to it, or where the letter case does not count its name in other letter case) copies nothing and keeps no new backup folder', $rc == 0 && @c == $ncmd && $o !~ /kept a copy/ && $nbk == (() = glob("$idest/backup-before-install-*")), "from $al: rc=$rc $o") } }
     # render: the template with the guard folder and the root filled in, by plain text substitution
-    my $tm = $slurp->($sn); my $rcmd = sub { my @a = @_; my $c = join(' ', map { quotemeta } 'python3', '-I', $mg, 'render', @a) . ' 2>&1'; my $out = qx($c); return ($out, $? >> 8) };
+    my $tm = $slurp->($sn); my $rcmd = sub { my @a = @_; my $c = $pycmd->($mg, 'render', @a) . ' 2>&1'; my $out = qx($c); return ($out, $? >> 8) };
+    my $fill = sub {   # the template filled in as merge-settings.py fills it, with the guard folder G, the root R, the perl P, the path key's filter KF and the root's key RK
+      my ($g, $r, $p, $kf, $rk) = @_; my %v = (GUARD_DIR => $g, ROOT => $r, PERL => $p, KEY => $kf, ROOT_KEY => $rk);
+      (my $x = $tm) =~ s/\@(GUARD_DIR|ROOT|PERL|KEY|ROOT_KEY)\@/my $s = defined $v{$1} ? $v{$1} : ''; $s =~ s{([\\"])}{\\$1}g; $s/ge; return $x };
+    my $keypart = sub {   # the path key's filter and the root's key in a rendered snippet's first PreToolUse command: ... | FILTER); case "..." in KEY/*|...
+      my $d = eval { $J->decode($_[0] // '') }; my $c = eval { $d->{hooks}{PreToolUse}[0]{hooks}[0]{command} } // '';
+      return $c =~ /\| (.+?)\); case "\$\{k:-\$CLAUDE_PROJECT_DIR\/ \$c\}" in (\S*?)\/\*\|/ ? ($1, $2) : ('', '') };
+    my $rootkey = sub {   # the guard's key of the root R: cg_path_key on the system $^O calls OS (this one when OS is undef), with no / at the end
+      my ($r, $os) = @_; my (undef, $k) = $gkey->(defined $os ? {os => $os, paths => [$r // '']} : ($r // '')); $k = '' unless defined $k; $k =~ s{/\z}{}; return $k };
     my ($rd, $rr) = ("$ih/render-guard", "$ih/render-root"); mkdir $rd; mkdir $rr; my ($ard, $arr) = (Cwd::abs_path($rd), Cwd::abs_path($rr));
-    my ($ro, $rrc) = $rcmd->($sn, $rd, '--root', $rr); (my $want = $tm) =~ s/\@GUARD_DIR\@/$ard/g; $want =~ s/\@ROOT\@/$arr/g;
-    check('render: merge-settings.py render prints the snippet with the guard folder and the root filled in, and nothing else in it changed', $rrc == 0 && $ro eq $want && $ro !~ /\@(?:GUARD_DIR|ROOT)\@/, "rc=$rrc " . substr($ro, 0, 200));
-    { local $ENV{HOME} = $ih; my $ah = Cwd::abs_path($ih); my ($do, $drc) = $rcmd->($sn); (my $dw = $tm) =~ s/\@GUARD_DIR\@/$ah\/.claude\/code-guard/g; $dw =~ s/\@ROOT\@/$ah\/Code/g;
-      check('render: with no folders given the defaults are ~/.claude/code-guard and ~/Code of the home folder it is run in', $drc == 0 && $do eq $dw, "rc=$drc " . substr($do, 0, 200)) }
+    my ($ro, $rrc) = $rcmd->($sn, $rd, '--root', $rr); my ($rg) = $ro =~ /"G=([^;"]+);/; my ($rrt) = $ro =~ / --root (\S+) /;
+    my ($rkf, $rrk) = $keypart->($ro); my $rgk = $rootkey->($rrt);   # the root's key in the commands, and the guard's cg_path_key of the root they hold
+    my $want = $onwin ? $fill->($rg // '', $rrt // '', '/usr/bin/perl', $rkf, $rgk) : $fill->($ard, $arr, '/usr/bin/perl', $rkf, $rgk);
+    check('render: merge-settings.py render prints the snippet with the guard folder, the root and the root\'s path key (the guard\'s own cg_path_key of it) filled in, and nothing else in it changed', $rrc == 0 && $rkf ne '' && $rrk ne '' && $rrk eq $rgk && $ro eq $want && $ro !~ /\@(?:GUARD_DIR|ROOT|PERL|KEY|ROOT_KEY)\@/ && (!$onwin || $samekey->([$rg, $rd], [$rrt, $rr])), "rc=$rrc key $rrk, the guard's $rgk; " . substr($ro, 0, 200));
+    { my %we = $onwin ? (USERPROFILE => $wform->($ih)) : (); local @ENV{keys %we} = values %we; mkdir($_) for $onwin ? ("$ih/.claude", "$ih/.claude/code-guard", "$ih/Code") : ();   # Python on Windows takes ~ from USERPROFILE
+      local $ENV{HOME} = $ih; my $ah = Cwd::abs_path($ih); my ($do, $drc) = $rcmd->($sn); my ($dg) = $do =~ /"G=([^;"]+);/; my ($dr) = $do =~ / --root (\S+) /;
+      my ($dkf) = $keypart->($do); my $dgk = $rootkey->($dr);
+      my $dw = $onwin ? $fill->($dg // '', $dr // '', '/usr/bin/perl', $dkf, $dgk) : $fill->("$ah/.claude/code-guard", "$ah/Code", '/usr/bin/perl', $dkf, $dgk);
+      check('render: with no folders given the defaults are ~/.claude/code-guard and ~/Code of the home folder it is run in', $drc == 0 && $do eq $dw && (!$onwin || $samekey->([$dg, "$ih/.claude/code-guard"], [$dr, "$ih/Code"])), "rc=$drc " . substr($do, 0, 200)) }
     my $filled = $tm; $filled =~ s/\@GUARD_DIR\@/\/x/g; $filled =~ s/\@ROOT\@/\/y/g; my $ff = "$ih/filled.json"; open(my $ffh, '>', $ff) or die; print $ffh $filled; close $ffh;
     my ($xo, $xrc) = $rcmd->($ff, $rd);
     check('render: a snippet that already has its paths filled in is refused, not installed with the wrong folders', $xrc != 0 && $xo =~ /no \@GUARD_DIR\@ placeholder/, "rc=$xrc $xo");
     my ($uo, $urc) = $rcmd->($sn, "$ih/a folder with spaces", '--root', $rr);
     check('render: a folder name with a space is refused (the paths go into shell commands unquoted)', $urc != 0 && $uo =~ /characters the hook commands cannot carry/, "rc=$urc $uo");
+    # the perl in the hook commands (X1): render puts the one --perl names (by default /usr/bin/perl) where each command tests it and where it runs it, and refuses one that is not an absolute path to a perl
+    my ($po, $prc) = $rcmd->($sn, $rd, '--root', $rr, '--perl', '/opt/cg-selftest/bin/perl');
+    my @pcm = do { my $d = eval { $J->decode($po) }; ref $d eq 'HASH' && ref $d->{hooks} eq 'HASH' ? map { $_->{command} // '' } map { @{$_->{hooks} // []} } map { @$_ } values %{$d->{hooks}} : () };
+    check('render: --perl puts that perl into every hook command, where the command tests it and where it runs it, and leaves no /usr/bin/perl', $prc == 0 && @pcm == $ncmd && !grep({ index($_, '[ -x /opt/cg-selftest/bin/perl ]') < 0 || index($_, 'exec /opt/cg-selftest/bin/perl "') < 0 || index($_, '/usr/bin/perl') >= 0 } @pcm), "rc=$prc commands " . scalar(@pcm) . " of $ncmd; " . substr($pcm[0] // $po, 0, 300));
+    my ($qo, $qrc) = $rcmd->($sn, $rd, '--root', $rr, '--perl', 'perl');
+    check('render: a --perl that is not an absolute path is refused, and named', $qrc != 0 && $qo =~ /--perl 'perl' must be the absolute path/, "rc=$qrc $qo");
+    # install.sh finds the perl when it starts and writes it into the hook commands: /usr/bin/perl, or else the first perl on PATH. A copy of install.sh that
+    # looks for /usr/bin/perl under a name that is not there stands for a system without it, and a perl on PATH that notes each run (then runs this perl) for the one it should find
+    my $pkcopy = sub {   # a copy of the package with install.sh changed (pairs of old text, new text); the second value says whether every old text was there
+      my ($name, @ed) = @_; my $p = "$t/$name"; mkdir $p or die "$p: $!";
+      for my $f (@files) { copy("$pk/$f", "$p/$f") or die "copy $f: $!"; chmod((-x "$pk/$f" ? 0755 : 0644), "$p/$f") }
+      my $s = $slurp->("$p/install.sh") // ''; my $ok = 1;
+      while (my ($from, $to) = splice(@ed, 0, 2)) { my $i = index($s, $from); if ($i < 0) { $ok = 0 } else { substr($s, $i, length $from) = $to } }
+      open(my $fh, '>', "$p/install.sh") or die; print $fh $s; close $fh; return ($p, $ok) };
+    my $runi = sub {   # bash SCRIPT ARGS with the throwaway home (HOME, and on Windows USERPROFILE), no CLAUDE_CONFIG_DIR or CLAUDE_CODE_GIT_BASH_PATH, and the environment ENV
+      my ($script, $env, @args) = @_; my %e = (HOME => $ih, ($onwin ? (USERPROFILE => $wform->($ih)) : ()), %$env); delete local $ENV{CLAUDE_CONFIG_DIR}; delete local $ENV{CLAUDE_CODE_GIT_BASH_PATH}; local @ENV{keys %e} = values %e;
+      my $c = join(' ', map { quotemeta } '/bin/bash', $script, @args) . ' 2>&1'; my $x = qx($c); return ($x, $? >> 8) };
+    my $cmdsof = sub { my $s = eval { $J->decode($slurp->($_[0]) // '') }; return () unless ref $s eq 'HASH' && ref $s->{hooks} eq 'HASH'; return grep { /code-guard\.pl/ } map { $_->{command} // '' } map { @{ref $_ eq 'HASH' && ref $_->{hooks} eq 'ARRAY' ? $_->{hooks} : []} } map { @{ref $_ eq 'ARRAY' ? $_ : []} } values %{$s->{hooks}} };
+    my $realperl = $^X =~ m{^/} ? $^X : '/usr/bin/perl';
+    my $pb = "$ih/perl-bin"; mkdir $pb; my $plog = "$ih/perl-runs.log";
+    open(my $pw, '>', "$pb/perl") or die; print $pw "#!/bin/sh\necho \"\$*\" >> '$plog'\nexec '$realperl' \"\$@\"\n"; close $pw; chmod 0755, "$pb/perl";
+    my $pset = "$ih/settings-perl.json"; open(my $psh, '>', $pset) or die; print $psh '{"theme":"dark"}'; close $psh;
+    my ($pkp, $pok) = $pkcopy->('inst-pkg-perl', 'perl=/usr/bin/perl', 'perl=/nonexistent/cg-selftest/perl');
+    my ($ppo, $pprc) = $runi->("$pkp/install.sh", {PATH => "$pb:$ENV{PATH}"}, '--settings', $pset, '--dest', "$ih/guard-perl", '--root', $ir1);
+    my @ppc = $cmdsof->($pset); my $pruns = $slurp->($plog) // '';
+    check('installer: with no /usr/bin/perl, install.sh compiles the files and runs the self-test with the first perl on PATH, and writes that perl into every hook command', $pok && $pprc == 0 && @ppc == $ncmd && !grep({ index($_, "[ -x $pb/perl ]") < 0 || index($_, "exec $pb/perl \"") < 0 || index($_, '/usr/bin/perl') >= 0 } @ppc) && $pruns =~ m{^-c \S*/code-guard-main\.pl$}m && $pruns =~ m{^\S*/selftest\.pl \S}m, ($pok ? '' : 'install.sh has no perl=/usr/bin/perl line; ') . "rc=$pprc commands " . scalar(@ppc) . " of $ncmd; " . substr($ppc[0] // '', 0, 200) . "; perl runs: $pruns; $ppo");
+    my $nset = "$ih/settings-noperl.json"; open(my $nsh, '>', $nset) or die; print $nsh '{"theme":"dark"}'; close $nsh;
+    my ($pkn, $nok) = $pkcopy->('inst-pkg-noperl', 'perl=/usr/bin/perl', 'perl=/nonexistent/cg-selftest/perl', 'command -v perl', 'command -v cg-selftest-no-perl');
+    my ($npo, $nprc) = $runi->("$pkn/install.sh", {}, '--settings', $nset, '--dest', "$ih/guard-noperl", '--root', $ir1);
+    check('installer: with no /usr/bin/perl and no perl on PATH, install.sh stops before it copies anything, and says why', $nok && $nprc != 0 && !-e "$ih/guard-noperl" && ($slurp->($nset) // '') eq '{"theme":"dark"}' && $npo =~ /no perl to run the guard/, ($nok ? '' : 'install.sh has no perl=/usr/bin/perl line or no command -v perl; ') . "rc=$nprc $npo");
+    # Windows without Git Bash (X3): Claude Code runs the hook commands in PowerShell there, where they fail, and a pre-tool hook that fails blocks its call,
+    # so install.sh refuses. A copy of install.sh that sees a Windows system name and no git.exe of Git for Windows stands for that system, with
+    # CLAUDE_CODE_GIT_BASH_PATH unset, naming a bash.exe that is not there, and naming a file that is no bash
+    my ($pkw, $wok) = $pkcopy->('inst-pkg-nogitbash', '"$(uname -s)"', '"MINGW64_NT-cg-selftest"', '/cmd/git.exe', '/cmd/cg-selftest-no-git.exe');
+    my $xset = "$ih/settings-nogitbash.json"; open(my $xsh, '>', $xset) or die; print $xsh '{"theme":"dark"}'; close $xsh; my @xbad;
+    for my $gbp (undef, '/nonexistent/cg-selftest/bash.exe', '/usr/bin/env') {
+      my ($o, $rc) = $runi->("$pkw/install.sh", {defined $gbp ? (CLAUDE_CODE_GIT_BASH_PATH => $gbp) : ()}, '--settings', $xset, '--dest', "$ih/guard-nogitbash", '--root', $ir1);
+      push @xbad, (defined $gbp ? "CLAUDE_CODE_GIT_BASH_PATH=$gbp: " : '') . "rc=$rc $o" unless $rc != 0 && $o =~ /needs Git for Windows/ && $o =~ /PowerShell/ && $o =~ /Nothing was copied/ }
+    check('installer: on Windows without Git Bash (no git.exe of Git for Windows, and no CLAUDE_CODE_GIT_BASH_PATH naming a bash that is there) install.sh refuses, says why, and copies and changes nothing', $wok && !@xbad && !-e "$ih/guard-nogitbash" && ($slurp->($xset) // '') eq '{"theme":"dark"}', ($wok ? '' : 'install.sh has no "$(uname -s)" or no /cmd/git.exe; ') . join(' | ', @xbad));
+    if ($onwin) {   # the way out the refusal names: CLAUDE_CODE_GIT_BASH_PATH naming this Git Bash's bash.exe
+      my $gbx = $wform->('/usr/bin/bash.exe') =~ s{/}{\\}gr;
+      my ($go2, $grc2) = $runi->("$pkw/install.sh", {CLAUDE_CODE_GIT_BASH_PATH => $gbx}, '--settings', $xset, '--dest', "$ih/guard-gitbashpath", '--root', $ir1);
+      check('installer, Windows: ... and installs when CLAUDE_CODE_GIT_BASH_PATH names a bash.exe that is there', $wok && $grc2 == 0 && -e "$ih/guard-gitbashpath/code-guard.pl" && $cmdsof->($xset) == $ncmd, "CLAUDE_CODE_GIT_BASH_PATH=$gbx rc=$grc2 $go2");
+    }
+    # Windows (W8): under Git Bash, install.sh gives Python (a Windows program there) the guard folder and the root as C:/x. The hook commands then hold
+    # the guard folder as Git Bash writes it (/c/x: the hooks run in Git Bash, and its perl opens the launcher) and the root as Claude Code sends it, with
+    # / for each backslash (D:/x); the check that runs when the launcher is missing also takes the root's Windows spellings, in any letter case.
+    # Rendered here from Windows paths on every system, and that check run by bash with the hook input as Claude Code on Windows writes it
+    my ($wo, $wrc) = $rcmd->($sn, 'C:/cg-selftest/guard', '--root', 'D:/cg-selftest/Root');
+    my %wcm = do { my $d = eval { $J->decode($wo) }; ref $d eq 'HASH' && ref $d->{hooks} eq 'HASH' ? map { my $ev = $_; ($ev => [map { $_->{command} // '' } map { @{$_->{hooks} // []} } @{$d->{hooks}{$ev}}]) } keys %{$d->{hooks}} : () };
+    my @wall = map { @$_ } values %wcm; my @wpre = (@{$wcm{PreToolUse} // []}, @{$wcm{PreSkillShellCommand} // []});
+    my ($wkf, $wrk) = $keypart->($wo); my $wgk = $rootkey->('D:/cg-selftest/Root', 'MSWin32');
+    check('render, Windows: for a guard folder and a root on a drive, the hook commands hold the guard folder as Git Bash writes it (/c/...) and the root as Claude Code sends it (D:/...), and the three pre-tool commands compare the session\'s folder by its path key with the root\'s (d:/..., the guard\'s cg_path_key of the root on Windows); nothing else changes', $wrc == 0 && @wall == $ncmd && @wpre == 3 && $wrk eq 'd:/cg-selftest/root' && $wrk eq $wgk && !grep({ index($_, 'G=/c/cg-selftest/guard;') != 0 || index($_, ' --root D:/cg-selftest/Root ') < 0 } @wall) && !grep({ index($_, q{| tr A-Z a-z); case "${k:-$CLAUDE_PROJECT_DIR/ $c}" in d:/cg-selftest/root/*|*'"cwd":"d:/cg-selftest/root/'*}) < 0 } @wpre) && $wo eq $fill->('/c/cg-selftest/guard', 'D:/cg-selftest/Root', '/usr/bin/perl', $wkf, $wgk), "rc=$wrc commands " . scalar(@wall) . "; key $wrk, the guard's $wgk; " . substr($wpre[0] // $wo, 0, 400));
+    my $hin = sub { my ($cwd, $sp) = @_; (my $j = $cwd) =~ s/\\/\\\\/g; return '{"session_id":"cg-selftest-w8","transcript_path":"x","cwd"' . ($sp ? ': ' : ':') . qq{"$j"} . ',"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}' };
+    my $brun = sub {   # SH (default /bin/bash) -c CMD with INPUT on stdin, CLAUDE_PROJECT_DIR set to PD (unset when PD is undef), and PATH set to PATH when given
+      my ($cmd, $input, $pd, $sh, $path) = @_; my $inf = "$ih/w8-input.json"; open(my $fh, '>', $inf) or die; print $fh $input; close $fh;
+      delete local $ENV{CLAUDE_PROJECT_DIR}; local @ENV{defined $pd ? ('CLAUDE_PROJECT_DIR') : ()} = defined $pd ? ($pd) : ();
+      local $ENV{PATH} = defined $path ? $path : $ENV{PATH};
+      my $x = qx(@{[quotemeta($sh // '/bin/bash')]} -c @{[quotemeta $cmd]} < @{[quotemeta $inf]} 2>&1); return ($x, $? >> 8) };
+    my $wp = $wcm{PreToolUse}[0] // ''; my (@win, @wout);
+    for my $c ([q{D:\cg-selftest\Root\sub}], [q{D:\cg-selftest\Root}], [q{d:\CG-SELFTEST\root\sub}], [q{D:/cg-selftest/Root/sub}], [q{D:\cg-selftest\Root\sub}, 1],
+               [q{D:/cg-selftest\Root\sub}], [q{D://cg-selftest//Root/sub}], [q{/cygdrive/d/cg-selftest/Root/sub}], [q{/d/cg-selftest/Root}], [q{\\\\?\D:\cg-selftest\Root\sub}], [q{\\\\.\d:\cg-selftest\root}],
+               [q{C:\elsewhere}, 0, q{D:\cg-selftest\Root\sub}], [q{C:\elsewhere}, 0, q{D:\cg-selftest\Root}], [q{C:\elsewhere}, 0, '/d/cg-selftest/Root'], [q{C:\elsewhere}, 0, '/cygdrive/d/cg-selftest/Root/sub'], [q{C:\elsewhere}, 0, 'd:/CG-selftest/ROOT']) {
+      my ($o, $rc) = $brun->($wp, $hin->($c->[0], $c->[1]), $c->[2]); push @win, $c->[0] . ($c->[1] ? ' (with ": ")' : '') . (defined $c->[2] ? " (project $c->[2])" : '') . " rc=$rc $o" unless $rc == 0 && $o =~ /"permissionDecision":"deny"/ }
+    for my $c ([q{D:\cg-selftest\Rootx\sub}], [q{C:\elsewhere}], [q{E:\cg-selftest\Root\sub}], [q{\\\\server\share\cg-selftest\Root}], [q{C:\elsewhere}, 0, q{D:\cg-selftest\Rootx}], [q{C:\elsewhere}, 0, '/cygdrive/d/cg-selftest/Rootx']) {
+      my ($o, $rc) = $brun->($wp, $hin->($c->[0], $c->[1]), $c->[2]); push @wout, $c->[0] . (defined $c->[2] ? " (project $c->[2])" : '') . " rc=$rc $o" unless $rc == 0 && $o eq '' }
+    check('fallback, Windows: with the launcher missing, a call is blocked when the session\'s folder is the root or under it in any spelling the guard\'s path key takes as the root: the cwd D:\x\sub, D:\x, in other letter case, D:/x/sub, with mixed and with doubled separators, /cygdrive/d/x/sub, /d/x, \\\\?\D:\x\sub and \\\\.\d:\x, and "cwd": with a space; CLAUDE_PROJECT_DIR D:\x\sub, D:\x, /d/x, /cygdrive/d/x/sub and D:/X in other letter case', $wrc == 0 && $wp ne '' && !@win, 'not blocked: ' . join('; ', @win));
+    check('fallback, Windows: ... and not when it is outside the root: the cwd D:\xy\sub, C:\elsewhere, E:\x\sub (another drive) and \\\\server\share\x; CLAUDE_PROJECT_DIR D:\xy and /cygdrive/d/xy', $wrc == 0 && $wp ne '' && !@wout, join('; ', @wout));
+    my ($wso, $wsrc) = $brun->($wcm{PreSkillShellCommand}[0] // '', $hin->(q{D:\cg-selftest\Root\sub}));
+    check('fallback, Windows: a skill\'s shell command under the root is blocked too, with both forms of the answer', $wrc == 0 && $wsrc == 0 && $wso =~ /"permissionDecision":"deny"/ && $wso =~ /"decision":"block"/, "rc=$wsrc $wso");
+    my ($wto, $wtrc) = $brun->($wcm{Stop}[0] // '', $hin->(q{D:\cg-selftest\Root\sub}));
+    check('fallback, Windows: Stop never blocks, under the root either', $wrc == 0 && ($wcm{Stop}[0] // '') ne '' && $wtrc == 0 && $wto eq '', "rc=$wtrc $wto");
+    # the same check made for macOS and for Linux (render --os), run by sh as Claude Code runs hooks there, from the root as the commands hold it: on
+    # macOS the letter case does not count, on Linux it does; the root's key is the guard's own cg_path_key of it on that system
+    my $fr = "$ih/Fb-Root"; mkdir $fr;
+    for my $f (['darwin', 'macOS'], ['linux', 'Linux']) {
+      my ($os, $name) = @$f; my ($fo, $frc) = $rcmd->($sn, $rd, '--root', $fr, '--os', $os);
+      my $fp = do { my $d = eval { $J->decode($fo) }; eval { $d->{hooks}{PreToolUse}[0]{hooks}[0]{command} } // '' }; my ($frt) = $fp =~ / --root (\S+) /; $frt //= '';
+      my (undef, $frk) = $keypart->($fo); my $fgk = $rootkey->($frt, $os); my $dbl = $frt =~ s{/}{//}gr;
+      my @in = $os eq 'darwin'
+        ? (["$frt/sub"], [uc "$frt/sub"], [lc $frt], ["$dbl//sub"], ["$frt/sub", 1], ['/elsewhere', 0, lc $frt], ['/elsewhere', 0, uc "$frt/sub"])
+        : (["$frt/sub"], [$frt], ["$dbl//sub"], ["$frt/sub", 1], ['/elsewhere', 0, $frt], ['/elsewhere', 0, "$dbl/sub"]);
+      my @out = $os eq 'darwin'
+        ? (["${frt}x/sub"], ['/elsewhere'], ['/elsewhere', 0, "${frt}x"])
+        : ([lc($frt) . '/sub'], [uc $frt], ["${frt}x/sub"], ['/elsewhere'], ['/elsewhere', 0, lc $frt]);
+      my (@fin, @fout);
+      for my $c (@in) { my ($o, $rc) = $brun->($fp, $hin->($c->[0], $c->[1]), $c->[2], '/bin/sh'); push @fin, $c->[0] . ($c->[1] ? ' (with ": ")' : '') . (defined $c->[2] ? " (project $c->[2])" : '') . " rc=$rc $o" unless $rc == 0 && $o =~ /"permissionDecision":"deny"/ }
+      for my $c (@out) { my ($o, $rc) = $brun->($fp, $hin->($c->[0], $c->[1]), $c->[2], '/bin/sh'); push @fout, $c->[0] . (defined $c->[2] ? " (project $c->[2])" : '') . " rc=$rc $o" unless $rc == 0 && $o eq '' }
+      check("fallback, $name: the commands made for $name (render --os $os) compare the session's folder by its path key with the root's, the guard's cg_path_key of the root there; with the launcher missing a call is blocked under the root " . ($os eq 'darwin' ? 'in any letter case' : 'in its own letter case') . ', with doubled separators, in the cwd (also with ": ") and in CLAUDE_PROJECT_DIR', $frc == 0 && $fp ne '' && $frt ne '' && $frk ne '' && $frk eq $fgk && !@fin, "rc=$frc key $frk, the guard's $fgk; not blocked: " . join('; ', @fin));
+      check("fallback, $name: ... and not outside it: a folder beside the root and another folder" . ($os eq 'linux' ? ', and the root in other letter case, another folder on Linux' : ''), $frc == 0 && $fp ne '' && $frt ne '' && !@fout, join('; ', @fout));
+    }
+    # with no tr, sed or cat on PATH the key cannot be made, and the check falls back to the folder as it is written, as before the key: a call is still
+    # blocked when CLAUDE_PROJECT_DIR is under the root as the commands spell it (closed there, not open), and still not elsewhere
+    { my ($o, $rc) = $brun->($wp, '', 'D:/cg-selftest/Root/sub', '/bin/bash', "$ih/no-tools"); my ($o2, $rc2) = $brun->($wp, '', 'C:/elsewhere', '/bin/bash', "$ih/no-tools");
+      check('fallback: with no tr, sed or cat on PATH, a call is still blocked when CLAUDE_PROJECT_DIR is under the root as the commands spell it, and still not elsewhere', $wrc == 0 && $wp ne '' && $rc == 0 && $o =~ /"permissionDecision":"deny"/ && $rc2 == 0 && $o2 !~ /permissionDecision/, "under the root: rc=$rc $o | elsewhere: rc=$rc2 $o2") }
+    if ($onwin) {
+      # with no --settings, --dest or --root, install.sh on Windows takes ~ from USERPROFILE, as Claude Code does, not from HOME; the PreToolUse command
+      # it writes, run by bash with a call under the root, reaches the launcher (the check for a missing launcher would block that call)
+      my ($wh, $ph) = ("$ih/win-home", "$ih/posix-home"); mkdir $_ for $wh, $ph, "$wh/Code", "$wh/Code/proj";
+      my %wenv = (HOME => $ph, USERPROFILE => $wform->($wh)); my ($dio, $dirc) = $runi->("$pk/install.sh", \%wenv);
+      my $wset = "$wh/.claude/settings.json"; my @dc = $cmdsof->($wset);
+      check('installer, Windows: with no options the hooks go into %USERPROFILE%\.claude\settings.json, made for the guard folder %USERPROFILE%\.claude\code-guard and the root %USERPROFILE%\Code, and nothing goes under HOME', $dirc == 0 && @dc == $ncmd && !grep({ !$holds->($_, "$wh/.claude/code-guard", "$wh/Code") } @dc) && !-e "$ph/.claude", "rc=$dirc commands " . scalar(@dc) . " of $ncmd; " . substr($dc[0] // '', 0, 200) . "; $dio");
+      my ($dpre) = grep { /code-guard\.pl" pre / } @dc;
+      my ($lo, $lrc) = $brun->($dpre // '', $hin->($wform->("$wh/Code/proj") =~ s{/}{\\}gr), $wform->("$wh/Code") =~ s{/}{\\}gr);
+      check('installer, Windows: the PreToolUse command it wrote, run by bash with a call under the root, finds the launcher in the guard folder (the check for a missing launcher would block the call)', defined $dpre && $lrc == 0 && $lo !~ /its launcher \S+ is missing/, "rc=$lrc $lo");
+      my ($duo, $durc) = $runi->("$wh/.claude/code-guard/uninstall.sh", \%wenv);
+      check('uninstaller, Windows: with no options it takes the hooks out of %USERPROFILE%\.claude\settings.json', $durc == 0 && -e $wset && !$cmdsof->($wset) && !-e "$ph/.claude", "rc=$durc $duo");
+    } else { skip_section('installer, Windows', 'the folders install.sh takes from USERPROFILE, and its hook command run by Git Bash, are checked on Windows only') }
     # the options in the code-guard commands are checked when the hook commands are made: a name code-guard does not know stops render, and install.sh before it copies anything
     (my $bad = $tm) =~ s{(--state \\"\$G/state\\")}{$1 --held-minuts 30}g; my $bf = "$ih/bad-option.json"; open(my $bfh, '>', $bf) or die; print $bfh $bad; close $bfh;
     my ($bo, $brc) = $rcmd->($bf, $rd, '--root', $rr);
@@ -3101,6 +3307,126 @@ EOD
     my ($idest2, $iset2) = ("$ih/guard-bad", "$ih/settings-bad.json"); open(my $s2h, '>', $iset2) or die; print $s2h '{"theme":"dark"}'; close $s2h;
     my ($io, $irc) = do { local $ENV{HOME} = $ih; my $c = join(' ', map { quotemeta } '/bin/bash', "$pk2/install.sh", '--settings', $iset2, '--dest', $idest2, '--root', $ir1) . ' 2>&1'; my $x = qx($c); ($x, $? >> 8) };
     check('options: install.sh with such a snippet stops before it copies anything: no guard folder is made and the settings file is unchanged', $irc != 0 && !-e $idest2 && $slurp->($iset2) eq '{"theme":"dark"}' && $io =~ /--held-minuts/ && $io =~ /nothing was copied/, "rc=$irc $io");
+    # a settings file is read with or without a UTF-8 byte-order mark, which Windows editors write, and one that can't be read as JSON stops install.sh before it compiles, tests or copies anything (F30)
+    my $sfile = sub { my ($name, $body) = @_; my $f = "$ih/$name"; open(my $fh, '>:raw', $f) or die "$f: $!"; print $fh $body; close $fh; return $f };
+    my $instf = sub { my ($set, $dst) = @_; local $ENV{HOME} = $ih; my $c = join(' ', map { quotemeta } '/bin/bash', "$pk/install.sh", '--settings', $set, '--dest', $dst, '--root', $ir1) . ' 2>&1'; my $x = qx($c); return ($x, $? >> 8) };
+    my $bomset = $sfile->('settings-bom.json', "\xEF\xBB\xBF" . '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]}]}}');
+    my ($bmo, $bmrc) = $instf->($bomset, "$ih/guard-bom"); my $bmtext = $slurp->($bomset) // ''; my $bms = eval { $J->decode($bmtext) } // {};
+    check('installer: a settings file that starts with a UTF-8 byte-order mark gets the hooks and keeps what it held', $bmrc == 0 && ($bms->{theme} // '') eq 'dark' && $bmtext =~ /echo mine/ && $bmtext =~ /code-guard\.pl/, "rc=$bmrc $bmo");
+    my $brk = '{"theme": "dark",'; my $brkset = $sfile->('settings-broken.json', $brk);
+    my ($bko, $bkrc) = $instf->($brkset, "$ih/guard-broken");
+    check('installer: a settings file that is not JSON stops install.sh before it compiles, tests or copies anything: no guard folder is made, the file is unchanged, and the output names the file', $bkrc != 0 && !-e "$ih/guard-broken" && ($slurp->($brkset) // '') eq $brk && $bko =~ /settings-broken\.json/ && $bko =~ /nothing was copied/, "rc=$bkrc $bko");
+    # INSTALL.md's one-line removal, for when the guard folder is gone, on a settings file that gained a byte-order mark after the install
+    my ($oneline) = ($slurp->("$dir/INSTALL.md") // '') =~ /^\s*(python3 -c 'import json,os,sys,shutil;.+)$/m;
+    my $oh = "$ih/oneline-home"; mkdir $oh; mkdir "$oh/.claude"; my $oset = "$oh/.claude/settings.json";
+    open(my $ofh, '>:raw', $oset) or die; print $ofh "\xEF\xBB\xBF" . '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]},{"hooks":[{"type":"command","command":"G=/x; exec /usr/bin/perl \"$G/code-guard.pl\" stop"}]}]}}'; close $ofh;
+    my $olcmd = $oneline; $olcmd =~ s/^python3 /join(' ', @py) . ' '/e if defined $olcmd && $py[0] ne 'python3';   # on Windows the command as it would be typed with the Python there
+    my ($olo, $olrc) = defined $oneline ? do { local $ENV{HOME} = $oh; delete local $ENV{CLAUDE_CONFIG_DIR}; my $x = qx(/bin/bash -c @{[quotemeta $olcmd]} 2>&1); ($x, $? >> 8) } : ('INSTALL.md has no one-line removal command', -1);
+    my $oltext = $slurp->($oset) // ''; my $ols = eval { $J->decode($oltext) } // {};
+    check('installer: INSTALL.md\'s one-line removal works on a settings file that starts with a byte-order mark: the code-guard hook goes, the rest stays, and a copy of the old file is kept', $olrc == 0 && ($ols->{theme} // '') eq 'dark' && $oltext =~ /echo mine/ && $oltext !~ /code-guard\.pl/ && -e "$oset.before-code-guard-removal", "rc=$olrc $olo");
+    # CLAUDE_CONFIG_DIR (F10): when it is set, Claude Code reads its settings from that folder instead of ~/.claude, so install.sh and uninstall.sh with no
+    # --settings work on the settings.json there; with it unset, on ~/.claude/settings.json as before. INSTALL.md's one-line removal does the same
+    my $cfgw = sub { $onwin ? ($wform->($_[0]) =~ s{/}{\\}gr) : $_[0] };   # a folder as its user would set it in CLAUDE_CONFIG_DIR: on Windows C:\x
+    my ($cha, $chc, $cdir) = ("$ih/cfg-home-a", "$ih/cfg-home-c", "$ih/cfg-dir"); mkdir $_ for $cha, $chc, "$chc/.claude", $cdir;   # ~/.claude is there once Claude Code has run
+    my %cenv = (HOME => $cha, ($onwin ? (USERPROFILE => $wform->($cha)) : ()), CLAUDE_CONFIG_DIR => $cfgw->($cdir));
+    my ($cao, $carc) = $runi->("$pk/install.sh", \%cenv, '--dest', "$ih/guard-cfg", '--root', $ir1);
+    my ($cco, $ccrc) = $runi->("$pk/install.sh", {HOME => $chc, ($onwin ? (USERPROFILE => $wform->($chc)) : ())}, '--dest', "$ih/guard-cfg-c", '--root', $ir1);
+    my @cfa = $cmdsof->("$cdir/settings.json"); my @cfc = $cmdsof->("$chc/.claude/settings.json");
+    check('installer: with no --settings, install.sh puts the hooks into the settings.json of CLAUDE_CONFIG_DIR when that is set, and writes nothing under ~/.claude; with it unset, into ~/.claude/settings.json', $carc == 0 && @cfa == $ncmd && !-e "$cha/.claude" && $ccrc == 0 && @cfc == $ncmd, "set: rc=$carc commands " . scalar(@cfa) . (-e "$cha/.claude" ? ', and ~/.claude was written' : '') . "; $cao | unset: rc=$ccrc commands " . scalar(@cfc) . "; $cco");
+    my ($cuo, $curc) = $runi->("$ih/guard-cfg/uninstall.sh", \%cenv);
+    check('uninstaller: with no --settings, uninstall.sh takes the hooks out of the settings.json of CLAUDE_CONFIG_DIR when that is set', $curc == 0 && -e "$cdir/settings.json" && !$cmdsof->("$cdir/settings.json") && !-e "$cha/.claude", "rc=$curc $cuo");
+    my ($ocfg, $ohome) = ("$ih/oneline-cfg", "$ih/oneline-home2"); mkdir $_ for $ocfg, $ohome, "$ohome/.claude";
+    my $hooked = '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]},{"hooks":[{"type":"command","command":"G=/x; exec /usr/bin/perl \"$G/code-guard.pl\" stop"}]}]}}';
+    for my $f ("$ocfg/settings.json", "$ohome/.claude/settings.json") { open(my $fh, '>', $f) or die "$f: $!"; print $fh $hooked; close $fh }
+    my ($o2o, $o2rc) = defined $olcmd ? do { local $ENV{HOME} = $ohome; local $ENV{CLAUDE_CONFIG_DIR} = $cfgw->($ocfg); my $x = qx(/bin/bash -c @{[quotemeta $olcmd]} 2>&1); ($x, $? >> 8) } : ('INSTALL.md has no one-line removal command', -1);
+    my $o2text = $slurp->("$ocfg/settings.json") // '';
+    check('installer: INSTALL.md\'s one-line removal works on the settings.json of CLAUDE_CONFIG_DIR when that is set (the code-guard hook goes, the rest stays) and leaves ~/.claude/settings.json alone', $o2rc == 0 && $o2text =~ /echo mine/ && $o2text !~ /code-guard\.pl/ && ($slurp->("$ohome/.claude/settings.json") // '') eq $hooked, "rc=$o2rc $o2o");
+    # uninstall.sh --purge (F9) deletes the guard folder only when no settings file still runs the guard in it: without the folder those hooks find
+    # no launcher, and the pre-tool ones block every call they gate. install.sh notes each settings file it puts hooks into, in the guard folder
+    my $f9h = "$ih/f9-home"; mkdir $_ for $f9h, "$f9h/.claude"; my %f9e = (HOME => $f9h, ($onwin ? (USERPROFILE => $wform->($f9h)) : ()));
+    my ($f9x, $f9y, $f9d) = ("$ih/f9-x.json", "$ih/f9-y.json", "$f9h/.claude/code-guard");   # the guard folder each script takes when given none
+    for my $f ($f9x, $f9y) { open(my $fh, '>', $f) or die "$f: $!"; print $fh '{"theme":"dark"}'; close $fh }
+    my ($f9o1, $f9r1) = $runi->("$pk/install.sh", \%f9e, '--settings', $f9x, '--root', $ir1);
+    my ($f9o2, $f9r2) = $runi->("$f9d/uninstall.sh", \%f9e, '--purge');   # on the default settings file, which has no hooks
+    check('uninstaller: --purge keeps the guard folder, names the settings file and exits 1 while a settings file install.sh put hooks into still runs the guard there (installed with --settings, purged without it)', $f9r1 == 0 && $f9r2 != 0 && -e "$f9d/code-guard.pl" && $cmdsof->($f9x) == $ncmd && $f9o2 =~ /f9-x\.json/ && $f9o2 =~ /kept /, "install rc=$f9r1; purge rc=$f9r2 $f9o2");
+    my ($f9o3, $f9r3) = $runi->("$pk/install.sh", \%f9e, '--settings', $f9y, '--root', $ir1);
+    my ($f9o4, $f9r4) = $runi->("$f9d/uninstall.sh", \%f9e, '--settings', $f9y, '--purge');
+    check('uninstaller: ... and when the hooks it took out were not the only ones (installed into two settings files, purged from one)', $f9r3 == 0 && $f9r4 != 0 && -e "$f9d/code-guard.pl" && !$cmdsof->($f9y) && $cmdsof->($f9x) == $ncmd && $f9o4 =~ /f9-x\.json/, "install rc=$f9r3; purge rc=$f9r4 $f9o4");
+    # F5's class in --purge: a hook may spell the guard folder another way than the folder uninstall.sh is given (separators doubled, a . at the end,
+    # and where the letter case does not count, other letter case); it runs the guard there all the same, by the guard's path key
+    my $f9a = Cwd::abs_path($f9d) // $f9d; $f9a = $wform->($f9a) =~ s{/}{\\}gr if $onwin;   # the guard folder; on Windows as Windows writes it
+    my $f9sp = sub { my $s = ($_[0] =~ s{([/\\])}{$1$1}gr) . ($onwin ? '\\.' : '/.'); return ($onwin || $^O eq 'darwin') ? uc $s : $s };
+    my $f9hook = sub { $J->encode({hooks => {Stop => [{hooks => [{type => 'command', command => qq{G=$_[0]; exec /usr/bin/perl "\$G/code-guard.pl" stop}}]}]}}) };
+    my $f9def = "$f9h/.claude/settings.json";   # the settings file uninstall.sh --purge reads besides --settings
+    my ($f9o6, $f9r6) = $runi->("$f9d/uninstall.sh", \%f9e, '--settings', $f9x);   # X without hooks, so that only the hook below runs the guard there
+    open(my $f9fh, '>', $f9def) or die "$f9def: $!"; print $f9fh $f9hook->($f9sp->($f9a)); close $f9fh;
+    my ($f9o7, $f9r7) = $runi->("$f9d/uninstall.sh", \%f9e, '--settings', $f9x, '--purge');
+    check('uninstaller: ... and when that settings file spells the guard folder another way that the guard\'s path key takes as the same folder (separators doubled, a . at the end, and where the letter case does not count, other letter case)', $f9r6 == 0 && $f9r7 != 0 && -e "$f9d/code-guard.pl" && $f9o7 =~ /settings\.json/ && $f9o7 =~ /kept /, "uninstall rc=$f9r6; purge rc=$f9r7 $f9o7");
+    open($f9fh, '>', $f9def) or die "$f9def: $!"; print $f9fh $f9hook->($f9sp->("${f9a}x")); close $f9fh;   # a hook for the folder beside it: the control below deletes the guard folder all the same
+    my ($f9o5, $f9r5) = $runi->("$pk/uninstall.sh", \%f9e, '--settings', $f9x, '--purge');
+    check('uninstaller: ... and deletes it once no settings file it knows of runs the guard there (the control; a hook for the folder beside it, in another spelling, does not count)', $f9r5 == 0 && !-e $f9d && !$cmdsof->($f9x) && !$cmdsof->($f9y), "purge rc=$f9r5 $f9o5");
+    # merge-settings.py inuse, which --purge asks, against the guard's cg_path_key: a hook that spells the guard folder each way below runs the guard there
+    # exactly when the guard's key of that spelling is the folder's key (on Windows also \\?\, \\.\, /cygdrive/d, /d, D:x and UNC forms)
+    { my $kd = "$ih/f9-keydir"; mkdir $kd; my $ka = Cwd::abs_path($kd) // $kd; my $kw = $onwin ? $wform->($ka) : $ka; (my $kb = $kw) =~ s{/}{\\}g; my ($kn) = $kw =~ m{([^/]+)\z};
+      my @sp = ("$kw/sub/..", "$kw/./", "/$kw", uc $kw, lc $kw, "${kw}x", "$kw/..", "$kw/../$kn", "inst-home/$kn");
+      push @sp, ("\\\\?\\$kb", "\\\\.\\$kb", lc($kb) . '\\.', '/cygdrive/' . lc(substr($kw, 0, 1)) . substr($kw, 2), '/' . lc(substr($kw, 0, 1)) . substr($kw, 2), substr($kw, 0, 2) . substr($kw, 3), "\\\\server\\share" . substr($kb, 2), '//?/UNC/server/share' . substr($kw, 2)) if $onwin;
+      my ($kos, $kdest, @gk) = $gkey->($onwin ? '/' . lc(substr($kw, 0, 1)) . substr($kw, 2) : $ka, @sp);   # the folder as the hook commands hold it, then each spelling
+      my $kf = "$ih/f9-key.json"; my (@kbad, %kseen);
+      for my $i (0 .. $#sp) {
+        open(my $fh, '>', $kf) or die "$kf: $!"; print $fh $f9hook->($sp[$i]); close $fh;
+        my $c = $pycmd->($mg, 'inuse', $kd, $kf) . ' 2>&1'; my $o = qx($c); my $x = $? >> 8; my $found = $x == 1 && $o =~ /still run the guard/;
+        my $want = defined $gk[$i] && defined $kdest && $gk[$i] eq $kdest ? 1 : 0; $kseen{$want}++;
+        push @kbad, "$sp[$i]: inuse " . ($found ? 'finds it' : $x == 0 ? 'does not' : "rc=$x $o") . ", the guard's key " . ($gk[$i] // 'none') . ' vs ' . ($kdest // 'none') unless $want ? $found : $x == 0 }
+      check('uninstaller: merge-settings.py inuse finds the guard folder in a hook by the same key as the guard\'s cg_path_key, both for spellings the key takes as that folder and for those it does not (. and .., other letter case, doubled separators, a relative path; on Windows also \\\\?\\, \\\\.\\, /cygdrive/d, /d, D:x and UNC forms)', !@kbad && $kseen{1} && $kseen{0} && @gk == @sp, scalar(@sp) . ' spellings; ' . join('; ', @kbad)) }
+    # uninstall (F31) takes out only the hooks that run a code-guard launcher, and writes nothing when it takes out nothing: a settings file with no
+    # code-guard hooks stays byte for byte with no backup, a missing one is not made, and a hook that only mentions code-guard.pl stays through install and uninstall
+    my $allcmds = sub { my $s = eval { $J->decode($slurp->($_[0]) // '') }; return () unless ref $s eq 'HASH' && ref $s->{hooks} eq 'HASH'; return map { $_->{command} // '' } map { @{ref $_ eq 'HASH' && ref $_->{hooks} eq 'ARRAY' ? $_->{hooks} : []} } map { @{ref $_ eq 'ARRAY' ? $_ : []} } values %{$s->{hooks}} };
+    my ($f31n, $f31u, $f31d) = ("$ih/f31-none.json", "$ih/f31-user.json", "$ih/guard-f31"); my @f31bad;
+    for my $c (["$ih/f31-plain.json", '{"theme":"dark"}'], ["$ih/f31-empty.json", '']) {   # a file written by hand, and an empty one
+      open(my $fh, '>', $c->[0]) or die "$c->[0]: $!"; print $fh $c->[1]; close $fh;
+      my ($o, $rc) = $runi->("$pk/uninstall.sh", {}, '--settings', $c->[0], '--dest', $f31d); my @bk = glob("$c->[0].code-guard-backup-*");
+      push @f31bad, "$c->[0]: rc=$rc now " . ($slurp->($c->[0]) // 'gone') . "; backups @bk; $o" unless $rc == 0 && -e $c->[0] && ($slurp->($c->[0]) // '') eq $c->[1] && !@bk }
+    check('uninstaller: a settings file with no code-guard hooks, or an empty one, is left byte for byte as it was, and no backup is made', !@f31bad, join(' | ', @f31bad));
+    my ($f31o2, $f31r2) = $runi->("$pk/uninstall.sh", {}, '--settings', $f31n, '--dest', $f31d);
+    check('uninstaller: ... and a settings file that does not exist is not made', $f31r2 == 0 && !-e $f31n, "rc=$f31r2 $f31o2");
+    my $mine = 'echo this hook only mentions code-guard.pl';
+    open(my $f31h, '>', $f31u) or die "$f31u: $!"; print $f31h $J->encode({hooks => {Stop => [{hooks => [{type => 'command', command => $mine}]}]}}); close $f31h;
+    my ($f31o3, $f31r3) = $runi->("$pk/install.sh", {}, '--settings', $f31u, '--dest', $f31d, '--root', $ir1); my @f31i = $allcmds->($f31u);
+    my ($f31o4, $f31r4) = $runi->("$pk/uninstall.sh", {}, '--settings', $f31u, '--dest', $f31d); my @f31left = $allcmds->($f31u);
+    check('installer, uninstaller: a hook that only mentions code-guard.pl is kept by install and by uninstall; only the hooks that run the launcher come and go', $f31r3 == 0 && $f31r4 == 0 && scalar(grep { $_ eq $mine } @f31i) == 1 && @f31i == $ncmd + 1 && "@f31left" eq $mine, "install rc=$f31r3, " . scalar(@f31i) . " commands; uninstall rc=$f31r4, left: @f31left; $f31o3 $f31o4");
+    # the install gate and the way back (F40): a package whose self-test fails is not installed, and an install then an uninstall give back the
+    # settings file byte for byte, also through a symbolic link (the file Python writes: indent 2, a newline at the end)
+    my ($pkf) = $pkcopy->('inst-pkg-failtest'); open(my $ftf, '>', "$pkf/selftest.pl") or die; print $ftf "#!/usr/bin/perl\nprint qq{3 passed, 1 failed\\n}; exit 1;\n"; close $ftf;
+    my $ftset = "$ih/settings-failtest.json"; open(my $fth, '>', $ftset) or die; print $fth '{"theme":"dark"}'; close $fth;
+    my ($fto, $ftrc) = $runi->("$pkf/install.sh", {}, '--settings', $ftset, '--dest', "$ih/guard-failtest", '--root', $ir1);
+    check('installer: when the self-test fails, install.sh stops before it copies anything: no guard folder is made, the settings file is unchanged, and it says the self-test failed', $ftrc != 0 && !-e "$ih/guard-failtest" && ($slurp->($ftset) // '') eq '{"theme":"dark"}' && $fto =~ /self-test failed/, "rc=$ftrc $fto");
+    my $pre = qq({\n  "theme": "dark",\n  "hooks": {\n    "Stop": [\n      {\n        "hooks": [\n          {\n            "type": "command",\n            "command": "echo mine"\n          }\n        ]\n      }\n    ]\n  },\n  "permissions": {\n    "allow": [\n      "Bash(ls)"\n    ]\n  }\n}\n);
+    my $rtm = "$ih/f40-merged.json"; open(my $rth, '>', $rtm) or die; print $rth $pre; close $rth;
+    my ($rti, $rtir) = $runi->("$pk/install.sh", {}, '--settings', $rtm, '--dest', "$ih/guard-f40", '--root', $ir1); my $rtmid = $cmdsof->($rtm);
+    my ($rtu, $rtur) = $runi->("$pk/uninstall.sh", {}, '--settings', $rtm, '--dest', "$ih/guard-f40");
+    check('installer, uninstaller: an install then an uninstall give back a settings file that held hooks and settings of its own, byte for byte', $rtir == 0 && $rtmid == $ncmd && $rtur == 0 && ($slurp->($rtm) // '') eq $pre, "install rc=$rtir ($rtmid commands), uninstall rc=$rtur; now: " . substr($slurp->($rtm) // 'gone', 0, 300));
+    my ($rtt, $rtl) = ("$ih/f40-target.json", "$ih/f40-link.json"); open($rth, '>', $rtt) or die; print $rth $pre; close $rth;
+    if (my $why = cannot('symlinks')) { skip_section('installer, uninstaller: the round trip through a symbolic link', $why) }   # Git Bash's perl may copy the file instead of linking it
+    else { symlink($rtt, $rtl);
+      my ($rli, $rlir) = $runi->("$pk/install.sh", {}, '--settings', $rtl, '--dest', "$ih/guard-f40", '--root', $ir1); my $rlmid = $cmdsof->($rtt);
+      my ($rlu, $rlur) = $runi->("$pk/uninstall.sh", {}, '--settings', $rtl, '--dest', "$ih/guard-f40");
+      check('installer, uninstaller: ... and through a symbolic link: the link stays a link to the same file, and that file comes back byte for byte', $rlir == 0 && $rlmid == $ncmd && $rlur == 0 && -l $rtl && readlink($rtl) eq $rtt && ($slurp->($rtt) // '') eq $pre, "install rc=$rlir ($rlmid commands), uninstall rc=$rlur; link " . (-l $rtl ? 'kept' : 'gone') . '; now: ' . substr($slurp->($rtt) // 'gone', 0, 300));
+    }
+    # the install gate reads the self-test's last line (F45): no failed check, and at least the passed checks INSTALL.md gives under "Check it"; a skipped
+    # check never counts as passed. A package self-test that exits 0 but whose last line falls short is refused like one that exits 1
+    my $gtry = sub {   # install.sh from a package whose self-test prints LINE (nothing when undef) and exits 0: (output, exit code, guard folder made, settings changed)
+      my ($name, $line) = @_; my ($p) = $pkcopy->("inst-pkg-$name");
+      open(my $fh, '>', "$p/selftest.pl") or die; print $fh "#!/usr/bin/perl\n" . (defined $line ? "print qq{$line\\n};\n" : '') . "exit 0;\n"; close $fh;
+      my $set = "$ih/settings-$name.json"; open($fh, '>', $set) or die; print $fh '{"theme":"dark"}'; close $fh;
+      my ($o, $rc) = $runi->("$p/install.sh", {}, '--settings', $set, '--dest', "$ih/guard-$name", '--root', $ir1);
+      return ($o, $rc, -e "$ih/guard-$name", ($slurp->($set) // '') ne '{"theme":"dark"}') };
+    my $gw = $gwant // 0; my @gbad;
+    for my $c (['gate-failed', "$gw passed, 1 failed"], ['gate-few', '5 passed, 0 failed'], ['gate-silent', undef], ['gate-skips', ($gw - 1) . ' passed, 0 failed, 1 skipped']) {
+      my ($o, $rc, $made, $changed) = $gtry->(@$c);
+      push @gbad, "$c->[0]: rc=$rc" . ($made ? ', guard folder made' : '') . ($changed ? ', settings changed' : '') . " $o" unless $rc != 0 && !$made && !$changed && $o =~ /self-test failed/ }
+    check('installer: install.sh refuses a self-test that exits 0 when its last line shows a failed check, fewer passed checks than INSTALL.md gives, no count at all, or skipped checks standing in for passed ones, and copies and changes nothing', $gw > 0 && !@gbad, "INSTALL.md count $gw; " . join(' | ', @gbad));
+    my ($gco, $gcrc, $gcmade) = $gtry->('gate-ok', "$gw passed, 0 failed, 3 skipped");
+    check('installer: ... and installs when the last line shows 0 failed and at least that many passed, whatever it skipped (the control)', $gw > 0 && $gcrc == 0 && $gcmade, "rc=$gcrc $gco");
   }
 }
 finish();

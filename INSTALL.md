@@ -18,7 +18,7 @@ The folder you install from (the package folder) stays when the installed copy i
 |---|---|
 | code-guard.pl | Launcher: scope check, fast path for post hooks, fail-closed wrapper |
 | code-guard-main.pl | The rules |
-| settings.snippet.json | The hooks block for ~/.claude/settings.json, as a template: the guard folder and the root are the placeholders `@GUARD_DIR@` and `@ROOT@`, filled in when the hooks are installed (`python3 merge-settings.py render` prints the result). Each entry is a short shell command: it runs the launcher when the launcher is there, and otherwise falls back to a built-in check (see "If the guard breaks") |
+| settings.snippet.json | The hooks block for ~/.claude/settings.json, as a template: the guard folder, the root and the perl that runs the guard are the placeholders `@GUARD_DIR@`, `@ROOT@` and `@PERL@`, filled in when the hooks are installed (with `@KEY@` and `@ROOT_KEY@`, by which the check for a missing launcher compares the session's folder with the root as code-guard compares paths: on macOS in any letter case, on Windows also with `\` or `/` and as `D:`, `/d` or `/cygdrive/d`) (`python3 merge-settings.py render` prints the result). Each entry is a short shell command: it runs the launcher when the launcher is there, and otherwise falls back to a built-in check (see "If the guard breaks") |
 | install.sh, uninstall.sh, merge-settings.py | Add or remove the hooks; settings.json is backed up first, and install.sh keeps a copy of every guard file it replaces |
 | selftest.pl | 977 synthetic checks (15 for the rule sets, 80 for the known-readers rule, 295 attack and false-positive cases from the break rounds, from the review of a tool_input that is not an object and from the new state files, listed after __DATA__ (69 are from that review: 46 calls whose tool_input is not an object and 23 controls; 19 protect the new state files and an agent's sidecar file: all 19 are denials, the sidecar one an allow that pinned a known limit until the files the guard reads in the projects folder were protected), 5 checks of the logged reason and of the post and stop hooks on such a call, 148 for rule 1's reads of commits, history, files (blobs and raw contents), trees, comparisons, branch heads and git fetch of a commit: a block at a pinned commit SHA, the once-per-repo hint at a branch, tag or HEAD, the hint for an object the clone lacks, and the calls it leaves alone, run against three throwaway git clones (147, and one for a name read that was recorded and then repeated), 97 for the four softer rules (6 for the possible-call notes, 10 for the External calls line, 13 for the repeat hint, 28 for the approval line and the plain go-ahead, 40 for the held approval and for failures inside the new code), and 87 for the audit fixes (5 for the External calls line, 16 for the workflow relaunch hint, 9 for the clone hint, 6 for the in-flight hint, 20 for failures of the guard's own lock, ledger and state, where the waste rules fail open and the gates stay closed, 22 for stopping a workflow after the stop line, 5 for approval asks that survive notifications and empty replies, 2 for MCP and the other tools, 2 for the workflow advisory), and 127 for the review fixes (38 for approvals: a message of yours that voids one, the end of a held approval on a full or read-only disk or under a held lock, a forged agent file, and prompts Claude schedules for itself, with stopping a workflow after one; 2 for the wording of the External calls nudge; 23 for the clone hint with options, the clone report, the relaunch hint for a large summary and the time budget of rule 1; 15 for a skill's shell commands; 16 for the installer rule; 22 for the seven options; 9 for crashes in the classifying code, the nudge marker and the workflow list on a full disk; 2 for the agent id in the log), and 28 for the changes made for sharing (1 for the snippet being a template, 1 for the spellings in a deny message, 5 for the approval words, 11 for an agent's call that carries its own transcript path (subagents/agent-ID.jsonl or a workflow agent's subagents/workflows/RUN/agent-ID.jsonl) or one under another session's folder: 5 for the stale-approval check, 5 for the stop words of a TaskStop and 1 for the check of who wrote a prompt, and 10 for install.sh and merge-settings.py: the copies it keeps, the hook commands it makes, render), and 42 for the fixes of the known limits (14 for the transcript check that fails closed: no transcript, no prompt row in the 5 seconds, a garbled, unreadable or scrolled-out file, rows JSON::PP can't decode, headless rows and a stop request; 7 for a clone from a local path with --bundle-uri; 10 for the files the guard reads in the projects folder and for which files count as run summaries; 11 for the root in messages and the option check), and 25 for the follow-ups of 2026-12-17 (11 for a call that moves to the background, 5 for the branch and clone hints that read origin/BRANCH and say whether the working tree holds the same file, 4 for big folders in the projects folder, 2 for the verdict row in the log, 2 for the stop words after a void prompt record and 1 for the time of the prompt record), and 1 for keeping gi_could in step with guard_input (a sample path is built from each of guard_input's patterns, read from code-guard-main.pl, and gi_could must hold for every folder from the projects folder down to it), and 27 for the scripts listed in external-tools (the list and its errors, the match, the repeat key, the three classes, the possible-call note, the repeat hint and the External calls line, each with a throwaway guard folder given by --guard-dir) with a throwaway root, state and home folder; runs no commands except the local git, mkdir, cp and chmod on those throwaway folders, bash and python3 on a throwaway copy of install.sh and merge-settings.py, stub scripts it writes in its own temp folder to stand in for a failing, a never answering and a recording git, script files for the external-tools checks that it only classifies and never runs, a driver script there that loads the guard with its clean-up slowed down, another that loads it to ask guard_input and gi_could about sample paths, three forked children that each hold a lock file for 9 seconds, copies of the guard with a crash put in, and runs of the hooks under a file size limit of 0 to stand in for a full disk (the 147, and 5 of the follow-ups, are skipped when /usr/bin/git is missing, 9 other checks when it runs as root, and the 13 about install.sh and merge-settings.py when /bin/bash or python3 is missing) and makes no network calls. Run it as `perl selftest.pl DIR` to test the guard files in DIR; without DIR it tests the installed copy |
 | INSTALL.md | This file |
@@ -26,11 +26,13 @@ The folder you install from (the package folder) stays when the installed copy i
 | CLAUDE.example.md | A generic text of the CLAUDE.md rules the guard assumes, and what each does when it is broken |
 | external-tools | Not in the package: your own list of scripts to count as external calls, kept in the guard folder (see "Counting your own scripts"); install.sh never replaces it |
 
-Requirements: macOS only (README.md, "Platform"); /usr/bin/perl (core modules only), /bin/sh, /bin/bash and python3 for install and
+Requirements: macOS only (README.md, "Platform"); /usr/bin/perl, or else a perl on PATH when you install (core modules only), /bin/sh, /bin/bash and python3 for install and
 uninstall, and /usr/bin/git for rule 1's look into a clone and the settings rule's look at what a git command would rewrite; Claude Code 2.1.332 or later (`onFailure: "block"` needs 2.1.295;
 the PreSkillShellCommand group of the snippet needs 2.1.332: on an older version a skill's shell commands run unguarded, and
 2.1.331 opens each session with a warning dialog about the unknown event). To keep an older version from starting, set the
-managed setting `requiredMinimumVersion` to "2.1.332".
+managed setting `requiredMinimumVersion` to "2.1.332". On Windows, Git for
+Windows: Claude Code runs the hook commands in its Git Bash, and without it in PowerShell, where they fail and block every call they gate,
+so install.sh refuses to install from anywhere but Git Bash (or with CLAUDE_CODE_GIT_BASH_PATH naming the bash.exe Claude Code is to use).
 The hooks run perl without PERL5LIB, PERLLIB, PERL5OPT, PERL_UNICODE and PERLIO: when the environment Claude Code starts
 a hook with sets any of them, the launcher runs itself again without them.
 A lone surrogate escape (one that is not half of a pair) in the hook input is read as U+FFFD instead of stopping the hook.
@@ -48,18 +50,32 @@ From a terminal, in the package folder:
     bash install.sh
 
 The script:
-1. checks that the Perl files compile;
-2. runs selftest.pl on the folder it is in (about 3 minutes, up to 9 on a busy Mac, so run it from a terminal), and stops, with nothing copied and settings.json untouched, if any check fails;
+1. reads the settings file and merges the hooks into it in memory, writing nothing, so that a settings file it can't read as
+   JSON (a UTF-8 byte-order mark at its start is fine) or a snippet it can't install stops it here with nothing changed; then
+   it checks that the Perl files compile;
+2. runs selftest.pl on the folder it is in (about 3 minutes, up to 9 on a busy Mac, so run it from a terminal), and stops, with nothing copied and settings.json untouched, if any check fails: the self-test must exit 0, and its last line must show 0 failed and at least the passed checks given under "Check it" (a skipped check never counts as passed);
 3. copies everything to ~/.claude/code-guard (mode 0700) and creates ~/.claude/code-guard/state; each file is
    copied into a hidden staging folder inside the guard folder first. Before any file is replaced, a copy of each one that is
    about to be goes into ~/.claude/code-guard/backup-before-install-YYYYmmdd-HHMMSS (with -2, -3 and so on when that
    name is taken; mode 0700); the output names that folder, and a first install replaces nothing and makes none. Then each file is
    renamed into place, so no file is ever half written;
-4. makes the hook commands from settings.snippet.json, with the guard folder and the root filled in (letters, digits, . _ - and /
-   only, symbolic links resolved; anything else is refused), backs up ~/.claude/settings.json as
-   settings.json.code-guard-backup-YYYYmmdd-HHMMSS (with -2, -3 and so on when that name is taken), removes any older
+4. makes the hook commands from settings.snippet.json, with the guard folder, the root and the perl filled in (letters, digits,
+   . _ - and / only, symbolic links resolved; anything else is refused). The perl is /usr/bin/perl, or else the first perl on
+   PATH, found when install.sh starts (it is also the perl that compiles the files in step 1 and runs the self-test in step 2).
+   It then backs up the settings file (~/.claude/settings.json, or $CLAUDE_CONFIG_DIR/settings.json when CLAUDE_CONFIG_DIR is set;
+   uninstall.sh takes the same default) as
+   settings.json.code-guard-backup-YYYYmmdd-HHMMSS (with -1, -2 and so on when that name is taken), removes any older
    code-guard hooks, and appends the hook groups. Everything else in the file is kept. If
-   settings.json is a symlink, the file it points to is changed and the link stays.
+   settings.json is a symlink, the file it points to is changed and the link stays. It notes the settings file in
+   ~/.claude/code-guard/settings-files, which uninstall.sh --purge reads.
+
+On Windows, run it from Git Bash, which runs the hooks too. There ~ is %USERPROFILE%, as for Claude Code, so the
+defaults are %USERPROFILE%\.claude\settings.json, %USERPROFILE%\.claude\code-guard and %USERPROFILE%\Code. Python
+for install and uninstall is python3, python or `py -3`, whichever runs Python 3. The hook commands hold the guard folder
+as Git Bash writes it (/c/Users/you/.claude/code-guard) and the root as Claude Code sends it, with / for each
+backslash (C:/Users/you/Code). The modes 0700 and 0600 that install.sh and the guard set (the guard folder, its state
+folders and files) do not hold on Windows: NTFS under Git Bash keeps no Unix mode, and install.sh does not run icacls. The
+guard folder is private there only as far as the permissions of the folder it is in, your user profile, make it.
 
 `--dry-run` prints the merged settings without writing them, but install.sh still runs the self-test and
 copies its files into the guard folder (keeping a copy of the files it replaces, as above), so a dry run of the real script replaces the
@@ -503,7 +519,7 @@ one is logged as "settings/guard change allowed".
 
 ## Where its records are
 
-Everything is under ~/.claude/code-guard/state (folders 0700, files 0600). SID is the
+Everything is under ~/.claude/code-guard/state (folders 0700, files 0600; not on Windows, see "Install (once)"). SID is the
 session id.
 
 | File | What it holds | Deleted |
@@ -642,15 +658,19 @@ Not run live. The first time one of these comes up, look in the guard log (log/g
 - **For one session:** `claude --settings '{"disableAllHooks": true}'`. The docs say this
   applies whatever the project's settings say; it wasn't tested here.
 - **For good**, from a terminal: `bash ~/.claude/code-guard/uninstall.sh`. It backs up settings.json first and
-  keeps the ledgers; add `--purge` to delete ~/.claude/code-guard too.
+  takes out the hooks that run code-guard.pl (never one that only mentions it; a file with none is left as it was, with no
+  backup, and a missing one is not made). It keeps the ledgers; add `--purge` to delete ~/.claude/code-guard too. --purge keeps the folder, names the file and exits 1
+  while a settings file still runs the guard there (the one it worked on, the default one, or one install.sh put hooks into,
+  as listed in ~/.claude/code-guard/settings-files): hooks whose launcher is gone block every call they gate.
 - **If ~/.claude/code-guard is gone:** run uninstall.sh from the package folder, or this
   one line. It removes every hook group that mentions code-guard.pl, keeps
   everything else, and leaves a copy of the old file next to it
   (settings.json.before-code-guard-removal). Tested on copies of two merged settings files:
   the result equals the file before the install, and a symlinked settings.json stays a
-  symlink.
+  symlink. It reads the file with or without a UTF-8 byte-order mark, which Windows editors write, and works on
+  $CLAUDE_CONFIG_DIR/settings.json when CLAUDE_CONFIG_DIR is set, as Claude Code does.
 
-      python3 -c 'import json,os,sys,shutil;p=os.path.realpath(os.path.expanduser(sys.argv[1]));shutil.copy2(p,p+".before-code-guard-removal");d=json.load(open(p));h=d.get("hooks") or {};[h.__setitem__(e,[g for g in h[e] if "code-guard.pl" not in json.dumps(g)]) for e in list(h)];[h.pop(e) for e in [k for k in h if not h[k]]];(d.pop("hooks",None) if not h else None);t=p+".tmp";open(t,"w",encoding="utf-8").write(json.dumps(d,indent=2,ensure_ascii=False)+"\n");os.replace(t,p);print("removed code-guard hooks from",p,"(copy kept at",p+".before-code-guard-removal)")' ~/.claude/settings.json
+      python3 -c 'import json,os,sys,shutil;p=os.path.realpath(os.path.expanduser(sys.argv[1]));shutil.copy2(p,p+".before-code-guard-removal");d=json.load(open(p,encoding="utf-8-sig"));h=d.get("hooks") or {};[h.__setitem__(e,[g for g in h[e] if "code-guard.pl" not in json.dumps(g)]) for e in list(h)];[h.pop(e) for e in [k for k in h if not h[k]]];(d.pop("hooks",None) if not h else None);t=p+".tmp";open(t,"w",encoding="utf-8").write(json.dumps(d,indent=2,ensure_ascii=False)+"\n");os.replace(t,p);print("removed code-guard hooks from",p,"(copy kept at",p+".before-code-guard-removal)")' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
 
 - **Or put back a backup:** the oldest settings.json.code-guard-backup-* is the file as it was
   before the first install.
@@ -725,7 +745,7 @@ to leave a session that is already running.
   doesn't match, or Claude Code names it differently): no agent gets a grant and everything else works;
   an agent that needs write access to these files is judged by your latest message, as before. `agents/AGENT.json`
   in the session's state folder says why for each agent.
-- **The launcher is missing or unreadable, or /usr/bin/perl isn't executable:** each hook
+- **The launcher is missing or unreadable, or the perl the hook commands name isn't executable:** each hook
   command falls back to a built-in check. Inside ~/Code every gated tool is denied, including
   Bash, Write and Edit (and a skill's shell commands, with both forms of the answer), with a message that names the missing file. Outside ~/Code nothing
   is blocked, and UserPromptSubmit, Stop and SubagentStop never block. So recover from a

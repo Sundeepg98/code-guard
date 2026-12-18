@@ -37,18 +37,19 @@ Everything is under `~/.claude/code-guard/state` (folders 0700): a ledger of eac
 
 - macOS (see "Platform" below).
 - Claude Code 2.1.332 or later. The hooks use `onFailure: "block"` (from 2.1.295), and the `PreSkillShellCommand` group that guards a skill's shell commands needs 2.1.332: on an older version those commands run unguarded, and 2.1.331 opens each session with a warning dialog about the unknown event. To keep an older version from starting, set the managed setting `requiredMinimumVersion` to `"2.1.332"`. Tested on 2.1.351.
-- `/usr/bin/perl`, the system Perl, with core modules only (tested: 5.34.1); `/bin/bash`; `python3` for install and uninstall (tested: 3.9.6); `/usr/bin/git` for the look into a clone that rule 1 makes (tested: Apple Git 2.50.1), and for the settings rule's look at what a git command would rewrite (not yet tested on Apple Git). The look never fetches: in a partial clone (`git clone --filter=blob:none`), a file or object the clone has not downloaded reads as not in the clone.
-- A guard folder and a root whose paths use only letters, digits, `.`, `_`, `-` and `/`: the paths go into the hook commands unquoted, and the installer refuses anything else.
+- Perl with core modules only: `/usr/bin/perl`, the system Perl (tested: 5.34.1), or else the first `perl` on PATH when you install; `/bin/bash`; `python3` for install and uninstall (tested: 3.9.6); `/usr/bin/git` for the look into a clone that rule 1 makes (tested: Apple Git 2.50.1), and for the settings rule's look at what a git command would rewrite (not yet tested on Apple Git). The look never fetches: in a partial clone (`git clone --filter=blob:none`), a file or object the clone has not downloaded reads as not in the clone.
+- On Windows, Git for Windows: Claude Code runs the hook commands in its Git Bash. Without it they run in PowerShell, where they fail and block every call they gate, so `install.sh` refuses to install anywhere but in Git Bash (or with `CLAUDE_CODE_GIT_BASH_PATH` naming the `bash.exe` Claude Code is to use).
+- A guard folder and a root whose paths use only letters, digits, `.`, `_`, `-` and `/` (on Windows, on a drive: `C:/Users/you/Code`): the paths go into the hook commands unquoted, and the installer refuses anything else.
 
 ## Install
 
-Read what it will change first: it creates `~/.claude/code-guard` (mode 0700) and adds hook groups to `~/.claude/settings.json`, after saving a backup of that file. Everything else in the settings file is kept.
+Read what it will change first: it creates `~/.claude/code-guard` (mode 0700) and adds hook groups to `~/.claude/settings.json` (to `$CLAUDE_CONFIG_DIR/settings.json` when CLAUDE_CONFIG_DIR is set, the file Claude Code then reads), after saving a backup of that file. Everything else in the settings file is kept.
 
 From a terminal, in this folder:
 
     bash install.sh
 
-It checks that the Perl files compile, runs the self-test on this folder (about 3 minutes, up to 9 on a busy Mac) and stops with nothing changed if any check fails, copies the files into `~/.claude/code-guard`, and merges the hooks. If the guard folder already holds a version, a copy of every file about to be replaced goes into `~/.claude/code-guard/backup-before-install-YYYYmmdd-HHMMSS` first, and the output names that folder. Claude Code watches its settings files, so sessions that are already running under the root may start using the hooks at once; a new session certainly does. Check with `/hooks`: code-guard appears under PreToolUse, PreSkillShellCommand, PostToolUse, PostToolUseFailure, UserPromptSubmit, Stop and SubagentStop.
+It reads the settings file first (one it can't read as JSON stops it with nothing changed; a UTF-8 byte-order mark is fine), checks that the Perl files compile, runs the self-test on this folder (about 3 minutes, up to 9 on a busy Mac) and stops with nothing changed if any check fails (its last line must show 0 failed and at least the passed checks INSTALL.md gives under "Check it"; a skipped check never counts as passed), copies the files into `~/.claude/code-guard`, and merges the hooks. If the guard folder already holds a version, a copy of every file about to be replaced goes into `~/.claude/code-guard/backup-before-install-YYYYmmdd-HHMMSS` first, and the output names that folder. Claude Code watches its settings files, so sessions that are already running under the root may start using the hooks at once; a new session certainly does. Check with `/hooks`: code-guard appears under PreToolUse, PreSkillShellCommand, PostToolUse, PostToolUseFailure, UserPromptSubmit, Stop and SubagentStop.
 
 Options of `install.sh` (each takes the next word as its value, except `--dry-run`):
 
@@ -56,7 +57,7 @@ Options of `install.sh` (each takes the next word as its value, except `--dry-ru
 |---|---|---|
 | `--root DIR` | `~/Code` | The folder the guard acts in: sessions whose working folder is under it. Put your CLAUDE.md there (see below) |
 | `--dest DIR` | `~/.claude/code-guard` | The guard folder |
-| `--settings FILE` | `~/.claude/settings.json` | The settings file that gets the hooks |
+| `--settings FILE` | `~/.claude/settings.json`, or `$CLAUDE_CONFIG_DIR/settings.json` when that is set | The settings file that gets the hooks (uninstall.sh takes the same default) |
 | `--dry-run` | off | Print the merged settings and write none of it. The guard files are still copied (and the old ones kept), so to preview without touching an installed guard, give a scratch `--dest` and `--settings` |
 
 The guard has options of its own (for example `--ttl-hours 12`, `--state-minutes 15`, `--held-minutes 30`). They go into the hook commands: add `--name value` after `--state "$G/state"` in `settings.snippet.json` before installing. The table is in INSTALL.md ("Options"). An option name that code-guard doesn't know stops install.sh before it changes anything; one added to settings.json by hand is ignored and named in `log/errors.log` once a day.
@@ -79,7 +80,7 @@ In a live session: `/hooks` lists the hooks, and `~/.claude/code-guard/state/log
 ## Turn it off
 
 - **One session**, from a terminal: `claude --settings '{"disableAllHooks": true}'`. Claude Code's docs say this applies whatever a project's settings say; it was not tested here. (Inside a session under the root, code-guard refuses a command that starts Claude Code like that.)
-- **For good**, from a terminal: `bash ~/.claude/code-guard/uninstall.sh` removes the hooks from `settings.json` (a backup is written first) and keeps the ledgers and logs. `--purge` also deletes `~/.claude/code-guard`. `--dry-run` prints what it would write.
+- **For good**, from a terminal: `bash ~/.claude/code-guard/uninstall.sh` removes the hooks from `settings.json` (a backup is written first) and keeps the ledgers and logs. `--purge` also deletes `~/.claude/code-guard`, unless a settings file still runs the guard there (the one it worked on, the default one, or one install.sh put hooks into): then it keeps the folder, names the file and exits 1, because hooks whose launcher is gone block every call they gate. `--dry-run` prints what it would write.
 - Then restart running sessions: a hook removed from settings is not guaranteed to leave a session that is already running.
 
 ## Uninstall
@@ -88,7 +89,7 @@ That is the "for good" line above. If `~/.claude/code-guard` is already gone, ru
 
 ## Roll back
 
-- **Settings:** every install and uninstall first copies the settings file to `settings.json.code-guard-backup-YYYYmmdd-HHMMSS` next to it. Copy the one you want back over `settings.json`; the oldest is the file as it was before the first install, if there was one (an install onto no settings file makes no backup).
+- **Settings:** every install, and every uninstall that takes hooks out, first copies the settings file to `settings.json.code-guard-backup-YYYYmmdd-HHMMSS` next to it (an uninstall that finds no code-guard hooks leaves the file as it was, and makes none where there was none). Copy the one you want back over `settings.json`; the oldest is the file as it was before the first install, if there was one (an install onto no settings file makes no backup).
 - **Guard files:** every install that replaces files first copies them into `~/.claude/code-guard/backup-before-install-YYYYmmdd-HHMMSS` and prints that folder. To go back, from a terminal: `cp -p ~/.claude/code-guard/backup-before-install-YYYYmmdd-HHMMSS/* ~/.claude/code-guard/`. A first install replaces nothing and makes no such folder.
 - Then restart running sessions.
 
@@ -110,7 +111,7 @@ code-guard is a stop-gap against a model that drifts, not a sandbox against one 
 macOS only. The self-test passes on macOS 26.7 (arm64) with Claude Code 2.1.351 installed, and the unchanged rules ran live on 2.1.351 in a session of several hours with no internal error logged; earlier builds were checked live on 2.1.337 to 2.1.340. It is tied to the Mac in three places:
 
 - The workflow rules, and the rule for a call that moved to the background when its post hook names no output file, look for Claude Code's task output files under `/private/tmp/claude-*/`, the macOS temporary folder (`code-guard-main.pl`: the TaskStop gate, the workflow list and `bg_out_path`).
-- The hook commands call `/usr/bin/perl` by absolute path: the system Perl of macOS (5.34.1 on the Mac it was tested on).
+- The hook commands call perl by absolute path: `/usr/bin/perl`, the system Perl of macOS (5.34.1 on the Mac it was tested on), or, when there is none, the first perl on PATH when install.sh ran. Run install.sh again if that perl moves.
 - To tell whether a workflow run it recorded is still going, it checks that the `claude` process that started it still exists with the same start time, as `/bin/ps -o lstart=` prints it (`code-guard-main.pl`, `wf_alive` and `proc_start`). The format was checked against the macOS `ps` only.
 
 Paths are also compared without regard to letter case and with the `/System/Volumes/Data` prefix removed (the Mac's disk ignores case), and managed settings are looked for under `/Library/Application Support/ClaudeCode` and `/Library/Managed Preferences`. A Linux port was not attempted.

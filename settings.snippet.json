@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x /usr/bin/perl ]; then exec /usr/bin/perl \"$G/code-guard.pl\" pre --root @ROOT@ --state \"$G/state\"; fi; i=$(cat); c=${i%%'\"tool_input\"'*}; case \"$CLAUDE_PROJECT_DIR/ $c\" in @ROOT@/*|*'\"cwd\":\"@ROOT@/'*|*'\"cwd\":\"@ROOT@\"'*|*'\"cwd\": \"@ROOT@/'*|*'\"cwd\": \"@ROOT@\"'*) printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"code-guard: its launcher @GUARD_DIR@/code-guard.pl is missing or unreadable, so this call is blocked (fail closed) in sessions under @ROOT@. Reinstall code-guard, or remove its hooks (INSTALL.md, Turn it off, has a one-line command), then restart the session.\"}}';; esac; exit 0",
+            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x @PERL@ ]; then exec @PERL@ \"$G/code-guard.pl\" pre --root @ROOT@ --state \"$G/state\"; fi; i=$(cat); c=${i%%'\"tool_input\"'*}; k=$(export LC_ALL=C; printf '%s\\n' \"$CLAUDE_PROJECT_DIR/ $c\" | @KEY@); case \"${k:-$CLAUDE_PROJECT_DIR/ $c}\" in @ROOT_KEY@/*|*'\"cwd\":\"@ROOT_KEY@/'*|*'\"cwd\":\"@ROOT_KEY@\"'*|*'\"cwd\": \"@ROOT_KEY@/'*|*'\"cwd\": \"@ROOT_KEY@\"'*|@ROOT@/*|*'\"cwd\":\"@ROOT@/'*|*'\"cwd\":\"@ROOT@\"'*|*'\"cwd\": \"@ROOT@/'*|*'\"cwd\": \"@ROOT@\"'*) printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"code-guard: its launcher @GUARD_DIR@/code-guard.pl is missing or unreadable, so this call is blocked (fail closed) in sessions under @ROOT@. Reinstall code-guard, or remove its hooks (INSTALL.md, Turn it off, has a one-line command), then restart the session.\"}}';; esac; exit 0",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x /usr/bin/perl ]; then exec /usr/bin/perl \"$G/code-guard.pl\" pre --root @ROOT@ --state \"$G/state\"; fi; i=$(cat); c=${i%%'\"tool_input\"'*}; case \"$CLAUDE_PROJECT_DIR/ $c\" in @ROOT@/*|*'\"cwd\":\"@ROOT@/'*|*'\"cwd\":\"@ROOT@\"'*|*'\"cwd\": \"@ROOT@/'*|*'\"cwd\": \"@ROOT@\"'*) printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"code-guard: its launcher @GUARD_DIR@/code-guard.pl is missing or unreadable, so this call is blocked (fail closed) in sessions under @ROOT@. Reinstall code-guard, or remove its hooks (INSTALL.md, Turn it off, has a one-line command), then restart the session.\"}}';; esac; exit 0",
+            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x @PERL@ ]; then exec @PERL@ \"$G/code-guard.pl\" pre --root @ROOT@ --state \"$G/state\"; fi; i=$(cat); c=${i%%'\"tool_input\"'*}; k=$(export LC_ALL=C; printf '%s\\n' \"$CLAUDE_PROJECT_DIR/ $c\" | @KEY@); case \"${k:-$CLAUDE_PROJECT_DIR/ $c}\" in @ROOT_KEY@/*|*'\"cwd\":\"@ROOT_KEY@/'*|*'\"cwd\":\"@ROOT_KEY@\"'*|*'\"cwd\": \"@ROOT_KEY@/'*|*'\"cwd\": \"@ROOT_KEY@\"'*|@ROOT@/*|*'\"cwd\":\"@ROOT@/'*|*'\"cwd\":\"@ROOT@\"'*|*'\"cwd\": \"@ROOT@/'*|*'\"cwd\": \"@ROOT@\"'*) printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"code-guard: its launcher @GUARD_DIR@/code-guard.pl is missing or unreadable, so this call is blocked (fail closed) in sessions under @ROOT@. Reinstall code-guard, or remove its hooks (INSTALL.md, Turn it off, has a one-line command), then restart the session.\"}}';; esac; exit 0",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -30,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x /usr/bin/perl ]; then exec /usr/bin/perl \"$G/code-guard.pl\" pre --root @ROOT@ --state \"$G/state\"; fi; i=$(cat); c=${i%%'\"tool_input\"'*}; case \"$CLAUDE_PROJECT_DIR/ $c\" in @ROOT@/*|*'\"cwd\":\"@ROOT@/'*|*'\"cwd\":\"@ROOT@\"'*|*'\"cwd\": \"@ROOT@/'*|*'\"cwd\": \"@ROOT@\"'*) printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreSkillShellCommand\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"code-guard: its launcher @GUARD_DIR@/code-guard.pl is missing or unreadable, so this call is blocked (fail closed) in sessions under @ROOT@. Reinstall code-guard, or remove its hooks (INSTALL.md, Turn it off, has a one-line command), then restart the session.\"},\"decision\":\"block\",\"reason\":\"code-guard: its launcher @GUARD_DIR@/code-guard.pl is missing or unreadable, so this call is blocked (fail closed) in sessions under @ROOT@. Reinstall code-guard, or remove its hooks (INSTALL.md, Turn it off, has a one-line command), then restart the session.\"}';; esac; exit 0",
+            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x @PERL@ ]; then exec @PERL@ \"$G/code-guard.pl\" pre --root @ROOT@ --state \"$G/state\"; fi; i=$(cat); c=${i%%'\"tool_input\"'*}; k=$(export LC_ALL=C; printf '%s\\n' \"$CLAUDE_PROJECT_DIR/ $c\" | @KEY@); case \"${k:-$CLAUDE_PROJECT_DIR/ $c}\" in @ROOT_KEY@/*|*'\"cwd\":\"@ROOT_KEY@/'*|*'\"cwd\":\"@ROOT_KEY@\"'*|*'\"cwd\": \"@ROOT_KEY@/'*|*'\"cwd\": \"@ROOT_KEY@\"'*|@ROOT@/*|*'\"cwd\":\"@ROOT@/'*|*'\"cwd\":\"@ROOT@\"'*|*'\"cwd\": \"@ROOT@/'*|*'\"cwd\": \"@ROOT@\"'*) printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreSkillShellCommand\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"code-guard: its launcher @GUARD_DIR@/code-guard.pl is missing or unreadable, so this call is blocked (fail closed) in sessions under @ROOT@. Reinstall code-guard, or remove its hooks (INSTALL.md, Turn it off, has a one-line command), then restart the session.\"},\"decision\":\"block\",\"reason\":\"code-guard: its launcher @GUARD_DIR@/code-guard.pl is missing or unreadable, so this call is blocked (fail closed) in sessions under @ROOT@. Reinstall code-guard, or remove its hooks (INSTALL.md, Turn it off, has a one-line command), then restart the session.\"}';; esac; exit 0",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -43,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x /usr/bin/perl ]; then exec /usr/bin/perl \"$G/code-guard.pl\" post --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
+            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x @PERL@ ]; then exec @PERL@ \"$G/code-guard.pl\" post --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
             "timeout": 30
           }
         ]
@@ -53,7 +53,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x /usr/bin/perl ]; then exec /usr/bin/perl \"$G/code-guard.pl\" post --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
+            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x @PERL@ ]; then exec @PERL@ \"$G/code-guard.pl\" post --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
             "timeout": 30
           }
         ]
@@ -65,7 +65,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x /usr/bin/perl ]; then exec /usr/bin/perl \"$G/code-guard.pl\" postfail --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
+            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x @PERL@ ]; then exec @PERL@ \"$G/code-guard.pl\" postfail --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
             "timeout": 30
           }
         ]
@@ -75,7 +75,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x /usr/bin/perl ]; then exec /usr/bin/perl \"$G/code-guard.pl\" postfail --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
+            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x @PERL@ ]; then exec @PERL@ \"$G/code-guard.pl\" postfail --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
             "timeout": 30
           }
         ]
@@ -86,7 +86,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x /usr/bin/perl ]; then exec /usr/bin/perl \"$G/code-guard.pl\" prompt --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
+            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x @PERL@ ]; then exec @PERL@ \"$G/code-guard.pl\" prompt --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
             "timeout": 30
           }
         ]
@@ -97,7 +97,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x /usr/bin/perl ]; then exec /usr/bin/perl \"$G/code-guard.pl\" stop --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
+            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x @PERL@ ]; then exec @PERL@ \"$G/code-guard.pl\" stop --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
             "timeout": 30
           }
         ]
@@ -108,7 +108,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x /usr/bin/perl ]; then exec /usr/bin/perl \"$G/code-guard.pl\" substop --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
+            "command": "G=@GUARD_DIR@; if [ -r \"$G/code-guard.pl\" ] && [ -x @PERL@ ]; then exec @PERL@ \"$G/code-guard.pl\" substop --root @ROOT@ --state \"$G/state\"; fi; cat >/dev/null; exit 0",
             "timeout": 30
           }
         ]
