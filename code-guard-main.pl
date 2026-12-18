@@ -5040,6 +5040,10 @@ sub gh_cmd {
     }
     my $get = ($method // ((@fl || $unk) ? 'POST' : 'GET')) eq 'GET';   # fields make it a POST unless the method is given
     $deny = github_local_deny($epq, (grep { $_ ne $ep && /$GH_ONLY/ } @w[1 .. $#w]) ? {skip => 1} : undef) if defined $epq && $get && !$ctx->{infile};
+    if (!defined $ep && $get && !@fl && !$unk && !$ctx->{infile}) {   # gh api sends a full URL as it is written, so a raw, blob or other GitHub content URL given to it is that read (review G13-2)
+      my ($fu) = grep { m{://} && github_url($_) && url_norm($_) !~ m{\Ahttps?://api\.github\.com(?:[/?#]|\z)}i } @w[1 .. $#w];
+      $deny = github_local_deny($fu, (grep { $_ ne $fu && /$GH_ONLY/ } @w[1 .. $#w]) ? {skip => 1} : undef) if defined $fu;
+    }
     if (grep { $_ eq 'graphql' } @w[1 .. $#w]) {   # GraphQL: a read unless it holds a mutation; a query that reads only git objects gets rule 1, from its -f and -F fields (query, and the variables)
       $state = 1; $mut = (grep { /\bmutation\b/ } @w) ? 1 : 0;
       if (!$mut && !$unk) {
