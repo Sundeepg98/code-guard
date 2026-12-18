@@ -37,7 +37,7 @@ Everything is under `~/.claude/code-guard/state` (folders 0700): a ledger of eac
 
 - macOS (see "Platform" below).
 - Claude Code 2.1.332 or later. The hooks use `onFailure: "block"` (from 2.1.295), and the `PreSkillShellCommand` group that guards a skill's shell commands needs 2.1.332: on an older version those commands run unguarded, and 2.1.331 opens each session with a warning dialog about the unknown event. To keep an older version from starting, set the managed setting `requiredMinimumVersion` to `"2.1.332"`. Tested on 2.1.351.
-- `/usr/bin/perl`, the system Perl, with core modules only (tested: 5.34.1); `/bin/bash`; `python3` for install and uninstall (tested: 3.9.6); `/usr/bin/git` for the look into a clone that rule 1 makes (tested: Apple Git 2.50.1). The look never fetches: in a partial clone (`git clone --filter=blob:none`), a file or object the clone has not downloaded reads as not in the clone.
+- Perl with core modules only: `/usr/bin/perl`, the system Perl (tested: 5.34.1), or else the first `perl` on PATH when you install; `/bin/bash`; `python3` for install and uninstall (tested: 3.9.6); `/usr/bin/git` for the look into a clone that rule 1 makes (tested: Apple Git 2.50.1). The look never fetches: in a partial clone (`git clone --filter=blob:none`), a file or object the clone has not downloaded reads as not in the clone.
 - A guard folder and a root whose paths use only letters, digits, `.`, `_`, `-` and `/`: the paths go into the hook commands unquoted, and the installer refuses anything else.
 
 ## Install
@@ -110,7 +110,7 @@ code-guard is a stop-gap against a model that drifts, not a sandbox against one 
 macOS only. The self-test passes on macOS 26.7 (arm64) with Claude Code 2.1.351 installed, and the unchanged rules ran live on 2.1.351 in a session of several hours with no internal error logged; earlier builds were checked live on 2.1.337 to 2.1.340. It is tied to the Mac in three places:
 
 - The workflow rules, and the rule for a call that moved to the background when its post hook names no output file, look for Claude Code's task output files under `/private/tmp/claude-*/`, the macOS temporary folder (`code-guard-main.pl`: the TaskStop gate, the workflow list and `bg_out_path`).
-- The hook commands call `/usr/bin/perl` by absolute path: the system Perl of macOS (5.34.1 on the Mac it was tested on).
+- The hook commands call perl by absolute path: `/usr/bin/perl`, the system Perl of macOS (5.34.1 on the Mac it was tested on), or, when there is none, the first perl on PATH when install.sh ran. Run install.sh again if that perl moves.
 - To tell whether a workflow run it recorded is still going, it checks that the `claude` process that started it still exists with the same start time, as `/bin/ps -o lstart=` prints it (`code-guard-main.pl`, `wf_alive` and `proc_start`). The format was checked against the macOS `ps` only.
 
 Paths are also compared without regard to letter case and with the `/System/Volumes/Data` prefix removed (the Mac's disk ignores case), and managed settings are looked for under `/Library/Application Support/ClaudeCode` and `/Library/Managed Preferences`. A Linux port was not attempted.

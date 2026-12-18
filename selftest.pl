@@ -134,10 +134,11 @@ check('a crash inside the guard blocks the call (fail closed)', $rc == 0 && deni
 if (open my $sf, '<', "$dir/settings.snippet.json") {
   local $/; my $sn = <$sf>; close $sf; my $miss = "$t/missing"; mkdir $miss;
   my $tmpl = $sn;
-  $sn =~ s/\@GUARD_DIR\@/$miss/g; $sn =~ s/\@ROOT\@/$root/g;
+  $sn =~ s/\@GUARD_DIR\@/$miss/g; $sn =~ s/\@ROOT\@/$root/g; $sn =~ s/\@PERL\@/\/usr\/bin\/perl/g;
   my $h = $J->decode($sn)->{hooks};
   my @tcmds = map { $_->{command} // '' } map { @{$_->{hooks} // []} } map { @$_ } values %{$J->decode($tmpl)->{hooks}};   # every hook command of the template
   check('snippet: it is a template: the guard folder and the root are placeholders in every hook command, and no home folder is written out', @tcmds >= 8 && !grep({ index($_, '@GUARD_DIR@') < 0 || index($_, '@ROOT@') < 0 } @tcmds) && $tmpl !~ m{/(?:Users|home)/}, scalar(@tcmds) . ' commands; ' . ($tmpl =~ m{(/(?:Users|home)/\S{0,30})} ? $1 : 'no home path'));
+  check('snippet: the perl that runs the guard is a placeholder too: @PERL@, where each hook command tests it and where it runs it, filled in when the hooks are installed', @tcmds == 10 && !grep({ index($_, '[ -x @PERL@ ]') < 0 || index($_, 'exec @PERL@ "') < 0 || m{/bin/perl} } @tcmds), scalar(@tcmds) . ' commands; ' . substr($tcmds[0] // '', 0, 200));
   # What README promises rides on these fields (F21): the tools it gates, a pre-tool hook that blocks its call when it fails or runs past 30 s, and the mode each event runs.
   # Each check also runs on copies of the template with one field broken, which it must catch, so that a check that reads nothing fails.
   my %emode = (PreToolUse => 'pre', PreSkillShellCommand => 'pre', PostToolUse => 'post', PostToolUseFailure => 'postfail', UserPromptSubmit => 'prompt', Stop => 'stop', SubagentStop => 'substop');
@@ -2592,7 +2593,7 @@ EOD
     my %first = map { $_ => $slurp->("$idest/$_") } @files; my @bad1 = grep { !defined $first{$_} || $first{$_} ne ($slurp->("$pk/$_") // "\0") } @files; my @bk1 = glob("$idest/backup-*");
     check('installer: a first install copies every file into the guard folder, makes no backup folder (it replaces nothing) and exits 0', $r1 == 0 && @files >= 8 && !@bad1 && !@bk1 && $o1 !~ /kept a copy/, "rc=$r1 files=" . scalar(@files) . " different=@bad1 backups=@bk1 $o1");
     my @c1 = $guardcmds->(); my $s1 = eval { $J->decode($slurp->($iset)) } // {};
-    check('installer: the hook commands are made for the guard folder and the root it was given, with no placeholder left, and the rest of the settings file stays', @c1 == $ncmd && $ncmd >= 8 && !grep({ index($_, "G=$ad;") != 0 || index($_, " --root $a1 ") < 0 || /\@(?:GUARD_DIR|ROOT)\@/ } @c1) && ($s1->{theme} // '') eq 'dark' && @{$s1->{hooks}{Stop}} == 2 && $slurp->($iset) =~ /echo mine/, scalar(@c1) . " of $ncmd commands; " . substr($c1[0] // '', 0, 120));
+    check('installer: the hook commands are made for the guard folder and the root it was given, with no placeholder left, and the rest of the settings file stays', @c1 == $ncmd && $ncmd >= 8 && !grep({ index($_, "G=$ad;") != 0 || index($_, " --root $a1 ") < 0 || /\@(?:GUARD_DIR|ROOT|PERL)\@/ } @c1) && ($s1->{theme} // '') eq 'dark' && @{$s1->{hooks}{Stop}} == 2 && $slurp->($iset) =~ /echo mine/, scalar(@c1) . " of $ncmd commands; " . substr($c1[0] // '', 0, 120));
     # the second install: new files over old ones, with a stray file in the folder, and decoy folders on every name the dated folder could get in the next minute
     for my $f ('INSTALL.md', 'README.md') { open(my $nf, '>>', "$pk/$f") or die; print $nf "\nsecond version\n"; close $nf }
     open(my $xf, '>', "$idest/stray.txt") or die; print $xf "not part of the package\n"; close $xf;
@@ -2618,15 +2619,45 @@ EOD
     # render: the template with the guard folder and the root filled in, by plain text substitution
     my $tm = $slurp->($sn); my $rcmd = sub { my @a = @_; my $c = join(' ', map { quotemeta } 'python3', '-I', $mg, 'render', @a) . ' 2>&1'; my $out = qx($c); return ($out, $? >> 8) };
     my ($rd, $rr) = ("$ih/render-guard", "$ih/render-root"); mkdir $rd; mkdir $rr; my ($ard, $arr) = (Cwd::abs_path($rd), Cwd::abs_path($rr));
-    my ($ro, $rrc) = $rcmd->($sn, $rd, '--root', $rr); (my $want = $tm) =~ s/\@GUARD_DIR\@/$ard/g; $want =~ s/\@ROOT\@/$arr/g;
-    check('render: merge-settings.py render prints the snippet with the guard folder and the root filled in, and nothing else in it changed', $rrc == 0 && $ro eq $want && $ro !~ /\@(?:GUARD_DIR|ROOT)\@/, "rc=$rrc " . substr($ro, 0, 200));
-    { local $ENV{HOME} = $ih; my $ah = Cwd::abs_path($ih); my ($do, $drc) = $rcmd->($sn); (my $dw = $tm) =~ s/\@GUARD_DIR\@/$ah\/.claude\/code-guard/g; $dw =~ s/\@ROOT\@/$ah\/Code/g;
+    my ($ro, $rrc) = $rcmd->($sn, $rd, '--root', $rr); (my $want = $tm) =~ s/\@GUARD_DIR\@/$ard/g; $want =~ s/\@ROOT\@/$arr/g; $want =~ s/\@PERL\@/\/usr\/bin\/perl/g;
+    check('render: merge-settings.py render prints the snippet with the guard folder and the root filled in, and nothing else in it changed', $rrc == 0 && $ro eq $want && $ro !~ /\@(?:GUARD_DIR|ROOT|PERL)\@/, "rc=$rrc " . substr($ro, 0, 200));
+    { local $ENV{HOME} = $ih; my $ah = Cwd::abs_path($ih); my ($do, $drc) = $rcmd->($sn); (my $dw = $tm) =~ s/\@GUARD_DIR\@/$ah\/.claude\/code-guard/g; $dw =~ s/\@ROOT\@/$ah\/Code/g; $dw =~ s/\@PERL\@/\/usr\/bin\/perl/g;
       check('render: with no folders given the defaults are ~/.claude/code-guard and ~/Code of the home folder it is run in', $drc == 0 && $do eq $dw, "rc=$drc " . substr($do, 0, 200)) }
     my $filled = $tm; $filled =~ s/\@GUARD_DIR\@/\/x/g; $filled =~ s/\@ROOT\@/\/y/g; my $ff = "$ih/filled.json"; open(my $ffh, '>', $ff) or die; print $ffh $filled; close $ffh;
     my ($xo, $xrc) = $rcmd->($ff, $rd);
     check('render: a snippet that already has its paths filled in is refused, not installed with the wrong folders', $xrc != 0 && $xo =~ /no \@GUARD_DIR\@ placeholder/, "rc=$xrc $xo");
     my ($uo, $urc) = $rcmd->($sn, "$ih/a folder with spaces", '--root', $rr);
     check('render: a folder name with a space is refused (the paths go into shell commands unquoted)', $urc != 0 && $uo =~ /characters the hook commands cannot carry/, "rc=$urc $uo");
+    # the perl in the hook commands (X1): render puts the one --perl names (by default /usr/bin/perl) where each command tests it and where it runs it, and refuses one that is not an absolute path to a perl
+    my ($po, $prc) = $rcmd->($sn, $rd, '--root', $rr, '--perl', '/opt/cg-selftest/bin/perl');
+    my @pcm = do { my $d = eval { $J->decode($po) }; ref $d eq 'HASH' && ref $d->{hooks} eq 'HASH' ? map { $_->{command} // '' } map { @{$_->{hooks} // []} } map { @$_ } values %{$d->{hooks}} : () };
+    check('render: --perl puts that perl into every hook command, where the command tests it and where it runs it, and leaves no /usr/bin/perl', $prc == 0 && @pcm == $ncmd && !grep({ index($_, '[ -x /opt/cg-selftest/bin/perl ]') < 0 || index($_, 'exec /opt/cg-selftest/bin/perl "') < 0 || index($_, '/usr/bin/perl') >= 0 } @pcm), "rc=$prc commands " . scalar(@pcm) . " of $ncmd; " . substr($pcm[0] // $po, 0, 300));
+    my ($qo, $qrc) = $rcmd->($sn, $rd, '--root', $rr, '--perl', 'perl');
+    check('render: a --perl that is not an absolute path is refused, and named', $qrc != 0 && $qo =~ /--perl 'perl' must be the absolute path/, "rc=$qrc $qo");
+    # install.sh finds the perl when it starts and writes it into the hook commands: /usr/bin/perl, or else the first perl on PATH. A copy of install.sh that
+    # looks for /usr/bin/perl under a name that is not there stands for a system without it, and a perl on PATH that notes each run (then runs this perl) for the one it should find
+    my $pkcopy = sub {   # a copy of the package with install.sh changed (pairs of old text, new text); the second value says whether every old text was there
+      my ($name, @ed) = @_; my $p = "$t/$name"; mkdir $p or die "$p: $!";
+      for my $f (@files) { copy("$pk/$f", "$p/$f") or die "copy $f: $!"; chmod((-x "$pk/$f" ? 0755 : 0644), "$p/$f") }
+      my $s = $slurp->("$p/install.sh") // ''; my $ok = 1;
+      while (my ($from, $to) = splice(@ed, 0, 2)) { my $i = index($s, $from); if ($i < 0) { $ok = 0 } else { substr($s, $i, length $from) = $to } }
+      open(my $fh, '>', "$p/install.sh") or die; print $fh $s; close $fh; return ($p, $ok) };
+    my $runi = sub {   # bash SCRIPT ARGS with the throwaway home, no CLAUDE_CONFIG_DIR, and the environment ENV
+      my ($script, $env, @args) = @_; local $ENV{HOME} = $ih; delete local $ENV{CLAUDE_CONFIG_DIR}; local @ENV{keys %$env} = values %$env;
+      my $c = join(' ', map { quotemeta } '/bin/bash', $script, @args) . ' 2>&1'; my $x = qx($c); return ($x, $? >> 8) };
+    my $cmdsof = sub { my $s = eval { $J->decode($slurp->($_[0]) // '') }; return () unless ref $s eq 'HASH' && ref $s->{hooks} eq 'HASH'; return grep { /code-guard\.pl/ } map { $_->{command} // '' } map { @{ref $_ eq 'HASH' && ref $_->{hooks} eq 'ARRAY' ? $_->{hooks} : []} } map { @{ref $_ eq 'ARRAY' ? $_ : []} } values %{$s->{hooks}} };
+    my $realperl = $^X =~ m{^/} ? $^X : '/usr/bin/perl';
+    my $pb = "$ih/perl-bin"; mkdir $pb; my $plog = "$ih/perl-runs.log";
+    open(my $pw, '>', "$pb/perl") or die; print $pw "#!/bin/sh\necho \"\$*\" >> '$plog'\nexec '$realperl' \"\$@\"\n"; close $pw; chmod 0755, "$pb/perl";
+    my $pset = "$ih/settings-perl.json"; open(my $psh, '>', $pset) or die; print $psh '{"theme":"dark"}'; close $psh;
+    my ($pkp, $pok) = $pkcopy->('inst-pkg-perl', 'perl=/usr/bin/perl', 'perl=/nonexistent/cg-selftest/perl');
+    my ($ppo, $pprc) = $runi->("$pkp/install.sh", {PATH => "$pb:$ENV{PATH}"}, '--settings', $pset, '--dest', "$ih/guard-perl", '--root', $ir1);
+    my @ppc = $cmdsof->($pset); my $pruns = $slurp->($plog) // '';
+    check('installer: with no /usr/bin/perl, install.sh compiles the files and runs the self-test with the first perl on PATH, and writes that perl into every hook command', $pok && $pprc == 0 && @ppc == $ncmd && !grep({ index($_, "[ -x $pb/perl ]") < 0 || index($_, "exec $pb/perl \"") < 0 || index($_, '/usr/bin/perl') >= 0 } @ppc) && $pruns =~ m{^-c \S*/code-guard-main\.pl$}m && $pruns =~ m{^\S*/selftest\.pl \S}m, ($pok ? '' : 'install.sh has no perl=/usr/bin/perl line; ') . "rc=$pprc commands " . scalar(@ppc) . " of $ncmd; " . substr($ppc[0] // '', 0, 200) . "; perl runs: $pruns; $ppo");
+    my $nset = "$ih/settings-noperl.json"; open(my $nsh, '>', $nset) or die; print $nsh '{"theme":"dark"}'; close $nsh;
+    my ($pkn, $nok) = $pkcopy->('inst-pkg-noperl', 'perl=/usr/bin/perl', 'perl=/nonexistent/cg-selftest/perl', 'command -v perl', 'command -v cg-selftest-no-perl');
+    my ($npo, $nprc) = $runi->("$pkn/install.sh", {}, '--settings', $nset, '--dest', "$ih/guard-noperl", '--root', $ir1);
+    check('installer: with no /usr/bin/perl and no perl on PATH, install.sh stops before it copies anything, and says why', $nok && $nprc != 0 && !-e "$ih/guard-noperl" && ($slurp->($nset) // '') eq '{"theme":"dark"}' && $npo =~ /no perl to run the guard/, ($nok ? '' : 'install.sh has no perl=/usr/bin/perl line or no command -v perl; ') . "rc=$nprc $npo");
     # the options in the code-guard commands are checked when the hook commands are made: a name code-guard does not know stops render, and install.sh before it copies anything
     (my $bad = $tm) =~ s{(--state \\"\$G/state\\")}{$1 --held-minuts 30}g; my $bf = "$ih/bad-option.json"; open(my $bfh, '>', $bf) or die; print $bfh $bad; close $bfh;
     my ($bo, $brc) = $rcmd->($bf, $rd, '--root', $rr);

@@ -3,7 +3,8 @@
 # (each file staged, then renamed into place; a copy of every file it replaces is kept first, in a dated
 # folder inside the guard folder that the output names), then add its hooks to ~/.claude/settings.json (a
 # timestamped backup of that file is written first). The hook commands are made here from settings.snippet.json,
-# with the guard folder and the root folder filled in.
+# with the guard folder, the root folder and the perl filled in: /usr/bin/perl, or else the first perl on PATH,
+# found when this runs and written into the hook commands by its absolute path.
 # Usage: bash install.sh [--settings FILE] [--dest DIR] [--root DIR] [--dry-run]
 #   --settings FILE  the settings file that gets the hooks (default ~/.claude/settings.json)
 #   --dest DIR       the guard folder (default ~/.claude/code-guard)
@@ -23,14 +24,21 @@ while [ $# -gt 0 ]; do
 done
 files="code-guard.pl code-guard-main.pl settings.snippet.json merge-settings.py selftest.pl install.sh uninstall.sh README.md INSTALL.md CLAUDE.example.md"
 for f in $files; do [ -f "$here/$f" ] || { echo "missing $here/$f" >&2; exit 1; }; done
+# The perl the hooks run: /usr/bin/perl, or else the first perl on PATH. The compile check and the self-test below run with it too
+perl=/usr/bin/perl
+[ -x "$perl" ] || perl="$(command -v perl || true)"
+case "$perl" in
+  /*) ;;
+  *) echo "no perl to run the guard: /usr/bin/perl is not there and there is no perl on PATH; nothing was copied to $dest and $settings was not changed" >&2; exit 1 ;;
+esac
 # First the hooks are merged into the settings file in memory, writing nothing: the hook commands are made and checked (the folders, and every
 # option in them a name code-guard knows) and the settings file is read (with or without a UTF-8 byte-order mark), so that a problem with
 # either stops the install before anything is compiled, tested or copied
-python3 -I "$here/merge-settings.py" install "$settings" "$here/settings.snippet.json" "$dest" --root "$root" --dry-run >/dev/null || { echo "nothing was copied to $dest and $settings was not changed (see above)" >&2; exit 1; }
+python3 -I "$here/merge-settings.py" install "$settings" "$here/settings.snippet.json" "$dest" --root "$root" --perl "$perl" --dry-run >/dev/null || { echo "nothing was copied to $dest and $settings was not changed (see above)" >&2; exit 1; }
 for f in code-guard.pl code-guard-main.pl selftest.pl; do
-  /usr/bin/perl -c "$here/$f" >/dev/null 2>&1 || { echo "$f does not compile with /usr/bin/perl" >&2; exit 1; }
+  "$perl" -c "$here/$f" >/dev/null 2>&1 || { echo "$f does not compile with $perl" >&2; exit 1; }
 done
-/usr/bin/perl "$here/selftest.pl" "$here" || { echo "self-test failed; nothing was copied to $dest and $settings was not changed" >&2; exit 1; }
+"$perl" "$here/selftest.pl" "$here" || { echo "self-test failed; nothing was copied to $dest and $settings was not changed" >&2; exit 1; }
 mkdir -p "$dest/state"; chmod 700 "$dest" "$dest/state"
 if [ "$here" != "$(cd "$dest" && pwd)" ]; then
   stage="$(mktemp -d "$dest/.stage.XXXXXX")"; trap 'rm -rf "$stage"' EXIT
@@ -51,5 +59,5 @@ if [ "$here" != "$(cd "$dest" && pwd)" ]; then
   fi
   for f in $files; do mv -f "$stage/$f" "$dest/$f"; done
 fi
-python3 -I "$dest/merge-settings.py" install "$settings" "$dest/settings.snippet.json" "$dest" --root "$root" $dry
+python3 -I "$dest/merge-settings.py" install "$settings" "$dest/settings.snippet.json" "$dest" --root "$root" --perl "$perl" $dry
 [ -n "$dry" ] || echo "code-guard is installed in $dest. Claude Code watches settings.json, so running sessions under $root, including this one, may start using the hooks at once; a new session certainly does (check with /hooks)."
