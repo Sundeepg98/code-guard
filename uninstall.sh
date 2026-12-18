@@ -5,7 +5,10 @@
 # Usage: bash uninstall.sh [--settings FILE] [--dest DIR] [--purge] [--dry-run]
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-settings="$HOME/.claude/settings.json"; dest="$HOME/.claude/code-guard"; purge=0; dry=""
+# On Windows (Git Bash, or another bash for Windows) Claude Code's ~ is %USERPROFILE%: its settings are %USERPROFILE%\.claude\settings.json
+win=""; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) win=1 ;; esac
+home="$HOME"; if [ -n "$win" ] && [ -n "${USERPROFILE:-}" ]; then home="$(cygpath -u "$USERPROFILE")"; fi
+settings="$home/.claude/settings.json"; dest="$home/.claude/code-guard"; purge=0; dry=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --settings) settings="$2"; shift 2 ;;
@@ -15,6 +18,18 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
-python3 -I "$here/merge-settings.py" uninstall "$settings" $dry
+# Python for merge-settings.py: python3; on Windows the first of python3, python and the py launcher that runs Python 3
+py=(python3)
+if [ -n "$win" ]; then
+  py=()
+  for c in python3 python "py -3"; do
+    if $c -c 'import sys; sys.exit(sys.version_info[0] != 3)' >/dev/null 2>&1; then py=($c); break; fi
+  done
+  [ "${#py[@]}" -gt 0 ] || { echo "no Python 3 to run merge-settings.py (tried python3, python and py -3); $settings was not changed" >&2; exit 1; }
+fi
+# On Windows the Python is a Windows program: it gets each path as C:/x, with Git Bash's own conversion of arguments turned off for it, as in install.sh
+topy() { if [ -n "$win" ]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+pyrun() { if [ -n "$win" ]; then MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "${py[@]}" -I "$@"; else "${py[@]}" -I "$@"; fi; }
+pyrun "$(topy "$here/merge-settings.py")" uninstall "$(topy "$settings")" $dry
 [ -z "$dry" ] || exit 0
 if [ "$purge" = 1 ]; then rm -rf "$dest"; echo "removed $dest"; else echo "kept $dest (ledgers and saved outputs); remove it with: rm -rf $dest"; fi

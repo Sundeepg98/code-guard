@@ -4,7 +4,8 @@
 # folder inside the guard folder that the output names), then add its hooks to ~/.claude/settings.json (a
 # timestamped backup of that file is written first). The hook commands are made here from settings.snippet.json,
 # with the guard folder, the root folder and the perl filled in: /usr/bin/perl, or else the first perl on PATH,
-# found when this runs and written into the hook commands by its absolute path.
+# found when this runs and written into the hook commands by its absolute path. On Windows it runs in Git Bash, as the
+# hooks do: ~ is %USERPROFILE%, and the hook commands are written for Git Bash with the root as Claude Code sends it.
 # Usage: bash install.sh [--settings FILE] [--dest DIR] [--root DIR] [--dry-run]
 #   --settings FILE  the settings file that gets the hooks (default ~/.claude/settings.json)
 #   --dest DIR       the guard folder (default ~/.claude/code-guard)
@@ -12,7 +13,10 @@
 #   --dry-run        print the merged settings and write none of it; the guard files are still copied
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-settings="$HOME/.claude/settings.json"; dest="$HOME/.claude/code-guard"; root="$HOME/Code"; dry=""
+# On Windows (Git Bash, or another bash for Windows) Claude Code's ~ is %USERPROFILE%: its settings are %USERPROFILE%\.claude\settings.json
+win=""; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) win=1 ;; esac
+home="$HOME"; if [ -n "$win" ] && [ -n "${USERPROFILE:-}" ]; then home="$(cygpath -u "$USERPROFILE")"; fi
+settings="$home/.claude/settings.json"; dest="$home/.claude/code-guard"; root="$home/Code"; dry=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --settings) settings="$2"; shift 2 ;;
@@ -31,16 +35,29 @@ case "$perl" in
   /*) ;;
   *) echo "no perl to run the guard: /usr/bin/perl is not there and there is no perl on PATH; nothing was copied to $dest and $settings was not changed" >&2; exit 1 ;;
 esac
+# Python for merge-settings.py: python3; on Windows the first of python3, python and the py launcher that runs Python 3
+py=(python3)
+if [ -n "$win" ]; then
+  py=()
+  for c in python3 python "py -3"; do
+    if $c -c 'import sys; sys.exit(sys.version_info[0] != 3)' >/dev/null 2>&1; then py=($c); break; fi
+  done
+  [ "${#py[@]}" -gt 0 ] || { echo "no Python 3 to run merge-settings.py (tried python3, python and py -3); nothing was copied to $dest and $settings was not changed" >&2; exit 1; }
+fi
+# On Windows the Python is a Windows program: it gets each path as C:/x, with Git Bash's own conversion of arguments turned off for it (that
+# would also turn --perl /usr/bin/perl into a Windows path, where the hooks need Git Bash's)
+topy() { if [ -n "$win" ]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+pyrun() { if [ -n "$win" ]; then MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "${py[@]}" -I "$@"; else "${py[@]}" -I "$@"; fi; }
 # First the hooks are merged into the settings file in memory, writing nothing: the hook commands are made and checked (the folders, and every
 # option in them a name code-guard knows) and the settings file is read (with or without a UTF-8 byte-order mark), so that a problem with
 # either stops the install before anything is compiled, tested or copied
-python3 -I "$here/merge-settings.py" install "$settings" "$here/settings.snippet.json" "$dest" --root "$root" --perl "$perl" --dry-run >/dev/null || { echo "nothing was copied to $dest and $settings was not changed (see above)" >&2; exit 1; }
+pyrun "$(topy "$here/merge-settings.py")" install "$(topy "$settings")" "$(topy "$here/settings.snippet.json")" "$(topy "$dest")" --root "$(topy "$root")" --perl "$perl" --dry-run >/dev/null || { echo "nothing was copied to $dest and $settings was not changed (see above)" >&2; exit 1; }
 for f in code-guard.pl code-guard-main.pl selftest.pl; do
   "$perl" -c "$here/$f" >/dev/null 2>&1 || { echo "$f does not compile with $perl" >&2; exit 1; }
 done
 "$perl" "$here/selftest.pl" "$here" || { echo "self-test failed; nothing was copied to $dest and $settings was not changed" >&2; exit 1; }
 mkdir -p "$dest/state"; chmod 700 "$dest" "$dest/state"
-if [ "$here" != "$(cd "$dest" && pwd)" ]; then
+if ! [ "$here" -ef "$dest" ]; then   # the same folder under any spelling of its path (a link, other letter case) is not copied onto itself
   stage="$(mktemp -d "$dest/.stage.XXXXXX")"; trap 'rm -rf "$stage"' EXIT
   for f in $files; do cp "$here/$f" "$stage/$f"; done
   # Before anything is replaced, keep a copy of every file that is about to be: backup-before-install-YYYYmmdd-HHMMSS
@@ -59,5 +76,5 @@ if [ "$here" != "$(cd "$dest" && pwd)" ]; then
   fi
   for f in $files; do mv -f "$stage/$f" "$dest/$f"; done
 fi
-python3 -I "$dest/merge-settings.py" install "$settings" "$dest/settings.snippet.json" "$dest" --root "$root" --perl "$perl" $dry
+pyrun "$(topy "$dest/merge-settings.py")" install "$(topy "$settings")" "$(topy "$dest/settings.snippet.json")" "$(topy "$dest")" --root "$(topy "$root")" --perl "$perl" $dry
 [ -n "$dry" ] || echo "code-guard is installed in $dest. Claude Code watches settings.json, so running sessions under $root, including this one, may start using the hooks at once; a new session certainly does (check with /hooks)."

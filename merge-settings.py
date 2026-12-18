@@ -11,8 +11,17 @@ the guard folder (default ~/.claude/code-guard) and --root the other (default ~/
 absolute first, and may hold only letters, digits, . _ - and /. --perl is the absolute path, of the same
 characters, of a file named perl or perl5.34 and the like (default /usr/bin/perl; install.sh gives the
 perl it found). render prints the snippet with the three filled in, by plain text substitution, and
-writes nothing. Each mode that renders first checks the options in the code-guard commands: a name
-code-guard does not know, or a word that is no --NAME VALUE, stops it.
+writes nothing; --os windows, darwin or linux makes that check of the root for the hooks of that system
+(by default the one it runs on), to see or test it. Each mode that renders first checks the options in the
+code-guard commands: a name code-guard does not know, or a word that is no --NAME VALUE, stops it.
+
+On Windows (install.sh run from Git Bash) the guard folder and the root are given as C:/x/y, and Python
+on Windows resolves them. The hook commands then hold the guard folder as Git Bash writes it, /c/x/y (the
+hooks run in Git Bash and its perl opens the launcher), and the root as Claude Code sends it, D:/x/y
+with / for each backslash. The check that runs when the launcher is missing compares the session's folder
+with the root as the guard's path key does (path_key below): @KEY@ is the shell filter that puts the
+folder it reads into that form, and @ROOT_KEY@ the root's key. On Windows that takes \\ and /, D:, /d and
+/cygdrive/d alike, in any letter case; on macOS any letter case; on Linux the case counts.
 
 install first removes any code-guard hooks already there (so a reinstall never runs the guard twice
 for one call), then appends the snippet's hook groups with the guard folder set to DEST, the root
@@ -20,16 +29,20 @@ folder set to DIR and the perl set to PERL. Before writing, it copies SETTINGS t
 SETTINGS.code-guard-backup-YYYYmmdd-HHMMSS (a -N suffix is added rather than overwrite an older
 backup). A symlinked SETTINGS is followed: the file it points to is changed and the link is kept.
 --dry-run prints the result and writes nothing."""
-import json, os, re, shlex, shutil, sys, time
+import json, os, posixpath, re, shlex, shutil, sys, time
 
 PLACEHOLDER_DEST = '@GUARD_DIR@'
 PLACEHOLDER_ROOT = '@ROOT@'
 PLACEHOLDER_PERL = '@PERL@'
+PLACEHOLDER_KEY = '@KEY@'
+PLACEHOLDER_ROOT_KEY = '@ROOT_KEY@'
 DEFAULT_DEST = '~/.claude/code-guard'
 DEFAULT_ROOT = '~/Code'
 DEFAULT_PERL = '/usr/bin/perl'
 SAFE_PATH = re.compile(r'^/[A-Za-z0-9._/-]+$')   # the paths go into shell command strings unquoted
 PERL_PATH = re.compile(r'^/(?:[A-Za-z0-9._-]+/)*perl[A-Za-z0-9._-]*$')   # the same characters, and a file named perl... (GUARD_RUN finds the commands by it)
+DRIVE_PATH = re.compile(r'^[A-Za-z]:[/\\]')   # a path on a Windows drive: C:/x or C:\x
+SAFE_WIN_PATH = re.compile(r'^[A-Z]:/[A-Za-z0-9._-][A-Za-z0-9._/-]*$')   # one as the hook commands hold it: C:/x, not the drive itself
 # Every option code-guard reads (code-guard-main.pl holds the same list as %OPT_KNOWN, and the self-test compares the two).
 KNOWN_OPTIONS = ('root', 'state', 'guard-dir', 'ttl-hours', 'state-minutes', 'allow-refresh', 'local-mcp', 'main-stop', 'max-out-kb', 'wf-many',
                  'held-grants', 'held-minutes', 'clones', 'git', 'rule1-secs', 'probe-secs', 'clone-birth', 'presence', 'probe-lib')
@@ -86,19 +99,108 @@ def load(path):
     return data
 
 
-def render(text, dest, root, perl=DEFAULT_PERL):
-    """The snippet text with the guard folder, the root and the perl filled in: plain text substitution, nothing else in it changes."""
-    dest = os.path.realpath(os.path.expanduser(dest))
-    root = os.path.realpath(os.path.expanduser(root))
+def real_path(p):
+    """p with ~ expanded, made absolute and its symbolic links resolved. Python on Windows gives C:\\x, written here C:/x with a
+    capital drive letter; a Windows path given where Python is not on Windows is only tidied (. and .. taken out)."""
+    p = os.path.expanduser(p)
+    if os.name == 'nt':
+        p = os.path.realpath(p).replace('\\', '/')
+    elif DRIVE_PATH.match(p):
+        p = p[:2] + posixpath.normpath(p[2:].replace('\\', '/'))
+    else:
+        return os.path.realpath(p)
+    return p[0].upper() + p[1:] if DRIVE_PATH.match(p) else p
+
+
+def host_os():
+    """The system as the guard's cg_os names it: windows (Python on Windows, and the msys and cygwin Pythons of Git Bash), darwin, or linux."""
+    if os.name == 'nt' or sys.platform.startswith(('msys', 'cygwin')):
+        return 'windows'
+    return 'darwin' if sys.platform == 'darwin' else 'linux'
+
+
+def path_key(p, osname):
+    r"""cg_path_key of code-guard-main.pl in Python, for comparing two paths only: never a path to open. Lexical: repeated and trailing
+    separators go (/ and d:/ keep theirs), . and .. resolve (.. stops at the root), a relative path stays relative, and the letter case
+    folds on darwin and windows, never on linux. On windows only, \ separates too, and D:\x, D:/x, /d/x, /cygdrive/d/x, \\?\D:\x and
+    \\.\D:\x all give d:/x, D:x gives d:x, and \\server\share\x gives //server/share/x. None for no path."""
+    if not isinstance(p, str) or not p:
+        return None
+    pre, unc, root = '', False, False
+    if osname == 'windows':
+        p = p.replace('\\', '/')
+        m = re.match(r'//[?.]/unc/', p, re.I)
+        if m:
+            p = '//' + p[m.end():]
+        else:
+            p = re.sub(r'\A//[?.]/(?=[A-Za-z]:)', '', p)
+        m = re.match(r'([A-Za-z]):', p)
+        if m:
+            pre, p = m.group(1) + ':', p[2:]
+        else:
+            m = re.match(r'/(?:cygdrive/)?([A-Za-z])(?=/|\Z)', p)
+            if m:
+                pre, p, root = m.group(1) + ':', p[m.end():], True
+            elif re.match(r'//[^/]', p):
+                unc = True
+    if p.startswith('/'):
+        root = True
+    n = []
+    for c in re.split(r'/+', p):
+        if c in ('', '.'):
+            continue
+        if c == '..':
+            if len(n) > (2 if unc else 0) and n[-1] != '..':
+                n.pop()
+            elif not root:
+                n.append('..')
+            continue
+        n.append(c)
+    k = '/'.join(n)
+    k = '//' + k if unc else pre + '/' + k if root else (pre + k) or '.'
+    return k if osname == 'linux' else k.casefold()
+
+
+# The check that runs when the launcher is missing compares the session's folder with the root as path_key does: this filter turns the
+# text it reads (CLAUDE_PROJECT_DIR, then the hook input up to tool_input) into that form, the root's key fills @ROOT_KEY@, and . and ..
+# are the one part of the rule left out (Claude Code gives the folder made absolute, with neither). The template runs it with LC_ALL=C, so
+# that tr and sed take every byte as it is and fold only A-Z (the root holds no other letter); they come from PATH, as cat does.
+KEY_FILTERS = {
+    'linux': "tr -s /",
+    'darwin': "tr -s / | tr A-Z a-z",
+    'windows': r"""tr '\\' / | tr -s / | sed -e 's#/[?.]/\([A-Za-z]:\)#\1#g' -e 's#^/cygdrive/\([A-Za-z]\)/#\1:/#' -e 's#"/cygdrive/\([A-Za-z]\)/#"\1:/#g' """
+               r"""-e 's#^/\([A-Za-z]\)/#\1:/#' -e 's#"/\([A-Za-z]\)/#"\1:/#g' | tr A-Z a-z""",
+}
+
+
+def render(text, dest, root, perl=DEFAULT_PERL, system=None):
+    """The snippet text with the guard folder, the root and the perl filled in: plain text substitution, nothing else in it changes.
+    SYSTEM (windows, darwin or linux) is the one whose path rule the check for a missing launcher follows; by default windows when
+    Python is on Windows or a path is on a drive, else the system it runs on."""
+    dest = real_path(dest)
+    root = real_path(root)
+    win = os.name == 'nt' or bool(DRIVE_PATH.match(dest) or DRIVE_PATH.match(root))
     for name, p in (('DEST', dest), ('--root', root)):
-        if not SAFE_PATH.match(p):
+        if win and not SAFE_WIN_PATH.match(p):
+            sys.exit('%s %r has characters the hook commands cannot carry, or is not on a drive (on Windows the guard folder and the root '
+                     'are both paths such as C:/x/y, with letters, digits, . _ - and /)' % (name, p))
+        if not win and not SAFE_PATH.match(p):
             sys.exit('%s %r has characters the hook commands cannot carry (use letters, digits, . _ - and /)' % (name, p))
     if not PERL_PATH.match(perl):
         sys.exit('--perl %r must be the absolute path of a file named perl (or perl5.34 and the like) whose path holds only letters, digits, . _ - and /: it goes into the hook commands unquoted' % perl)
-    for ph in (PLACEHOLDER_DEST, PLACEHOLDER_ROOT, PLACEHOLDER_PERL):
+    for ph in (PLACEHOLDER_DEST, PLACEHOLDER_ROOT, PLACEHOLDER_PERL, PLACEHOLDER_KEY, PLACEHOLDER_ROOT_KEY):
         if ph not in text:
             sys.exit('the snippet has no %s placeholder: it must be the template that ships with code-guard, not a copy with the paths already filled in' % ph)
-    out = text.replace(PLACEHOLDER_DEST, dest).replace(PLACEHOLDER_ROOT, root).replace(PLACEHOLDER_PERL, perl)
+    system = system or ('windows' if win else host_os())
+    key = path_key(root, system)   # the root as the check for a missing launcher compares it
+    if win:   # the guard folder as Git Bash writes it, the root as Claude Code sends it (with /)
+        values = ((PLACEHOLDER_DEST, '/' + dest[0].lower() + dest[2:]), (PLACEHOLDER_ROOT, root), (PLACEHOLDER_PERL, perl))
+    else:
+        values = ((PLACEHOLDER_DEST, dest), (PLACEHOLDER_ROOT, root), (PLACEHOLDER_PERL, perl))
+    values += ((PLACEHOLDER_KEY, KEY_FILTERS[system]), (PLACEHOLDER_ROOT_KEY, key.rstrip('/')))
+    out = text
+    for ph, value in values:
+        out = out.replace(ph, json.dumps(value)[1:-1])   # into the text of a JSON string: a backslash or a quote is escaped
     bad = option_problems(out)
     if bad:
         sys.exit('the code-guard commands in the snippet have words code-guard does not take as options: %s. Each option is --NAME VALUE, '
@@ -193,13 +295,16 @@ def main():
     dry = '--dry-run' in argv
     argv = [a for a in argv if a != '--dry-run']
     root = take(argv, '--root', DEFAULT_ROOT)
+    osname = take(argv, '--os', None)   # render only: the system whose hooks it renders
     perl = take(argv, '--perl', DEFAULT_PERL)
     sizes = {'install': (3, 4), 'uninstall': (2, 2), 'render': (2, 3)}   # the mode and its arguments
     if not argv or argv[0] not in sizes or not sizes[argv[0]][0] <= len(argv) <= sizes[argv[0]][1]:
         sys.exit(__doc__)
     mode = argv[0]
+    if osname is not None and (mode != 'render' or osname not in KEY_FILTERS):   # --os SYSTEM is for render only
+        sys.exit(__doc__)
     if mode == 'render':
-        out = render(read_snippet(argv[1]), argv[2] if len(argv) > 2 else DEFAULT_DEST, root, perl)
+        out = render(read_snippet(argv[1]), argv[2] if len(argv) > 2 else DEFAULT_DEST, root, perl, osname)
         sys.stdout.buffer.write(out.encode('utf-8'))
         return
     settings = os.path.realpath(os.path.expanduser(argv[1]))
@@ -221,8 +326,7 @@ def main():
     print('%s%s: removed %d code-guard hook(s), added %d hook group(s)%s' % (
         '(dry run) ' if dry else '', settings, removed, added, ('; backup: ' + backup) if backup else ''))
     if mode == 'install':
-        print('the hooks run the guard in %s with %s and act in sessions under %s' % (
-            os.path.realpath(os.path.expanduser(dest)), perl, os.path.realpath(os.path.expanduser(root))))
+        print('the hooks run the guard in %s with %s and act in sessions under %s' % (real_path(dest), perl, real_path(root)))
     if not dry and mode == 'uninstall':
         print('Restart running Claude Code sessions: a hook removed from settings is not guaranteed to leave a running session.')
 

@@ -38,7 +38,7 @@ Everything is under `~/.claude/code-guard/state` (folders 0700): a ledger of eac
 - macOS (see "Platform" below).
 - Claude Code 2.1.332 or later. The hooks use `onFailure: "block"` (from 2.1.295), and the `PreSkillShellCommand` group that guards a skill's shell commands needs 2.1.332: on an older version those commands run unguarded, and 2.1.331 opens each session with a warning dialog about the unknown event. To keep an older version from starting, set the managed setting `requiredMinimumVersion` to `"2.1.332"`. Tested on 2.1.351.
 - Perl with core modules only: `/usr/bin/perl`, the system Perl (tested: 5.34.1), or else the first `perl` on PATH when you install; `/bin/bash`; `python3` for install and uninstall (tested: 3.9.6); `/usr/bin/git` for the look into a clone that rule 1 makes (tested: Apple Git 2.50.1). The look never fetches: in a partial clone (`git clone --filter=blob:none`), a file or object the clone has not downloaded reads as not in the clone.
-- A guard folder and a root whose paths use only letters, digits, `.`, `_`, `-` and `/`: the paths go into the hook commands unquoted, and the installer refuses anything else.
+- A guard folder and a root whose paths use only letters, digits, `.`, `_`, `-` and `/` (on Windows, on a drive: `C:/Users/you/Code`): the paths go into the hook commands unquoted, and the installer refuses anything else.
 
 ## Install
 
