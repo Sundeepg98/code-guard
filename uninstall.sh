@@ -2,7 +2,8 @@
 # Remove the code-guard hooks from ~/.claude/settings.json, or from the settings.json of CLAUDE_CONFIG_DIR when that is set
 # (a timestamped backup is written first).
 # If ~/.claude/code-guard is already gone, use the one-line command in INSTALL.md ("Turn it off") instead.
-# The guard folder (scripts, ledgers, saved outputs, logs) stays unless you pass --purge.
+# The guard folder (scripts, ledgers, saved outputs, logs) stays unless you pass --purge, and --purge keeps it too while a
+# settings file still runs the guard in it.
 # Usage: bash uninstall.sh [--settings FILE] [--dest DIR] [--purge] [--dry-run]
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -35,4 +36,10 @@ topy() { if [ -n "$win" ]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
 pyrun() { if [ -n "$win" ]; then MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "${py[@]}" -I "$@"; else "${py[@]}" -I "$@"; fi; }
 pyrun "$(topy "$here/merge-settings.py")" uninstall "$(topy "$settings")" $dry
 [ -z "$dry" ] || exit 0
-if [ "$purge" = 1 ]; then rm -rf "$dest"; echo "removed $dest"; else echo "kept $dest (ledgers and saved outputs); remove it with: rm -rf $dest"; fi
+if [ "$purge" = 1 ]; then
+  # Only when no settings file still runs the guard in the folder: the one given, the default one, or one install.sh put hooks
+  # into (its settings-files). Without the folder those hooks find no launcher, and the pre-tool ones block every call they gate
+  pyrun "$(topy "$here/merge-settings.py")" inuse "$(topy "$dest")" "$(topy "$settings")" "$(topy "${cfg:-$home/.claude}/settings.json")" ||
+    { echo "kept $dest: take those hooks out first (bash uninstall.sh --settings FILE), then run uninstall.sh --purge again" >&2; exit 1; }
+  rm -rf "$dest"; echo "removed $dest"
+else echo "kept $dest (ledgers and saved outputs); remove it with: rm -rf $dest"; fi

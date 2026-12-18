@@ -4,6 +4,7 @@
   merge-settings.py install SETTINGS SNIPPET [DEST] [--root DIR] [--perl PERL] [--dry-run]
   merge-settings.py uninstall SETTINGS [--dry-run]
   merge-settings.py render SNIPPET [DEST] [--root DIR] [--perl PERL]
+  merge-settings.py inuse DEST [SETTINGS ...]
 
 SNIPPET (settings.snippet.json) is a template: its hook commands hold the placeholders @GUARD_DIR@ (the
 guard folder), @ROOT@ (the folder the guard acts in) and @PERL@ (the perl that runs the guard). DEST is
@@ -28,7 +29,12 @@ for one call), then appends the snippet's hook groups with the guard folder set 
 folder set to DIR and the perl set to PERL. Before writing, it copies SETTINGS to
 SETTINGS.code-guard-backup-YYYYmmdd-HHMMSS (a -N suffix is added rather than overwrite an older
 backup). A symlinked SETTINGS is followed: the file it points to is changed and the link is kept.
---dry-run prints the result and writes nothing."""
+--dry-run prints the result and writes nothing. Unless it is a dry run, install also adds SETTINGS to
+DEST/settings-files, the list of settings files it put hooks into.
+
+inuse names the settings files, among SETTINGS and those in DEST/settings-files, whose hooks still run the
+guard in DEST, and exits 1 if there is one: uninstall.sh --purge then keeps the guard folder, because without
+it those hooks find no launcher and the pre-tool ones block every call they gate."""
 import json, os, posixpath, re, shlex, shutil, sys, time
 
 PLACEHOLDER_DEST = '@GUARD_DIR@'
@@ -110,6 +116,61 @@ def real_path(p):
     else:
         return os.path.realpath(p)
     return p[0].upper() + p[1:] if DRIVE_PATH.match(p) else p
+
+
+def guard_form(dest):
+    """The guard folder DEST as the hook commands hold it after G=: as Git Bash writes it on Windows (/c/x/y), else its real path."""
+    d = real_path(dest)
+    return '/' + d[0].lower() + d[2:] if (os.name == 'nt' or DRIVE_PATH.match(d)) else d
+
+
+GUARD_SET = re.compile(r'(?:^|[\s;&|])G=([^;\s]+);')   # G=FOLDER; as the hook commands set the guard folder
+GUARD_AT = re.compile(r'(?:^|[\s"\'=])([^\s"\'=;]+)[/\\]code-guard\.pl\b')   # FOLDER/code-guard.pl
+
+
+def guard_key(dest):
+    """The system whose path rule applies to the guard folder DEST, and the path key of DEST under it."""
+    system = 'windows' if (os.name == 'nt' or DRIVE_PATH.match(real_path(dest))) else host_os()
+    return system, path_key(guard_form(dest), system)
+
+
+def runs_guard_in(hook, system, key):
+    """Whether the hook runs the guard in the folder whose path key is KEY: G=FOLDER; ..., or FOLDER/code-guard.pl, with FOLDER in
+    any spelling of it that path_key takes as the same (other separators, and other letter case where the case does not count)."""
+    if not isinstance(hook, dict):
+        return False
+    words = [str(hook.get('command', ''))] + [str(a) for a in (hook.get('args') or [])]
+    return any(path_key(f, system) == key for w in words for f in GUARD_SET.findall(w) + GUARD_AT.findall(w))
+
+
+def guard_hooks(st, system, key):
+    """How many hooks of the settings object st run the guard in the folder whose path key is KEY."""
+    hooks = st.get('hooks')
+    if not isinstance(hooks, dict):
+        return 0
+    return sum(1 for groups in hooks.values() if isinstance(groups, list)
+               for g in groups if isinstance(g, dict) and isinstance(g.get('hooks'), list)
+               for h in g['hooks'] if runs_guard_in(h, system, key))
+
+
+RECORD = 'settings-files'   # in the guard folder: the settings files install put hooks into, one path a line
+
+
+def recorded(dest):
+    try:
+        with open(os.path.join(real_path(dest), RECORD), encoding='utf-8') as f:
+            return [line.rstrip('\r\n') for line in f if line.strip()]
+    except OSError:
+        return []
+
+
+def note_settings(dest, settings):
+    """Add SETTINGS to the guard folder's list of the settings files that hold its hooks (uninstall.sh --purge reads it)."""
+    folder = real_path(dest)
+    system = guard_key(dest)[0]
+    if os.path.isdir(folder) and path_key(settings, system) not in [path_key(r, system) for r in recorded(dest)]:
+        with open(os.path.join(folder, RECORD), 'a', encoding='utf-8') as f:
+            f.write(settings + '\n')
 
 
 def host_os():
@@ -194,7 +255,7 @@ def render(text, dest, root, perl=DEFAULT_PERL, system=None):
     system = system or ('windows' if win else host_os())
     key = path_key(root, system)   # the root as the check for a missing launcher compares it
     if win:   # the guard folder as Git Bash writes it, the root as Claude Code sends it (with /)
-        values = ((PLACEHOLDER_DEST, '/' + dest[0].lower() + dest[2:]), (PLACEHOLDER_ROOT, root), (PLACEHOLDER_PERL, perl))
+        values = ((PLACEHOLDER_DEST, guard_form(dest)), (PLACEHOLDER_ROOT, root), (PLACEHOLDER_PERL, perl))
     else:
         values = ((PLACEHOLDER_DEST, dest), (PLACEHOLDER_ROOT, root), (PLACEHOLDER_PERL, perl))
     values += ((PLACEHOLDER_KEY, KEY_FILTERS[system]), (PLACEHOLDER_ROOT_KEY, key.rstrip('/')))
@@ -297,7 +358,7 @@ def main():
     root = take(argv, '--root', DEFAULT_ROOT)
     osname = take(argv, '--os', None)   # render only: the system whose hooks it renders
     perl = take(argv, '--perl', DEFAULT_PERL)
-    sizes = {'install': (3, 4), 'uninstall': (2, 2), 'render': (2, 3)}   # the mode and its arguments
+    sizes = {'install': (3, 4), 'uninstall': (2, 2), 'render': (2, 3), 'inuse': (2, 99)}   # the mode and its arguments
     if not argv or argv[0] not in sizes or not sizes[argv[0]][0] <= len(argv) <= sizes[argv[0]][1]:
         sys.exit(__doc__)
     mode = argv[0]
@@ -306,6 +367,22 @@ def main():
     if mode == 'render':
         out = render(read_snippet(argv[1]), argv[2] if len(argv) > 2 else DEFAULT_DEST, root, perl, osname)
         sys.stdout.buffer.write(out.encode('utf-8'))
+        return
+    if mode == 'inuse':
+        form = guard_form(argv[1])
+        system, key = guard_key(argv[1])
+        busy, seen = [], set()
+        for p in argv[2:] + recorded(argv[1]):
+            path = os.path.realpath(os.path.expanduser(p))
+            if path_key(path, system) in seen or not os.path.isfile(path):
+                continue
+            seen.add(path_key(path, system))
+            n = guard_hooks(load(path), system, key)
+            if n:
+                busy.append('%s (%d hook command(s))' % (path, n))
+        if busy:
+            sys.exit('these settings files still run the guard in %s: %s' % (form, '; '.join(busy)))
+        print('no settings file code-guard knows of runs the guard in %s' % form)
         return
     settings = os.path.realpath(os.path.expanduser(argv[1]))
     st = load(settings)
@@ -323,6 +400,8 @@ def main():
     if st.get('disableAllHooks') is True:
         print('note: %s sets "disableAllHooks": true, so no hooks from it run until that is removed' % settings)
     backup = save(settings, st, dry)
+    if mode == 'install' and not dry:
+        note_settings(dest, settings)
     print('%s%s: removed %d code-guard hook(s), added %d hook group(s)%s' % (
         '(dry run) ' if dry else '', settings, removed, added, ('; backup: ' + backup) if backup else ''))
     if mode == 'install':

@@ -66,7 +66,8 @@ The script:
    uninstall.sh takes the same default) as
    settings.json.code-guard-backup-YYYYmmdd-HHMMSS (with -1, -2 and so on when that name is taken), removes any older
    code-guard hooks, and appends the hook groups. Everything else in the file is kept. If
-   settings.json is a symlink, the file it points to is changed and the link stays.
+   settings.json is a symlink, the file it points to is changed and the link stays. It notes the settings file in
+   ~/.claude/code-guard/settings-files, which uninstall.sh --purge reads.
 
 On Windows, run it from Git Bash, which runs the hooks too. There ~ is %USERPROFILE%, as for Claude Code, so the
 defaults are %USERPROFILE%\.claude\settings.json, %USERPROFILE%\.claude\code-guard and %USERPROFILE%\Code. Python
@@ -639,7 +640,9 @@ Not run live. The first time one of these comes up, look in the guard log (log/g
 - **For one session:** `claude --settings '{"disableAllHooks": true}'`. The docs say this
   applies whatever the project's settings say; it wasn't tested here.
 - **For good**, from a terminal: `bash ~/.claude/code-guard/uninstall.sh`. It backs up settings.json first and
-  keeps the ledgers; add `--purge` to delete ~/.claude/code-guard too.
+  keeps the ledgers; add `--purge` to delete ~/.claude/code-guard too. --purge keeps the folder, names the file and exits 1
+  while a settings file still runs the guard there (the one it worked on, the default one, or one install.sh put hooks into,
+  as listed in ~/.claude/code-guard/settings-files): hooks whose launcher is gone block every call they gate.
 - **If ~/.claude/code-guard is gone:** run uninstall.sh from the package folder, or this
   one line. It removes every hook group that mentions code-guard.pl, keeps
   everything else, and leaves a copy of the old file next to it
