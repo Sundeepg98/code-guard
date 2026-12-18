@@ -1875,6 +1875,9 @@ EOD
     check('approval: stop intent is read from the message as before, and a stop is not a go-ahead', $pj->($sid)->{stop} && !$pj->($sid)->{cfg}, $J->encode($pj->($sid)));
     $says->($sid, 'go');
     check('approval: ... a go-ahead after it, with no new ask, clears the stop flag and approves nothing', !$pj->($sid)->{stop} && !$pj->($sid)->{cfg}, $J->encode($pj->($sid)));
+    $says->('ak-stops', "Please stop the workflow now and send the summary to alice.smith${AT}example.com once it has ended, then write a short note for the team about what changed, what is left and who picks it up next week");
+    my $stsent = $pj->('ak-stops')->{stop_sentence} // '';
+    check('approval: the stop sentence kept in prompt.json is cut to 160 characters, and the e-mail address in it is kept as ***@***', length($stsent) <= 163 && $stsent =~ /\.\.\.\z/ && index($stsent, '***@***') >= 0 && $stsent !~ /alice|example\.com/, $stsent);
     { my $sst = 'ak-stop-cut'; my $pre = 'Please stop the workflow now and mail the summary of the run'; $pre .= ' and the logs' while length($pre) < 140;   # an address that starts before character 160 of the sentence and ends after it
       $says->($sst, "$pre to alice.smith${AT}example.com when it is done."); my $ps = $pj->($sst);
       check('approval: the stop sentence kept in the record has its e-mail address masked before the 160-character cut, so an address across the cut keeps no part of itself (F11)', $ps->{stop} && defined $ps->{stop_sentence} && $ps->{stop_sentence} =~ / to \*\*\*/ && $ps->{stop_sentence} !~ /alic|smith|exampl/, $J->encode($ps)) }   # the mask itself may be cut: "***@*..."
