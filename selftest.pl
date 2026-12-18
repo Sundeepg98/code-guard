@@ -2884,6 +2884,24 @@ EOD
     my ($f31o3, $f31r3) = $runi->("$pk/install.sh", {}, '--settings', $f31u, '--dest', $f31d, '--root', $ir1); my @f31i = $allcmds->($f31u);
     my ($f31o4, $f31r4) = $runi->("$pk/uninstall.sh", {}, '--settings', $f31u, '--dest', $f31d); my @f31left = $allcmds->($f31u);
     check('installer, uninstaller: a hook that only mentions code-guard.pl is kept by install and by uninstall; only the hooks that run the launcher come and go', $f31r3 == 0 && $f31r4 == 0 && scalar(grep { $_ eq $mine } @f31i) == 1 && @f31i == $ncmd + 1 && "@f31left" eq $mine, "install rc=$f31r3, " . scalar(@f31i) . " commands; uninstall rc=$f31r4, left: @f31left; $f31o3 $f31o4");
+    # the install gate and the way back (F40): a package whose self-test fails is not installed, and an install then an uninstall give back the
+    # settings file byte for byte, also through a symbolic link (the file Python writes: indent 2, a newline at the end)
+    my ($pkf) = $pkcopy->('inst-pkg-failtest'); open(my $ftf, '>', "$pkf/selftest.pl") or die; print $ftf "#!/usr/bin/perl\nprint qq{3 passed, 1 failed\\n}; exit 1;\n"; close $ftf;
+    my $ftset = "$ih/settings-failtest.json"; open(my $fth, '>', $ftset) or die; print $fth '{"theme":"dark"}'; close $fth;
+    my ($fto, $ftrc) = $runi->("$pkf/install.sh", {}, '--settings', $ftset, '--dest', "$ih/guard-failtest", '--root', $ir1);
+    check('installer: when the self-test fails, install.sh stops before it copies anything: no guard folder is made, the settings file is unchanged, and it says the self-test failed', $ftrc != 0 && !-e "$ih/guard-failtest" && ($slurp->($ftset) // '') eq '{"theme":"dark"}' && $fto =~ /self-test failed/, "rc=$ftrc $fto");
+    my $pre = qq({\n  "theme": "dark",\n  "hooks": {\n    "Stop": [\n      {\n        "hooks": [\n          {\n            "type": "command",\n            "command": "echo mine"\n          }\n        ]\n      }\n    ]\n  },\n  "permissions": {\n    "allow": [\n      "Bash(ls)"\n    ]\n  }\n}\n);
+    my $rtm = "$ih/f40-merged.json"; open(my $rth, '>', $rtm) or die; print $rth $pre; close $rth;
+    my ($rti, $rtir) = $runi->("$pk/install.sh", {}, '--settings', $rtm, '--dest', "$ih/guard-f40", '--root', $ir1); my $rtmid = $cmdsof->($rtm);
+    my ($rtu, $rtur) = $runi->("$pk/uninstall.sh", {}, '--settings', $rtm, '--dest', "$ih/guard-f40");
+    check('installer, uninstaller: an install then an uninstall give back a settings file that held hooks and settings of its own, byte for byte', $rtir == 0 && $rtmid == $ncmd && $rtur == 0 && ($slurp->($rtm) // '') eq $pre, "install rc=$rtir ($rtmid commands), uninstall rc=$rtur; now: " . substr($slurp->($rtm) // 'gone', 0, 300));
+    my ($rtt, $rtl) = ("$ih/f40-target.json", "$ih/f40-link.json"); open($rth, '>', $rtt) or die; print $rth $pre; close $rth;
+    if (my $why = cannot('symlinks')) { skip_section('installer, uninstaller: the round trip through a symbolic link', $why) }   # Git Bash's perl may copy the file instead of linking it
+    else { symlink($rtt, $rtl);
+      my ($rli, $rlir) = $runi->("$pk/install.sh", {}, '--settings', $rtl, '--dest', "$ih/guard-f40", '--root', $ir1); my $rlmid = $cmdsof->($rtt);
+      my ($rlu, $rlur) = $runi->("$pk/uninstall.sh", {}, '--settings', $rtl, '--dest', "$ih/guard-f40");
+      check('installer, uninstaller: ... and through a symbolic link: the link stays a link to the same file, and that file comes back byte for byte', $rlir == 0 && $rlmid == $ncmd && $rlur == 0 && -l $rtl && readlink($rtl) eq $rtt && ($slurp->($rtt) // '') eq $pre, "install rc=$rlir ($rlmid commands), uninstall rc=$rlur; link " . (-l $rtl ? 'kept' : 'gone') . '; now: ' . substr($slurp->($rtt) // 'gone', 0, 300));
+    }
   }
 }
 finish();
