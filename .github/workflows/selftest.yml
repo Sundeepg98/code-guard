@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(startsWith(github.ref, 'refs/heads/lane/') && contains(github.ref, '-mut-') && '["ubuntu-latest"]' || '["macos-latest","ubuntu-latest","windows-latest"]') }}
+        os: ${{ fromJSON(startsWith(github.ref, 'refs/heads/lane/') && (contains(github.ref, '-mut-') && '["ubuntu-latest"]' || '["ubuntu-latest","windows-latest"]') || '["macos-latest","ubuntu-latest","windows-latest"]') }}
     defaults:
       run:
         shell: bash
