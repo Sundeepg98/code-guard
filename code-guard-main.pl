@@ -4967,7 +4967,14 @@ sub gql_reads {   # the git objects a GitHub GraphQL query reads, when that is a
       }
       elsif ($lvl eq 'repo') {
         my ($k) = keys %$a; return 0 unless $f eq 'object' && keys(%$a) == 1 && $k =~ /\A(?:expression|oid)\z/ && @{$a->{$k}};
-        push @reads, [@$o, $k, $a->{$k}[0]]; $sel->('obj', $o, $dp + 1) or return 0;
+        my $rd = [@$o, $k, $a->{$k}[0]]; push @reads, $rd; $sel->('obj', $rd, $dp + 1) or return 0;   # the object read rides along, for a field that reads a path in it
+      }
+      elsif ($f eq 'file') {   # Commit.file(path:): the file at that commit, read first so its message is the one given (review G22-2)
+        return 0 unless @$o == 4 && keys(%$a) == 1 && $a->{path} && @{$a->{path}};
+        my ($ow, $nm, $k, $v) = @$o; my $rev = $k eq 'oid' ? $v : $v !~ /:/ ? $v : undef;
+        return 0 unless defined $rev;
+        my $fr = [$ow, $nm, 'expression', "$rev:$a->{path}[0]"]; unshift @reads, $fr;
+        if ($is->('p', '{')) { $sel->('obj', $fr, $dp + 1) or return 0 }
       }
       else { return 0 unless $GQL_OBJ{$f}; if ($is->('p', '{')) { $sel->('obj', $o, $dp + 1) or return 0 } }
       $n++;
