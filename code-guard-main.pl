@@ -4294,7 +4294,7 @@ sub net_cmd {
   if ($b eq 'curl') { my (undef, $q) = curl_query(\@a); @urls = map { (my $x = $_) =~ s/#.*\z//s; $x . (index($x, '?') >= 0 ? '&' : '?') . $q } @urls if length $q }   # -G sends the -d fields, and --url-query adds its own, as the query string of the read (review G13-1)
   my $wr = net_writes($b, \@a) ? {skip => 1} : undef;
   my @dn = grep { defined } map { github_local_deny($_, $wr) } @urls;
-  if ($b eq 'curl' && grep { gql_url($_) } @urls) { my $g = graphql_json_deny(curl_body(\@a)); push @dn, $g if defined $g }   # a GraphQL query sent with curl
+  if ($b eq 'curl' && grep { gql_url($_) } @urls) { my $g = graphql_json_deny(curl_body(\@a, $ctx->{cwd})); push @dn, $g if defined $g }   # a GraphQL query sent with curl
   my ($deny) = ((grep { !ref $_ || $_->{hard} } @dn), @dn);   # a block (a pinned commit) wins over a hint when one command reads both
   add_item($ctx, {kind => $b, key => join(' ', $b, @a), summary => head(join(' ', $b, @a)), local_deny => $deny,
     save => ((@urls && !grep { !github_url($_) } @urls) ? 1 : 0), state => ((grep { url_state($_) } @urls) ? 1 : 0), secret => may_print_secret($b, @a)});
@@ -4905,8 +4905,8 @@ sub curl_query {   # what curl adds to the URL's query string: the -d fields whe
   }
   return ($get, join('&', grep { length } @q));
 }
-sub curl_body {   # the one body a curl command sends, as typed (-d, --data, --data-raw, --data-binary, --data-ascii, --json); undef for none, for several, or for one read from a file
-  my $a = shift; my @b;
+sub curl_body {   # the one body a curl command sends (-d, --data, --data-raw, --data-binary, --data-ascii, --json), as typed or read from the file @FILE names when the guard can read it; undef for none, for several, or for one it can't read
+  my ($a, $cwd) = @_; my @b;
   for (my $i = 0; $i < @$a; $i++) {
     my $o = $a->[$i];
     if ($o =~ /\A--(data|data-raw|data-binary|data-ascii|json)(?:=(.*))?\z/s) { push @b, [$1, defined $2 ? $2 : $a->[++$i]] }
@@ -4914,7 +4914,12 @@ sub curl_body {   # the one body a curl command sends, as typed (-d, --data, --d
     elsif ($o =~ /\A--data-urlencode(?:=|\z)/ || $o =~ /\A-[A-Za-z]+d/) { return undef }   # a body it does not read as typed
   }
   return undef unless @b == 1 && defined $b[0][1];
-  return undef if $b[0][0] ne 'data-raw' && $b[0][1] =~ /\A@/;
+  if ($b[0][0] ne 'data-raw' && $b[0][1] =~ /\A@(.*)\z/s) {   # @FILE: curl sends the file (review G22-3); -d, --data and --data-ascii drop its line breaks
+    my $f = $1; return undef if !length $f || $f eq '-' || !defined $cwd;
+    my $t = readable_text(abspath($f, $cwd)) // return undef;
+    $t =~ s/[\r\n]+//g if $b[0][0] =~ /\A(?:data|data-ascii)\z/;
+    return $t;
+  }
   return $b[0][1];
 }
 sub gql_lex {   # GraphQL tokens: [n, name], [s, string], [i, number], [p, punctuator]; undef for text it does not read (a block string, a character GraphQL does not have, a very long query)
@@ -5067,7 +5072,7 @@ sub gh_cmd {
   if ($s eq 'repo' && $s2 eq 'clone' && defined $w[2]) { $deny = clone_deny($w[2]) }
   my ($state, $mut) = (0, 0);   # state: may repeat after state_minutes; mut: a change that lets state calls run again (T1)
   if ($s eq 'api') {
-    my ($method, @fl, $unk);   # @fl: the -f and -F fields, as [key=value, 1 for -F]; $unk: a body or a field the guard can't read (--input, -F key=@file)
+    my ($method, @fl, $unk, $inf);   # @fl: the -f and -F fields, as [key=value, 1 for -F]; $unk: a body or a field the guard can't read (--input, -F key=@file); $inf: the --input file
     for (my $i = 1; $i <= $#w; $i++) {
       my $x = $w[$i];
       if ($x =~ /^(?:-X|--method)$/) { $method = uc($w[++$i] // '') }
@@ -5075,7 +5080,7 @@ sub gh_cmd {
       elsif ($x =~ /^(?:-f|-F|--raw-field|--field)$/) { push @fl, [$w[++$i] // '', ($x eq '-F' || $x eq '--field') ? 1 : 0] }
       elsif ($x =~ /^--(raw-)?field=(.*)$/s) { push @fl, [$2, defined $1 ? 0 : 1] }
       elsif ($x =~ /^-([fF])(.+)$/s) { push @fl, [$2, $1 eq 'F' ? 1 : 0] }
-      elsif ($x =~ /^--input(?:=|$)/) { $unk = 1; $i++ if $x eq '--input' }
+      elsif ($x =~ /^--input(?:=(.*))?$/s) { $unk = 1; $inf = defined $1 ? $1 : $w[++$i] }
     }
     my ($ep) = grep { my $n = url_norm($_); $n =~ m{^/?repos/} || $n =~ m{^https?://api\.github\.com/repos/}i } @w[1 .. $#w];   # the endpoint, as a path or as a full API URL
     my ($known, $phs) = (1, undef);
@@ -5107,10 +5112,19 @@ sub gh_cmd {
     }
     if (grep { $_ eq 'graphql' } @w[1 .. $#w]) {   # GraphQL: a read unless it holds a mutation; a query that reads only git objects gets rule 1, from its -f and -F fields (query, and the variables)
       $state = 1; $mut = (grep { /\bmutation\b/ } @w) ? 1 : 0;
-      if (!$mut && !$unk) {
+      my $ftext = sub { my $f = shift; return undef if !defined $f || !length $f || $f eq '-'; return readable_text(abspath($f, $ctx->{cwd})) };   # a file gh reads when it runs, read now when the guard can (review G22-3)
+      if (!$mut && defined $inf) {   # --input FILE: the request body, {"query": ..., "variables": {...}}
+        my $bt = $ftext->($inf);
+        if (defined $bt) { $mut = 1 if $bt =~ /\bmutation\b/; $deny = graphql_json_deny($bt) if !$mut && !@fl && $known }
+      }
+      elsif (!$mut && !$unk) {
         my ($q, %v);
-        for my $f (@fl) { my ($k, $x) = split /=/, $f->[0], 2; next unless defined $x; if ($f->[1] && $x =~ /^@/) { $v{$k} = undef } elsif ($k eq 'query') { $q = $f->[1] ? $fill->($x) : $x } else { $v{$k} = $f->[1] ? $fill->($x) : $x } }   # -F key=@file is read when it runs
-        $deny = graphql_local_deny($q, \%v) if defined $q && $known;
+        for my $f (@fl) {
+          my ($k, $x) = split /=/, $f->[0], 2; next unless defined $x;
+          if ($f->[1] && $x =~ /^@(.*)\z/s) { my $t = $k eq 'query' ? $ftext->($1) : undef; if (defined $t) { $q = $t; $mut = 1 if $t =~ /\bmutation\b/ } else { $v{$k} = undef } }   # -F query=@FILE: the query in FILE; another -F key=@file is read when it runs
+          elsif ($k eq 'query') { $q = $f->[1] ? $fill->($x) : $x } else { $v{$k} = $f->[1] ? $fill->($x) : $x }
+        }
+        $deny = graphql_local_deny($q, \%v) if defined $q && $known && !$mut;
       }
     }
     elsif ($get) { $state = defined $ep ? api_state($epq // $epn) : 1 }

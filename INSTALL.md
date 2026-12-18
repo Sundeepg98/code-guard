@@ -158,8 +158,9 @@ Nothing per call. The hooks allow, deny or block on their own, and every denial 
 local alternative: the clone path with a `git show`, `git log`, `git ls-tree`, `git diff`,
 `git rev-parse`, `git cat-file` or `git archive` command, the saved output, or the ledger entry. For
 rule 1 (a GitHub read that the local clone can answer; a source archive, as a tarball, zipball,
-codeload or archive link, and a GraphQL query that reads only git objects count too) the denial
-depends on the ref:
+codeload or archive link, and a GraphQL query that reads only git objects count too, also one sent
+from a file the guard can read: `curl -d @FILE`, `gh api graphql --input FILE` or `-F query=@FILE`)
+the denial depends on the ref:
 - **A commit SHA** (a full one, or a short one that resolves in the clone) is a block: a SHA never
   changes, so the clone is current for it, and a `git fetch` of a SHA the clone has is a block too
   (run in the clone, or naming it with `-C`, `--git-dir` or `GIT_DIR`). A file read at a commit the

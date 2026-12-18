@@ -1147,6 +1147,9 @@ eval {{
       system('mkdir', '-p', "$root/fam-work/.git") == 0 or die "mkdir fam-work\n"; open(my $fw, '>', "$root/fam-work/.git/config") or die "fam-work: $!\n"; print $fw "[remote \"origin\"]\n\turl = https://github.com/example-org/fam-repo.git\n"; close $fw;   # a working folder whose origin is the cloned repo: gh api's {owner} and {repo} name it
       system('cp', '-R', $cl, "$org/fam-repo5") == 0 or die "cp fam-repo5\n"; system($gitbin, '-C', "$org/fam-repo5", 'config', 'remote.origin.promisor', 'true') == 0 or die "config fam-repo5\n";   # a partial clone: it can hold a commit without the content of its files
       open(my $fu, '>', "$root/fam-urls.txt") or die "fam-urls: $!\n"; print $fu "https://raw.githubusercontent.com/example-org/fam-repo/$id{c3}/a.txt\n"; close $fu;   # a URL list for wget -i
+      open(my $fq, '>', "$root/fam-q.json") or die "fam-q: $!\n"; print $fq '{"query":"{repository(owner:\"example-org\",name:\"fam-repo\"){object(expression:\"' . $id{c3} . ':a.txt\"){... on Blob{text}}}}"}' . "\n"; close $fq;   # a GraphQL body in a file
+      open(my $fg, '>', "$root/fam-q.graphql") or die "fam-q: $!\n"; print $fg '{repository(owner:"example-org",name:"fam-repo"){object(expression:"' . $id{c3} . ':a.txt"){... on Blob{text}}}}' . "\n"; close $fg;   # a GraphQL query in a file
+      open(my $fm, '>', "$root/fam-m.json") or die "fam-m: $!\n"; print $fm '{"query":"mutation { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"}' . "\n"; close $fm;   # a GraphQL mutation in a file
     }
     my $gh = 'gh api'; my $R = 'repos/example-org/fam-repo'; my $W = 'https://github.com/example-org/fam-repo'; my $A = 'https://api.github.com/' . $R; my $RAW = 'https://raw.githubusercontent.com/example-org/fam-repo';
     my @rows = (
@@ -1365,6 +1368,10 @@ eval {{
       ['file at a full SHA, GraphQL Commit.file(path:) (G22-2)', 'Bash', "$gh graphql -f query='{ repository(owner: \"example-org\", name: \"fam-repo\") { object(oid: \"\@c3\@\") { ... on Commit { file(path: \"a.txt\") { object { ... on Blob { text } } } } } } }'", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a branch, GraphQL Commit.file(path:) (G22-2)', 'Bash', "$gh graphql -f query='{repository(owner:\"example-org\",name:\"fam-repo\"){object(expression:\"release\"){... on Commit{file(path:\"src/b.txt\"){object{... on Blob{text}}}}}}}'", 'hint', 'CL show origin/release:src/b.txt'],
       ['GraphQL Commit.file that also asks for a field a clone lacks is left alone (G22-2 control)', 'Bash', "$gh graphql -f query='{repository(owner:\"example-org\",name:\"fam-repo\"){object(oid:\"\@c3\@\"){... on Commit{file(path:\"a.txt\"){language{name}}}}}}'", 'allow'],
+      ['file at a full SHA, a GraphQL body curl reads from a file (G22-3)', 'Bash', "curl -s -X POST -d \@$root/fam-q.json https://api.github.com/graphql", 'deny', 'CL show @c3@:a.txt', 'never changes'],
+      ['file at a full SHA, a GraphQL body gh api reads with --input (G22-3)', 'Bash', "$gh graphql --input $root/fam-q.json", 'deny', 'CL show @c3@:a.txt'],
+      ['file at a full SHA, a GraphQL query gh api reads with -F query=@FILE (G22-3)', 'Bash', "$gh graphql -F query=\@$root/fam-q.graphql", 'deny', 'CL show @c3@:a.txt'],
+      ['a GraphQL mutation in an --input file is left alone (G22-3 control)', 'Bash', "$gh graphql --input $root/fam-m.json", 'allow'],
       ['file at a full SHA, raw URL with no scheme', 'Bash', "curl -sL raw.githubusercontent.com/example-org/fam-repo/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['file at a full SHA, raw URL with a user and token before the host', 'Bash', "curl -s https://x-access-token:abc${AT}raw.githubusercontent.com/example-org/fam-repo/\@c3\@/a.txt", 'deny', 'CL show @c3@:a.txt', 'never changes'],
       ['commit page at a SHA, a user before the host', 'Bash', "curl -s https://tok${AT}github.com/example-org/fam-repo/commit/\@c3\@", 'deny', 'CL show --stat @c3@.'],
