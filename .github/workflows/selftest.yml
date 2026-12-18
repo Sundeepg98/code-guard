@@ -33,9 +33,13 @@ jobs:
           set -eu
           rt="$RUNNER_TEMP"
           if [ "$RUNNER_OS" = Windows ]; then rt="$(cygpath -u "$RUNNER_TEMP")"; fi
+          echo "perl on PATH: $(command -v perl)"
+          perl -e 'print "$^V $^O\n"'
+          echo "perl used: /usr/bin/perl"
+          /usr/bin/perl -e 'print "$^V $^O\n"'
           home="$(mktemp -d "$rt/home.XXXXXX")"
           tmp="$(mktemp -d "$rt/tmp.XXXXXX")"
-          HOME="$home" TMPDIR="$tmp" perl selftest.pl "$PWD"
+          HOME="$home" TMPDIR="$tmp" /usr/bin/perl selftest.pl "$PWD"
       - name: red-check
         if: ${{ !cancelled() && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/fix/review-2026-12-18' }}
         continue-on-error: true
@@ -55,4 +59,4 @@ jobs:
           home="$(mktemp -d "$rt/home.XXXXXX")"
           tmp="$(mktemp -d "$rt/tmp.XXXXXX")"
           cd "$rt/red-base"
-          HOME="$home" TMPDIR="$tmp" perl selftest.pl "$PWD"
+          HOME="$home" TMPDIR="$tmp" /usr/bin/perl selftest.pl "$PWD"
