@@ -27,9 +27,13 @@ The folder you install from (the package folder) stays when the installed copy i
 | external-tools | Not in the package: your own list of scripts to count as external calls, kept in the guard folder (see "Counting your own scripts"); install.sh never replaces it |
 
 Requirements: macOS only (README.md, "Platform"); /usr/bin/perl (core modules only), /bin/sh, /bin/bash and python3 for install and
-uninstall, and /usr/bin/git for rule 1's look into a clone; Claude Code 2.1.295 or later (for `onFailure: "block"`).
+uninstall, and /usr/bin/git for rule 1's look into a clone; Claude Code 2.1.332 or later (`onFailure: "block"` needs 2.1.295;
+the PreSkillShellCommand group of the snippet needs 2.1.332: on an older version a skill's shell commands run unguarded, and
+2.1.331 opens each session with a warning dialog about the unknown event). To keep an older version from starting, set the
+managed setting `requiredMinimumVersion` to "2.1.332".
 The hooks run perl without PERL5LIB, PERLLIB, PERL5OPT, PERL_UNICODE and PERLIO: when the environment Claude Code starts
 a hook with sets any of them, the launcher runs itself again without them.
+A lone surrogate escape (one that is not half of a pair) in the hook input is read as U+FFFD instead of stopping the hook.
 The self-test of this version passes on macOS 26.7 (arm64) with Claude Code 2.1.351 installed, perl 5.34.1, python3 3.9.6 and Apple
 git 2.50.1 (it does not start Claude Code). Earlier builds of these files were tested live on Claude Code 2.1.337 to 2.1.340, and the unchanged rules also ran live
 on 2.1.351, in a session of several hours with no internal error logged. The later changes (those made for sharing, for the known limits and for the follow-ups) were partly tried live on 2.1.351 as well. The
@@ -278,9 +282,10 @@ and its folder given in separate fields, and programs the server runs from a fil
 Bash and Monitor commands get three checks:
 1. **Writers.** A redirection, tee, cp, mv, ln, rm, chmod, sed -i, or inline python, perl or
    node code that writes to a protected path; a run of code-guard's install.sh, uninstall.sh or
-   merge-settings.py against one (a `--dry-run` of uninstall.sh or merge-settings.py only prints, and passes;
+   merge-settings.py against one (a `--dry-run` of uninstall.sh or merge-settings.py only prints, and passes this check;
    install.sh with `--dry-run` still copies its files into `--dest`, so it is judged by `--dest` alone and passes
-   with a scratch folder; `--settings`, `--dest` and `--root` take the next word as their value, even when it
+   this check with a scratch folder; run from the guard folder itself, each of them still names a guard file, and check 2
+   below refuses it (bash and python3 are not known readers); `--settings`, `--dest` and `--root` take the next word as their value, even when it
    is `--dry-run`); a `claude` start without these hooks (`--bare`,
    `--setting-sources` without user, `--settings` that sets disableAllHooks,
    CLAUDE_CONFIG_DIR).
@@ -306,7 +311,8 @@ Bash and Monitor commands get three checks:
    ksh with -c, and eval, are judged by the text they run, with the variables and shadows set
    earlier on the line.
    A reader loses that standing with an option that runs or writes (rg --pre, less -o or
-   LESSOPEN, sort -o, find -exec or -delete, git --output or a -c setting that runs a program,
+   LESSOPEN, sort -o, find -delete or -fprint (also -fprint0, -fprintf, -fls) or find -exec (also -execdir, -ok,
+   -okdir) with a command that is not itself a known reader, git --output or a -c setting that runs a program,
    xxd -r), with an environment prefix other than a locale, time zone, terminal, pager or colour
    setting (or a PATH made only of the system bin folders), with a name such as LESSOPEN,
    GIT_EXTERNAL_DIFF, GIT_CONFIG*, PERL5LIB or DEVELOPER_DIR anywhere on the line, when the
@@ -344,8 +350,9 @@ in config-writes.jsonl, with how it was allowed (via: keyword, go-ahead or held-
 one is logged as "settings/guard change allowed".
 - **The words.** settings, hooks, permissions and code-guard in any letter case (the first three also in the singular),
   and code-guard also written code guard (one space) or codeguard. Nothing broader: two spaces, an underscore, a newline
-  or a longer word does not count. UserPromptSubmit records, for each message you send, only whether it mentions those
-  words (a yes/no flag in prompt.json, no text). Task notifications don't change it, and they leave an
+  or a longer word does not count. UserPromptSubmit records, for each message you send, whether it mentions those
+  words and whether it asks to stop (flags in prompt.json); when it asks to stop, the sentence that asks is kept there too, up to
+  160 characters, with tokens and passwords masked, e-mail addresses replaced by `***@***` and names and numbers kept. Task notifications don't change it, and they leave an
   open approval request (below) in place. A subagent
   or workflow agent is judged by your latest message in the main session, unless it holds an
   approval (below).
@@ -504,7 +511,7 @@ session id.
 | sessions/SID/.lock | The session lock | same |
 | pending/* | A call between its pre and post hooks | after 24 hours |
 | workflows/active.json, history.jsonl | Workflow launches and their state | kept |
-| log/guard-YYYYMMDD.log | One line per decision; a call or stop by an agent ends its line with agent_id=ID (the first 64 characters). Before a hook's own line come lines for what it settled on its way, with "verdict" (a message's verdict voids its flags) or "bg-end" (a call that ran in the background ended, and how) where the decision goes and "-" where the milliseconds go | after 7 days, by the date in the name |
+| log/guard-YYYYMMDD.log | One line per decision, where the decision is `allow` or `deny`, or `allow+note` (an external call that went through with a note), `recorded` (the post-hook row of such a call, or a workflow launch), `block` (the Stop hook refused a report) or `violation-logged` (a Stop row that only logs the missing line); a call or stop by an agent ends its line with agent_id=ID (the first 64 characters). Before a hook's own line come lines for what it settled on its way, with "verdict" (a message's verdict voids its flags) or "bg-end" (a call that ran in the background ended, and how) where the decision goes and "-" where the milliseconds go | after 7 days, by the date in the name |
 | log/errors.log | Internal errors, ignored state files, every time a waste rule let a call through because the guard's own lock, ledger or state failed, an option in the hook commands that code-guard doesn't know (once a day; the marker is log/unknown-options), and a line of external-tools that can't be used (once a day for the same lines; the marker is log/external-tools-errors) | 7 days after its last write |
 | .pruned | Time of the last clean-up | kept |
 
@@ -529,8 +536,13 @@ copy of selftest.pl is run.) Inside a ~/Code session, `perl` with a path in
 the code-guard folder counts as a change (see "Settings and guard files"), so it runs only after
 a message that mentions code-guard; a look at errors.log with `tail` only reads and runs
 freely. install.sh and uninstall.sh change settings, so inside ~/Code they need a message that
-mentions code-guard too (a `--dry-run` of uninstall.sh passes, and so does one of install.sh with a scratch
-`--dest`); otherwise run them from a terminal.
+mentions code-guard too (the installer rule lets a `--dry-run` of uninstall.sh pass, and one of install.sh with a scratch
+`--dest`, but a run of the copy in the guard folder is also refused as a script run by name, so it needs that message as well);
+otherwise run them from a terminal.
+
+Where this system cannot do something a part of the self-test needs (for example making a folder read-only while running as
+root, or a symbolic link on Windows), that part is skipped: a `skip NAME: reason` line says why, the last line ends with the
+count (`N passed, 0 failed, K skipped`), and a skipped part is never counted as passed.
 
 ### Live check of the held approval (once, in a ~/Code session, after the install)
 
@@ -600,6 +612,10 @@ Not run live. The first time one of these comes up, look in the guard log (log/g
   and the rest of the audit and review fixes that nothing above names as run live.
 - A big folder in the projects folder (skipped where no file the guard reads can lie, denied past 4,000 entries where one can), the
   stop words after a void prompt record, and the time of the prompt record.
+- Calls of the tools DesignSync and McpTaskCheck, which the matchers and the gated-tool list name: no Claude Code document names
+  either. The names come from the strings in the Claude Code program itself ("a DesignSync tool call failed", McpTaskCheck
+  beside McpTaskResumePolling), so they are very likely right; if Claude Code uses other names, their calls are not gated.
+  Check them again after a Claude Code update.
 - The scripts listed in `external-tools` (the match, the repeat key, the classes, the counted note and the repeat hint), the `dig`
   and `nslookup` notes for scripts and code, and reading `perl -e 'alarm shift; exec @ARGV' SECONDS COMMAND` like `timeout SECONDS COMMAND`:
   tried with the hooks on synthetic scripts and, for the list, on the commands of earlier sessions, not yet in a live session. After the
@@ -705,6 +721,11 @@ To see what happened: `perl ~/.claude/code-guard/selftest.pl` (from a terminal) 
 log/errors.log (`tail -n 40 ~/.claude/code-guard/state/log/errors.log`).
 
 ## Managed settings (stronger; documented, not done)
+
+code-guard is a user-level hook: install.sh puts its hook groups in ~/.claude/settings.json. A session in a
+project whose own settings turn hooks off therefore runs without code-guard, and only managed settings, which
+code-guard does not install, can prevent that. This is a known limit. The rest of this section says what managed
+settings would close.
 
 Hooks in managed settings can't be switched off from your own settings. The docs say "the
 `disableAllHooks` setting can't disable managed hooks from outside managed settings" and
