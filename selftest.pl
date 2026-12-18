@@ -497,6 +497,65 @@ EOD
   }
   check('path walk, on windows: a walked path walks to itself, and it has the key of the path it came from, so the walk and the key agree', !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
 }
+# ---- Managed settings on each system (X2): Claude Code reads them from /Library/Application Support/ClaudeCode on macOS, /etc/claude-code on Linux and WSL, and C:\Program Files\ClaudeCode on Windows, and a write there is refused like a write to your own settings. Letter case counts on Linux (another folder there), not on macOS or Windows. A child loads the guard and forces each system for the spellings; then a shell write on this system ----
+{
+  my @mc = (   # [system, path, ProgramFiles (Windows), 1 when it is a managed settings location]
+    ['darwin', '/Library/Application Support/ClaudeCode/managed-settings.json', undef, 1],
+    ['darwin', '/library/application support/CLAUDECODE/managed-settings.d/50-x.json', undef, 1],
+    ['darwin', '/System/Volumes/Data/Library/Application Support/ClaudeCode/managed-mcp.json', undef, 1],
+    ['darwin', '/private/etc/claude-code/managed-settings.json', undef, 1],
+    ['darwin', '/Library/Managed Preferences/com.anthropic.claudecode.plist', undef, 1],
+    ['darwin', '/Library/Managed Preferences/someone/com.anthropic.claudecode.plist', undef, 1],
+    ['darwin', '/Library/Application Support/ClaudeCodeX/managed-settings.json', undef, 0],
+    ['linux', '/etc/claude-code/managed-settings.json', undef, 1],
+    ['linux', '/etc/claude-code/managed-settings.d/10-x.json', undef, 1],
+    ['linux', '/etc/claude-code', undef, 1],
+    ['linux', '/ETC/Claude-Code/managed-settings.json', undef, 0],   # another folder on Linux
+    ['linux', '/etc/claude-code-old/managed-settings.json', undef, 0],
+    ['windows', 'C:\Program Files\ClaudeCode\managed-settings.json', undef, 1],
+    ['windows', 'c:/program files/claudecode/managed-settings.d/x.json', undef, 1],
+    ['windows', '/c/Program Files/ClaudeCode/managed-mcp.json', undef, 1],
+    ['windows', '/cygdrive/c/PROGRAM FILES/ClaudeCode/managed-settings.json', undef, 1],
+    ['windows', 'C:\PROGRA~1\ClaudeCode\managed-settings.json', undef, 1],
+    ['windows', 'C:\Program Files\ClaudeCode', undef, 1],
+    ['windows', 'C:\Program Files\ClaudeCodeX\managed-settings.json', undef, 0],
+    ['windows', 'D:\Programs\ClaudeCode\managed-settings.json', 'D:\Programs', 1],
+    ['windows', '/d/Programs/ClaudeCode/managed-settings.json', 'D:\Programs', 1],
+    ['windows', 'D:\Programs\ClaudeCode\managed-settings.json', undef, 0],
+  );
+  my $qf = "$t/x2-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode([map { [@$_[0 .. 2]] } @mc]); close $qh;
+  my $drv = "$t/x2-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
+  print $fh <<'EOD'; close $fh;
+use strict; use warnings; no warnings 'once'; use JSON::PP ();
+my ($dir) = @ARGV;
+do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
+my $q = JSON::PP->new->decode(do { local $/; <STDIN> }); my @r;
+for my $c (@$q) {
+  my ($os, $p, $pf) = @$c; local $CodeGuard::OSNAME = $os eq 'windows' ? 'msys' : $os;   # cg_os() reads a $^O value: msys (the perl of Git Bash) stands for Windows
+  delete local @ENV{qw(ProgramFiles PROGRAMFILES)}; $ENV{ProgramFiles} = $pf if defined $pf;
+  my $w = CodeGuard::protected_target($p); push @r, (defined $w && $w =~ /managed settings/) ? 1 : 0;
+}
+print JSON::PP->new->encode(\@r), "\n";
+EOD
+  my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
+  my ($line) = grep { /\A\[/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
+  my @bad;
+  if (ref $res eq 'ARRAY' && @$res == @mc) { for my $i (0 .. $#mc) { push @bad, "$mc[$i][0] $mc[$i][1]" . (defined $mc[$i][2] ? " (ProgramFiles $mc[$i][2])" : '') . ': ' . ($res->[$i] ? 'protected' : 'free') unless $res->[$i] == $mc[$i][3] } }
+  else { push @bad, 'the child that loads the guard gave no answer: ' . substr($out, 0, 200) }
+  check('X2, managed settings by system (forced): macOS as before (its folders in any letter case, with or without /System/Volumes/Data, and the MDM plists); Linux /etc/claude-code in its own letter case only; Windows C:\Program Files\ClaudeCode as Windows and Git Bash spell it, in any letter case, under its short name and under the ProgramFiles folder; a folder whose name only starts the same is free', !@bad, join(' | ', @bad));
+  my $os = ($^O eq 'msys' || $^O eq 'cygwin') ? 'windows' : $^O eq 'darwin' ? 'darwin' : 'linux';
+  my %own = (darwin => ['/Library/Application Support/ClaudeCode/managed-settings.json', '/LIBRARY/application support/claudecode/managed-settings.json', 'deny'],
+             linux => ['/etc/claude-code/managed-settings.json', '/ETC/Claude-Code/managed-settings.json', 'allow'],
+             windows => ['/c/Program Files/ClaudeCode/managed-settings.json', '/c/PROGRAM FILES/claudecode/managed-settings.json', 'deny']);
+  my ($mine, $other, $want) = @{$own{$os}}; my (@wbad, $n);
+  hook('prompt', {hook_event_name => 'UserPromptSubmit', session_id => 'x2-managed', transcript_path => "$t/x2.jsonl", prompt => 'self-test turn'});
+  for my $c ([$mine, 'deny'], [$other, $want]) {
+    ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'x2-managed', transcript_path => "$t/x2.jsonl", tool_name => 'Bash', tool_input => {command => "echo '{}' > '$c->[0]'"}, tool_use_id => 'x2-w' . ++$n});
+    my $got = denied($o) ? ($o =~ /managed settings location of Claude Code/ ? 'deny' : 'deny for another reason') : $rc == 0 ? 'allow' : "exit $rc";
+    push @wbad, "$c->[0]: $got, wanted $c->[1]: $o" unless $got eq $c->[1];
+  }
+  check("X2, this system ($os): a shell write into its managed settings folder is refused; the same path in other letter case is " . ($want eq 'deny' ? 'refused too (its disk ignores case)' : 'free (Linux keeps case: another folder)'), !@wbad, join(' | ', @wbad));
+}
 # ---- Rule 1 for commits, history, blobs, trees, comparisons, branch heads and file content: the answers a clone holds are not fetched from GitHub ----
 # The fixture clone is made here with git alone (no network): refs under refs/remotes/origin are set the way a fetch leaves them. Each row runs in a
 # session of its own. "deny" wants a block (a pinned SHA) that names the local command, and the repeat blocked too; "hint" wants the once-per-repo hint (the clone has
