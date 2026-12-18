@@ -4002,7 +4002,12 @@ sub exec_words {
       while (@w && ($w[0] =~ /^-/ || $w[0] =~ /^[A-Za-z_]\w*=/)) {
         my $o = shift @w; my $od = shift @d; $ctx->{xenv}{$1} = $od ? undef : $2 if $o =~ /^([A-Za-z_]\w*)=(.*)$/s;
         if ($o =~ /^(?:-S|--split-string)(?:=(.*))?$/s) { my $str = defined $1 ? $1 : (shift(@w) // ''); shift @d unless defined $1; return analyze_script(join(' ', $str, @w), $ctx, $depth + 1) }
-        if ($o =~ /^-(?:u|C|P)$|^--(?:unset|chdir)$/) { shift @w; shift @d }
+        if ($o =~ /^(?:-C|--chdir)$/ || $o =~ /^(?:-C(.+)|--chdir=(.+))$/s) {   # env -C DIR runs the command in DIR (review G22-1)
+          my ($dir, $dd) = defined $1 ? ($1, $od) : defined $2 ? ($2, $od) : (shift(@w), shift(@d));
+          $ctx = {%$ctx, cwd => abspath($dir, $ctx->{cwd})} if defined $dir && length $dir && !$dd;
+          next;
+        }
+        if ($o =~ /^-(?:u|P)$|^--unset$/) { shift @w; shift @d }
       } next }
     if ($b =~ /^(?:nice|renice)$/) { shift @w; shift @d; take_opts(\@w, \@d, qr/^-n$/); next }
     if ($b =~ /^g?timeout$/) { shift @w; shift @d; take_opts(\@w, \@d, qr/^-(?:s|k)$|^--(?:signal|kill-after)$/); shift @w; shift @d; next }
