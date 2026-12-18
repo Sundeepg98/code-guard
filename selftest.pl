@@ -307,6 +307,70 @@ if (open my $sf, '<', "$dir/settings.snippet.json") {
   ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'f4-lib', tool_name => 'Write', tool_input => {file_path => "$ENV{HOME}/.claude/settings.json", content => '{}'}, tool_use_id => 'f4-l2'}, env => {PERL5LIB => $lib});
   check('input: ... and a settings Write is still denied by the settings rule', denied($o) && $o =~ /your user settings file/, $o);
 }
+# ---- The OS switch and the path key, the contract of the cross-platform port: cg_os() names the system (msys, cygwin and MSWin32 are windows, any other but darwin is linux), and cg_path_key() gives the form in which two paths are compared there. A child loads the guard and forces each system name in turn, so these cases answer the same on any machine ----
+{
+  my $drv = "$t/os-key-driver.pl"; open(my $fh, '>', $drv) or die "$drv: $!";
+  print $fh <<'EOD'; close $fh;
+use strict; use warnings; no warnings 'once'; use JSON::PP ();
+my ($dir) = @ARGV;
+do "$dir/code-guard-main.pl" or die 'load: ' . ($@ || $!) . "\n";
+my $J = JSON::PP->new->ascii->canonical->allow_nonref; my $q = $J->decode(do { local $/; <STDIN> }); my %r;
+for my $o (@{$q->{os}}) { local $CodeGuard::OSNAME = $o; $r{$o} = {os => CodeGuard::cg_os(), keys => [map { CodeGuard::cg_path_key($_) } @{$q->{paths}}]} }
+print $J->encode(\%r), "\n";
+EOD
+  my %fam = (darwin => 'darwin', linux => 'linux', freebsd => 'linux', msys => 'windows', cygwin => 'windows', MSWin32 => 'windows');
+  my %col = (darwin => 1, linux => 2, windows => 3);
+  my @rows = (   # [path, its key on darwin, on linux, on windows]; every backslash in these quotes is doubled
+    [undef, undef, undef, undef], ['', undef, undef, undef], [[], undef, undef, undef],
+    ['/', '/', '/', '/'], ['.', '.', '.', '.'], ['/..', '/', '/', '/'], ['/ab/../..', '/', '/', '/'], ['///ab', '/ab', '/ab', '/ab'],
+    ['/ab//cd/./ef/../gh/', '/ab/cd/gh', '/ab/cd/gh', '/ab/cd/gh'], ['./ab/./cd', 'ab/cd', 'ab/cd', 'ab/cd'], ['ab/..', '.', '.', '.'], ['ab/../../cd/', '../cd', '../cd', '../cd'],
+    ['/usr/bin/perl', '/usr/bin/perl', '/usr/bin/perl', '/usr/bin/perl'], ['/dx/y', '/dx/y', '/dx/y', '/dx/y'],
+    ['/Users/Me/.Claude/Settings.JSON', '/users/me/.claude/settings.json', '/Users/Me/.Claude/Settings.JSON', '/users/me/.claude/settings.json'],
+    ['/ab\\cd/ef', '/ab\\cd/ef', '/ab\\cd/ef', '/ab/cd/ef'],
+    ['D:\\Code\\x', 'd:\\code\\x', 'D:\\Code\\x', 'd:/code/x'],
+    ['D:/Code/x', 'd:/code/x', 'D:/Code/x', 'd:/code/x'],
+    ['d:/code/x/', 'd:/code/x', 'd:/code/x', 'd:/code/x'],
+    ['/d/Code/x', '/d/code/x', '/d/Code/x', 'd:/code/x'],
+    ['/D/Code/x', '/d/code/x', '/D/Code/x', 'd:/code/x'],
+    ['/cygdrive/d/Code/x', '/cygdrive/d/code/x', '/cygdrive/d/Code/x', 'd:/code/x'],
+    ['\\\\?\\D:\\Code\\x', '\\\\?\\d:\\code\\x', '\\\\?\\D:\\Code\\x', 'd:/code/x'],
+    ['//./D:/Code/x', '/d:/code/x', '/D:/Code/x', 'd:/code/x'],
+    ['D:\\Code\\\\x\\', 'd:\\code\\\\x\\', 'D:\\Code\\\\x\\', 'd:/code/x'],
+    ['D:\\Code\\.\\y\\..\\x', 'd:\\code\\.\\y\\..\\x', 'D:\\Code\\.\\y\\..\\x', 'd:/code/x'],
+    ['C:\\', 'c:\\', 'C:\\', 'c:/'], ['/c', '/c', '/c', 'c:/'], ['/C/', '/c', '/C', 'c:/'], ['C:', 'c:', 'C:', 'c:'],
+    ['C:x\\..\\..\\y', 'c:x\\..\\..\\y', 'C:x\\..\\..\\y', 'c:../y'],
+    ['C:/ab/../../..', '..', '..', 'c:/'],
+    ['\\\\Server\\Share\\Dir\\', '\\\\server\\share\\dir\\', '\\\\Server\\Share\\Dir\\', '//server/share/dir'],
+    ['\\\\server\\share\\..\\..\\x', '\\\\server\\share\\..\\..\\x', '\\\\server\\share\\..\\..\\x', '//server/share/x'],
+    ['\\\\?\\UNC\\Server\\Share\\x', '\\\\?\\unc\\server\\share\\x', '\\\\?\\UNC\\Server\\Share\\x', '//server/share/x'],
+    ['//server/share/x', '/server/share/x', '/server/share/x', '//server/share/x'],
+  );
+  my $qf = "$t/os-key-in.json"; open(my $qh, '>', $qf) or die "$qf: $!"; print $qh $J->encode({os => [sort keys %fam], paths => [map { $_->[0] } @rows]}); close $qh;
+  my $gd = Cwd::abs_path($dir) // $dir; my $out = qx(/usr/bin/perl \Q$drv\E \Q$gd\E < \Q$qf\E 2>&1);
+  my ($line) = grep { /\A\{/ } reverse split /\n/, $out; my $res = defined $line ? eval { JSON::PP->new->decode($line) } : undef;
+  my $nores = ref $res eq 'HASH' ? '' : 'the child that loads the guard gave no answer: ' . substr($out, 0, 200);
+  my $sh = sub { my $v = shift; return 'undef' unless defined $v; return 'a reference' if ref $v; (my $s = $v) =~ s/([^\x20-\x7e])/sprintf('\\x{%x}', ord $1)/ge; return "'$s'" };
+  my @osbad = $nores ? ($nores) : map { my $g = ref $res->{$_} eq 'HASH' ? $res->{$_}{os} : undef; (defined $g && $g eq $fam{$_}) ? () : "$_ gave " . $sh->($g) . ", wanted $fam{$_}" } sort keys %fam;
+  check('os switch: cg_os() gives darwin for darwin, linux for linux and for any other system (freebsd), and windows for msys (the perl of Git Bash), cygwin and MSWin32, read on every call, so a test can force each one', !@osbad, join(' | ', @osbad));
+  my %what = (
+    darwin => 'case folds (APFS); \\ is part of a name and D: is no drive; a leading // is one /; repeated and trailing separators go; . and .. resolve lexically, never above the root; undef for no path',
+    linux => 'case is kept (a name that differs in case is another file); \\ is part of a name and D: is no drive; a leading // is one /; repeated and trailing separators go; . and .. resolve lexically, never above the root; undef for no path',
+    windows => 'D:\\x, D:/x, d:/x, /d/x (Git Bash), /cygdrive/d/x, \\\\?\\D:\\x and \\\\.\\D:\\x give one key, d:/x; case folds; \\\\server\\share\\x gives //server/share/x and .. stays below the share; D:x stays relative to the drive; a Git Bash path such as /usr/bin/perl is no drive; undef for no path',
+  );
+  for my $o (qw(darwin linux freebsd msys cygwin MSWin32)) {
+    my $f = $fam{$o}; my @bad = $nores ? ($nores) : ();
+    my $k = (!$nores && ref $res->{$o} eq 'HASH') ? $res->{$o}{keys} : undef;
+    push @bad, "no keys for $o" if !$nores && ref $k ne 'ARRAY';
+    if (ref $k eq 'ARRAY') {
+      for my $i (0 .. $#rows) {
+        my ($in, $want) = ($rows[$i][0], $rows[$i][$col{$f}]); my $got = $k->[$i];
+        my $ok = $i <= $#$k && (defined $got ? (defined $want && !ref $got && $got eq $want) : !defined $want);
+        push @bad, $sh->($in) . ' gave ' . ($i > $#$k ? 'no answer' : $sh->($got)) . ', wanted ' . $sh->($want) unless $ok;
+      }
+    }
+    check("path key, the system forced to $o ($f): $what{$f}", !@bad, scalar(@bad) . ' wrong: ' . join(' | ', @bad));
+  }
+}
 # ---- Rule 1 for commits, history, blobs, trees, comparisons, branch heads and file content: the answers a clone holds are not fetched from GitHub ----
 # The fixture clone is made here with git alone (no network): refs under refs/remotes/origin are set the way a fetch leaves them. Each row runs in a
 # session of its own. "deny" wants a block (a pinned SHA) that names the local command, and the repeat blocked too; "hint" wants the once-per-repo hint (the clone has

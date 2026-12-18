@@ -34,6 +34,35 @@ sub now { defined $NOW ? $NOW : time }
 sub iso { strftime('%Y-%m-%dT%H:%M:%SZ', gmtime(int($_[0] // now()))) }
 sub uniq { my %s; grep { !$s{$_}++ } @_ }
 
+# ---------- the OS switch and the path key, the contract of the cross-platform port: code asks cg_os(), not $^O, and compares two paths by their keys ----------
+our $OSNAME;   # undef: the system is $^O. A test sets it to force another system; nothing else does
+sub cg_os {   # 'darwin', 'linux' or 'windows', worked out on every call: msys (the perl of Git Bash), cygwin and MSWin32 are windows; any other system but darwin counts as linux (POSIX tools, and names that differ only in case are different files)
+  my $o = $OSNAME // $^O;
+  return 'windows' if $o eq 'msys' || $o eq 'cygwin' || $o eq 'MSWin32';
+  return $o eq 'darwin' ? 'darwin' : 'linux';
+}
+sub cg_path_key {   # the form in which two paths are compared: only for comparing, never a path to open or run; undef for no path (undef, '' or a reference), so check it before comparing. Lexical: nothing is looked up and no link is followed, so it comes after real_path, not instead of it. Repeated and trailing separators go (/ and d:/ keep theirs), . and .. resolve (.. stops at the root), and a relative path stays relative ('.' when nothing is left). Case folds on darwin and windows (APFS and NTFS ignore it), never on linux. On windows only, \ separates too, and D:\x, D:/x, d:/x, /d/x (Git Bash), /cygdrive/d/x (Cygwin), \\?\D:\x and \\.\D:\x all give d:/x, D:x (relative to drive D's own folder) gives d:x, and \\server\share\x gives //server/share/x, with .. kept below the share. On darwin and linux \ is part of a name and D: is a name like any other. Self-contained (no options, no other helper), so the launcher can carry a copy
+  my $p = shift; return undef unless defined $p && !ref $p && length $p;
+  my $os = cg_os(); my ($pre, $unc, $root) = ('', 0, 0);   # $pre: the drive (d:); $unc: the path starts at \\server\share
+  if ($os eq 'windows') {
+    $p =~ tr{\\}{/};
+    $p =~ s{\A//[?.]/unc/}{//}i or $p =~ s{\A//[?.]/(?=[A-Za-z]:)}{};   # \\?\ and \\.\ before a drive or UNC\ name the same file
+    if ($p =~ s{\A([A-Za-z]):}{}) { $pre = "$1:" }
+    elsif ($p =~ s{\A/(?:cygdrive/)?([A-Za-z])(?=/|\z)}{}) { $pre = "$1:"; $root = 1 }
+    elsif ($p =~ m{\A//[^/]}) { $unc = 1 }
+  }
+  $root = 1 if $p =~ m{\A/};
+  my @n;
+  for my $c (split m{/+}, $p) {
+    next if $c eq '' || $c eq '.';
+    if ($c eq '..') { if (@n > ($unc ? 2 : 0) && $n[-1] ne '..') { pop @n } elsif (!$root) { push @n, '..' } next }
+    push @n, $c;
+  }
+  my $k = join('/', @n);
+  $k = $unc ? "//$k" : $root ? "$pre/$k" : length($pre . $k) ? $pre . $k : '.';
+  return $os eq 'linux' ? $k : fc($k);
+}
+
 sub fix_surrogates {   # a \uD800-\uDFFF escape that is not half of a high-low pair becomes \uFFFD: JSON::PP dies on it, and Claude Code passes such text on as typed (an escaped backslash before u is left as it is)
   my $s = shift; return $s unless defined $s && $s =~ /\\u[dD][89a-fA-F]/;
   $s =~ s/(\\\\)|\\u([dD][89abAB][0-9a-fA-F]{2})(\\u[dD][c-fC-F][0-9a-fA-F]{2})?|\\u[dD][c-fC-F][0-9a-fA-F]{2}/defined $1 ? $1 : (defined $2 && defined $3) ? "\\u$2$3" : '\\ufffd'/ge;
