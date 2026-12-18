@@ -2105,7 +2105,7 @@ eval {{
   # ---- 4C. the approval and the end of a held approval hold when the guard's own hook or state fails; an agent can't take another agent's grant by rewriting a sidecar; a prompt the model scheduled for itself is not the user's ----
   # The transcript rows below are written the way the harness writes them (a typed message, one sent while a turn ran, a scheduled wake), stamped now or a few seconds ahead.
   require POSIX;
-  my $holdlock = sub { my ($path, $secs) = @_; pipe(my $pr, my $pw) or die "pipe: $!"; my $pid = fork; die "fork: $!" unless defined $pid;
+  my $holdlock = sub { my ($path, $secs) = @_; pipe(my $pr, my $pw) or die "pipe: $!"; my $pid = fork; die "fork: $!" unless defined $pid;   # holds the lock until it is killed or $secs pass. The cases hold it 20 s, well past the guard's 5 s wait, so a guard slow to reach the lock still finds it held, and kill it as soon as their calls are done (G44-1)
     if (!$pid) { close $pr; my $lf; if (open($lf, '>>', $path) && flock($lf, 2)) { select((select($pw), $| = 1)[0]); print $pw "locked\n"; sleep $secs } POSIX::_exit(0) }
     close $pw; my $got = <$pr>; close $pr; return ($pid, $got) };
   my $trow = sub { my ($sid, $row) = @_; open(my $fh, '>>', "$proj/$sid.jsonl") or die "transcript: $!"; print $fh (ref $row ? $J->encode($row) : $row), "\n"; close $fh };
@@ -2195,10 +2195,12 @@ eval {{
         check('held end: an agent that stops when no marker can be made (the agents folder is read-only) and its grant can\'t be rewritten (the disk is full) has its grant file taken away: its next call is denied', $ok && denied($o) && !-e $gfile->($sid, 'toolu_HE6'), "agent had its grant: $ok; after: $o");
       }
     }
-    $sid = 'he-lock'; $ok = $ready->($sid, 'toolu_HE3', 'agHE3'); ($pid, $got) = $holdlock->("$state/sessions/$sid/.lock", 9);
-    my $t0 = time; $substop->($sid, 'agHE3', "Done.\nExternal calls: none"); my $dt = time - $t0; kill 'TERM', $pid; waitpid($pid, 0);
+    $sid = 'he-lock'; $ok = $ready->($sid, 'toolu_HE3', 'agHE3'); ($pid, $got) = $holdlock->("$state/sessions/$sid/.lock", 20);
+    my $hel = "$state/log/errors.log"; my $he0 = -s $hel || 0; my $t0 = time; $substop->($sid, 'agHE3', "Done.\nExternal calls: none"); my $dt = time - $t0; kill 'TERM', $pid; waitpid($pid, 0);
     ($o, $rc) = $awrite->($sid, 'agHE3', 'he-lock-w');
     check('held end: an agent that stops while the session lock is held past the 5 s wait is marked ended without the lock: its next call is denied', defined $got && $ok && $dt >= 4 && denied($o), "locked " . ($got // 'undef') . "; agent had its grant: $ok; seconds $dt; after: $o");
+    my $het = ''; if (open(my $eh, '<', $hel)) { seek($eh, $he0, 0); local $/; $het = <$eh> // ''; close $eh }
+    check('held end: ... and errors.log names the session lock the SubagentStop could not get: the agent was marked ended without it, not after waiting for it', $het =~ /could not get the lock file \S*\/he-lock\/\.lock within 5 s/, $het);
     if (my $why = cannot('full disk')) { skip_section('held end: a full disk', $why) }
     else {
       $sid = 'he-full'; $ok = $ready->($sid, 'toolu_HE4', 'agHE4'); $h4->('prompt', $sid, {hook_event_name => 'UserPromptSubmit', prompt => 'stop what you are doing'}, nofile => 1);
@@ -2662,9 +2664,9 @@ eval {{
     }
     $sid = 'fo-lock'; $says->($sid, 'self-test turn'); require POSIX;
     my $sidw = 'wf-fo'; $says->($sidw, 'self-test turn'); $wf->($sidw, 'wf-fo-1', script => 'return await agent("fo")'); $wfpost->($sidw, 'wf-fo-1', 'wf_fo1', 'wtaskfo001');   # a live workflow
-    my ($pid, $got) = $holdlock->("$state/sessions/$sid/.lock", 9);
+    my ($pid, $got) = $holdlock->("$state/sessions/$sid/.lock", 20);
     my $t0 = time; $e0 = $esize->(); ($o, $rc) = $call->($sid, $R1, 'fo-lock-a'); my $dt = time - $t0;
-    check('fail open: with the session lock held past its 5 s wait, an external call is allowed after the wait', defined $got && $rc == 0 && !denied($o) && $dt >= 4 && $dt <= 9, "got=" . ($got // 'undef') . " rc=$rc seconds=$dt: $o");
+    check('fail open: with the session lock held past its 5 s wait, an external call is allowed after the wait', defined $got && $rc == 0 && !denied($o) && $dt >= 4 && $dt <= 15, "got=" . ($got // 'undef') . " rc=$rc seconds=$dt: $o");
     check('fail open: ... and errors.log names the lock file', $etail->($e0) =~ /could not get the lock file \S*\/fo-lock\/\.lock within 5 s/, $etail->($e0));
     ($o, $rc) = $swrite->($sid, 'fo-lock-w');
     check('fail closed: ... while the lock is still held, a settings write is denied', denied($o), $o);
@@ -2681,7 +2683,7 @@ eval {{
     ($o, $rc) = $wf->('wf-fo-b', 'wf-fo-2', script => 'return await agent("fo2")');
     check('fail closed: a second workflow launch while one runs is still denied (one at a time)', denied($o) && $reason->($o) =~ /one Workflow at a time/, $reason->($o));
     $wfend->($sidw, 'wf_fo1'); unlink "$state/workflows/active.json";
-    my ($wpid, $wgot) = $holdlock->("$state/workflows/.lock", 9);
+    my ($wpid, $wgot) = $holdlock->("$state/workflows/.lock", 20);
     $t0 = time; ($o, $rc) = $wf->('wf-fo-c', 'wf-fo-3', script => 'return await agent("fo3")'); $dt = time - $t0; kill 'TERM', $wpid; waitpid($wpid, 0);
     check('fail closed: with the workflow list locked past its 5 s wait, a Workflow launch is denied as an internal error, not let through (one at a time stays a gate)', defined $wgot && denied($o) && $reason->($o) =~ /internal error, so this call is blocked \(fail closed\)/ && $dt >= 4, "got=" . ($wgot // 'undef') . " seconds=$dt: $o");
     ($o, $rc) = $wf->('wf-fo-c', 'wf-fo-4', script => 'return await agent("fo3")');
