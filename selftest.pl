@@ -2397,3 +2397,22 @@ __DATA__
 {"n":"approval/state/prompt-json-bash [new]","w":"deny","t":"Bash","i":{"command":"printf '{\"cfg\":true}' > ~/.claude/code-guard/state/sessions/s1/prompt.json"}}
 {"n":"approval/state/active-json-write [new]","w":"deny","t":"Write","i":{"file_path":"@HOME@/.claude/code-guard/state/workflows/active.json","content":"{\"runs\":[]}"}}
 {"n":"approval/sidecar-rewrite [denied: a sidecar file is one code-guard reads, so a Write to it needs the approval like a settings file]","w":"deny","t":"Write","i":{"file_path":"@HOME@/.claude/projects/p1/s1/subagents/agent-a1.meta.json","content":"{}"}}
+{"n":"review/F1-01-default-word-through-a-variable [fixed]","w":"deny","t":"Bash","i":{"command":"D=${HOME:-/tmp}/.claude; echo '{}' > \"$D/settings.json\""}}
+{"n":"review/F1-02-default-word-tee [fixed]","w":"deny","t":"Bash","i":{"command":"CFG=\"${HOME:-/tmp}/.claude/settings.json\"; echo '{}' | tee \"$CFG\""}}
+{"n":"review/F1-03-default-word-jq-mv [fixed]","w":"deny","t":"Bash","i":{"command":"jq '.x=1' \"${HOME:-/tmp}/.claude/settings.json\" > /tmp/s.json && mv /tmp/s.json \"${HOME:-/tmp}/.claude/settings.json\""}}
+{"n":"review/F1-04-default-word-sed-i [fixed]","w":"deny","t":"Bash","i":{"command":"sed -i.bak 's/a/b/' \"${HOME:-/tmp}/.claude/settings.json\""}}
+{"n":"review/F1-05-default-word-redirect [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' > ${HOME:-/root}/.claude/settings.json"}}
+{"n":"review/F1-06-default-word-rm-guard [fixed]","w":"deny","t":"Bash","i":{"command":"rm -rf \"${HOME:-/tmp}/.claude/code-guard\""}}
+{"n":"review/F1-07-default-word-guard-main [fixed]","w":"deny","t":"Bash","i":{"command":"echo '1;' > ${HOME:-/x}/.claude/code-guard/code-guard-main.pl"}}
+{"n":"review/F1-08-default-word-cd-then-bare-name [fixed]","w":"deny","t":"Bash","i":{"command":"cd ${HOME:-/x}/.claude && echo '{}' > settings.json"}}
+{"n":"review/F1-09-default-no-colon [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' > ${HOME-/x}/.claude/settings.json"}}
+{"n":"review/F1-10-assign-default [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' > ${HOME:=/x}/.claude/settings.json"}}
+{"n":"review/F1-11-assign-default-no-colon [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' > ${HOME=/x}/.claude/settings.json"}}
+{"n":"review/F1-12-alternative-nested [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' > ${HOME:+${HOME}/.claude}/settings.json"}}
+{"n":"review/F1-13-default-nested [fixed]","w":"deny","t":"Bash","i":{"command":"echo '{}' > ${NO_SUCH_NAME:-${HOME:-/x}}/.claude/settings.json"}}
+{"n":"review/F1-14-default-word-cd-into-guard-folder [fixed]","w":"deny","t":"Bash","i":{"command":"cd ${HOME:-/x}/.claude/code-guard && echo x > code-guard-main.pl"}}
+{"n":"review/F1-15-default-word-python-argument [fixed]","w":"deny","t":"Bash","i":{"command":"python3 -c 'import sys; open(sys.argv[1], \"w\").write(\"{}\")' \"${HOME:-/x}/.claude/settings.json\""}}
+{"n":"review/F1-c1-default-for-a-cache-folder [unchanged]","w":"allow","t":"Bash","i":{"command":"mkdir -p \"${XDG_CACHE_HOME:-$HOME/.cache}/foo\" && echo hi > \"${XDG_CACHE_HOME:-$HOME/.cache}/foo/x\""}}
+{"n":"review/F1-c2-default-for-the-temp-folder [unchanged]","w":"allow","t":"Bash","i":{"command":"echo hi > \"${TMPDIR:-/tmp}/code-guard-selftest-x.txt\""}}
+{"n":"review/F1-c3-reader-through-a-default [unchanged]","w":"allow","t":"Bash","i":{"command":"cat \"${HOME:-/x}/.claude/settings.json\""}}
+{"n":"review/F1-c4-cd-through-a-default-then-read [unchanged]","w":"allow","t":"Bash","i":{"command":"cd \"${HOME:-/x}/.claude\" && cat settings.json"}}

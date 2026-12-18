@@ -1290,7 +1290,9 @@ sub cfg_expand {   # ~, ~user (the user the hook runs as), $HOME, the braced HOM
   return $p;
 }
 sub cfg_var_vals { my ($n, $vars, $cw) = @_; my @v = @{$vars->{$n} || []}; return @v if @v; return ($cw) if $n eq 'PWD' && defined $cw; return () }
-sub cfg_subst {   # the word with $NAME, its braced form and the braced forms with an operator (default, alternative, slice, strip) replaced by the values the same command assigns (order ignored); the default and alternative forms also give their word; at most 64 results (a cut sets the cap flag)
+my %CFG_EXPANDS = map { $_ => 1 } qw(HOME USER LOGNAME CLAUDE_CONFIG_DIR CLAUDE_PROJECT_DIR);   # the names cfg_expand replaces by their value in the hook's environment
+sub cfg_env_val { my $n = shift; return undef unless defined $n && $n =~ /^[A-Za-z_]\w*$/ && defined $ENV{$n}; my $v = $ENV{$n}; utf8::decode($v); return $v }   # NAME's value in the hook's own environment: Claude Code starts its shell commands with the same environment, so the shell most likely has that value
+sub cfg_subst {   # the word with $NAME, its braced form and the braced forms with an operator (default, alternative, slice, strip) replaced by the values the same command assigns (order ignored). A name the command does not assign is looked up in the hook's own environment: its value is a candidate as well as the default or alternative word, or as well as the name left as it is, since the shell's value can differ (HOME, USER, LOGNAME and the two CLAUDE_ folders, written plain, take only the value: cfg_expand puts the same one in). The default and alternative forms also give their word; at most 2048 results (a cut sets the cap flag)
   my ($p, $vars, $cw) = @_; my @out = ($p);
   for (1 .. 4) {
     my ($changed, @next) = (0);
@@ -1300,18 +1302,26 @@ sub cfg_subst {   # the word with $NAME, its braced form and the braced forms wi
       if ($x =~ /^(.*?)\$\{(!?)([A-Za-z_]\w*)(?:\[[^\]]*\])?(?:(:?[-=+?])([^{}]*)|:[^{}]*|[#%\/^,@~][^{}]*)?\}(.*)$/s) { ($pre, $ind, $name, $op, $arg, $post) = ($1, $2, $3, $4, $5, $6) }
       elsif ($x =~ /^(.*?)\$([A-Za-z_]\w*)(.*)$/s) { ($pre, $name, $post) = ($1, $2, $3) }
       else { push @next, $x; next }
-      my @vals = cfg_var_vals($name, $vars, $cw);
-      @vals = map { cfg_var_vals($_, $vars, $cw) } @vals if $ind;   # the variable named by NAME's value
+      my @names = $ind ? cfg_var_vals($name, $vars, $cw) : ($name);   # ${!NAME}: the variable named by NAME's value
+      my @vals = map { cfg_var_vals($_, $vars, $cw) } @names;
       my @rep;
       if (!@vals) {
-        if (defined $op && $op =~ /^:?[-=]$/) { @rep = ($arg // '') }   # not assigned here: the default word
+        my @env = map { cfg_env_val($_) // () } @names;   # not assigned here: the value the shell was started with, as the hook's environment gives it
+        if (defined $op && $op =~ /^:?[-=]$/) { @rep = (@env, $arg // '') }   # the value when it is set, else the default word: both are candidates
         elsif (defined $op && $op =~ /^:?\+$/) { @rep = ($arg // '', '') }
+        elsif (@env) {
+          my $plain = substr($x, length $pre, length($x) - length($pre) - length($post)) =~ /^\$\{?[A-Za-z_]\w*\}?\z/ ? 1 : 0;
+          if ($plain && $CFG_EXPANDS{$name}) { @rep = @env }
+          else { $changed = 1; push @next, $x, map { "$pre$_$post" } @env; next }   # the name left as it is stays a candidate: the shell's value can differ, and a slice or strip of the value is not the value
+        }
         else { push @next, $x; next }
       } else { @rep = @vals; push @rep, $arg // '' if defined $op && $op =~ /^:?[-=]$/; @rep = ($arg // '') if defined $op && $op =~ /^:?\+$/ }
       $changed = 1; push @next, map { "$pre$_$post" } @rep;
     }
+    @next = uniq(@next);
     if (@next > 2048) { cfg_cap('more than 2048 values for one word'); splice @next, 2048 }
-    @out = @next; last unless $changed;
+    my $same = join("\0", @next) eq join("\0", @out);
+    @out = @next; last if !$changed || $same;
   }
   return @out;
 }
@@ -1777,11 +1787,13 @@ sub cfg_reader_ok {   # 1 when the command is a plain use of a known reader: not
     return 0 unless @p >= 2; if ($b eq 'zip') { $dest = shift @p; @src = @p } else { $dest = pop @p; @src = @p }
   }
   for my $sp (@src) { my @v = map { cfg_simple_subst($_, $cw) } cfg_subst($sp, $vars, $cw); return 0 if grep { /[\x60]|\$[\w{(]|^-/ } @v }
-  my @dv = map { cfg_simple_subst($_, $cw) } cfg_subst($dest, $vars, $cw); return 0 unless @dv == 1; my $d = $dv[0];
-  return 0 if $d =~ /[\$\x60*?\[\]{}]/;
-  my $r = real_path(cfg_expand($d), $cw) // return 0;
-  return 0 if protected_target($r) || cfg_parent($r) || (($b eq 'ditto' || $b eq 'rsync') && cfg_inside($r));
-  if ($b eq 'cp' || $b eq 'ditto' || $b eq 'rsync') { for my $sp (@src) { my $bn = basename1($sp); return 0 if length $bn && protected_target("$r/$bn") } }
+  my @dv = map { cfg_simple_subst($_, $cw) } cfg_subst($dest, $vars, $cw); return 0 unless @dv;
+  for my $d (@dv) {   # every value the destination can have (a default word and the value from the environment) must be outside the protected set
+    return 0 if $d =~ /[\$\x60*?\[\]{}]/;
+    my $r = real_path(cfg_expand($d), $cw) // return 0;
+    return 0 if protected_target($r) || cfg_parent($r) || (($b eq 'ditto' || $b eq 'rsync') && cfg_inside($r));
+    if ($b eq 'cp' || $b eq 'ditto' || $b eq 'rsync') { for my $sp (@src) { my $bn = basename1($sp); return 0 if length $bn && protected_target("$r/$bn") } }
+  }
   return 1;
 }sub cfg_norm { my ($p, $cw) = @_; $p = abspath($p, $cw // '/'); my @n; for (split m{/+}, $p) { next if $_ eq '' || $_ eq '.'; if ($_ eq '..') { pop @n } else { push @n, $_ } } return '/' . join('/', @n) }
 sub cfg_seq {   # {a..c} and {1..9..2}: the words of a brace sequence (at most 64)
@@ -1903,22 +1915,27 @@ sub cfg_cd {   # the folder after cd, pushd or popd, or undef when it cannot be 
   my $d = @args ? shift(@args) : '~'; return undef if @args;
   push @$dst, $cw if $b eq 'pushd' && defined $cw;
   if ($d eq '-') { my @o = @{$vars->{OLDPWD} || []}; return @o ? $o[-1] : undef }
-  $d = cfg_cwdsyn($d, $cw, $vars); my @v = cfg_subst($d, $vars, $cw); return undef if @v != 1;
-  my $e = cfg_expand($v[0]); return undef unless length $e;
-  if ($e =~ /[\$\x60*?\[{(]/) {
-    my $u = cfg_unres(join('', map { cfg_alts($_) } $e)); my $abs = cfg_norm($u, $cw); my ($re) = cfg_glob_re($abs, 1);
-    return undef unless defined $re; my $qr = eval { qr/$re/i } or return undef;
-    for my $f (cfg_folder_anchors()) { return $f if $f =~ $qr }
-    return undef;
-  }
-  if ($e !~ m{^(?:/|\.\.?(?:/|$)|~)} && (length($ENV{CDPATH} // '') || ($vars->{CDPATH} && @{$vars->{CDPATH}}))) {   # CDPATH can send a relative cd to another folder: the first entry that has it
-    for my $p (split /:/, join(':', grep { length } ($ENV{CDPATH} // ''), @{$vars->{CDPATH} || []})) {
-      my $pe = cfg_expand($p); next if $pe =~ /[\$\x60*?\[{]/; my $r = real_path("$pe/$e", $cw);
-      return $r if defined $r && (-d $r || protected_target("$r/x") || cfg_parent($r));
+  $d = cfg_cwdsyn($d, $cw, $vars); my @v = cfg_subst($d, $vars, $cw);
+  my $one = sub {   # the folder one value of the word names
+    my $e = cfg_expand(shift); return undef unless length $e;
+    if ($e =~ /[\$\x60*?\[{(]/) {
+      my $u = cfg_unres(join('', map { cfg_alts($_) } $e)); my $abs = cfg_norm($u, $cw); my ($re) = cfg_glob_re($abs, 1);
+      return undef unless defined $re; my $qr = eval { qr/$re/i } or return undef;
+      for my $f (cfg_folder_anchors()) { return $f if $f =~ $qr }
+      return undef;
     }
-    return undef;
-  }
-  return real_path($e, $cw);
+    if ($e !~ m{^(?:/|\.\.?(?:/|$)|~)} && (length($ENV{CDPATH} // '') || ($vars->{CDPATH} && @{$vars->{CDPATH}}))) {   # CDPATH can send a relative cd to another folder: the first entry that has it
+      for my $p (split /:/, join(':', grep { length } ($ENV{CDPATH} // ''), @{$vars->{CDPATH} || []})) {
+        my $pe = cfg_expand($p); next if $pe =~ /[\$\x60*?\[{]/; my $r = real_path("$pe/$e", $cw);
+        return $r if defined $r && (-d $r || protected_target("$r/x") || cfg_parent($r));
+      }
+      return undef;
+    }
+    return real_path($e, $cw);
+  };
+  return $one->($v[0]) if @v == 1;
+  for my $x (@v) { my $r = $one->($x) // next; return $r if protected_target("$r/x") || cfg_parent($r) || cfg_inside($r) }   # several values (a default word and the value from the environment): the first that is a protected folder or holds one, as for a glob, since the words after the cd are judged in it
+  return undef;
 }
 sub cfg_run_simple {   # what echo, printf, dirname, basename or pwd prints for plain words, or undef
   my ($cm, $ar, $cw) = @_; my @w;
@@ -2145,9 +2162,12 @@ sub cfg_mv_ok {   # mv whose sources are not settings, guard or managed files (o
   for my $x (@{$a || []}) { if ($end || $x !~ /^-/) { push @p, $x; next } if ($x eq '--') { $end = 1; next } return 0 unless $x =~ /^-[fniv]+$/ }
   return 0 unless @p >= 2; my $d = pop @p;
   for my $sp (@p) { my @v = map { cfg_simple_subst($_, $cw) } cfg_subst($sp, $vars, $cw); return 0 if grep { /[\x60*?\[\]{}]|\$[\w{(]|^-/ } @v; for my $s (@v) { my $r = real_path(cfg_expand($s), $cw) // return 0; return 0 if cfg_inside($r) } }
-  my @dv = map { cfg_simple_subst($_, $cw) } cfg_subst($d, $vars, $cw); return 0 unless @dv == 1; return 0 if $dv[0] =~ /[\$\x60*?\[\]{}]/;
-  my $r = real_path(cfg_expand($dv[0]), $cw) // return 0; return 0 if protected_target($r);
-  for my $sp (@p) { my $bn = basename1($sp); return 0 if length $bn && protected_target("$r/$bn") }
+  my @dv = map { cfg_simple_subst($_, $cw) } cfg_subst($d, $vars, $cw); return 0 unless @dv;
+  for my $dv (@dv) {   # every value the destination can have must be outside the protected set
+    return 0 if $dv =~ /[\$\x60*?\[\]{}]/;
+    my $r = real_path(cfg_expand($dv), $cw) // return 0; return 0 if protected_target($r);
+    for my $sp (@p) { my $bn = basename1($sp); return 0 if length $bn && protected_target("$r/$bn") }
+  }
   return 1;
 }
 sub cfg_drop_subs {   # the word without its live $( ) and backtick spans (their bodies are judged as commands of their own); a $( ) inside single quotes is only text and stays
