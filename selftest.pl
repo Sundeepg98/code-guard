@@ -2761,6 +2761,52 @@ eval {{
     check('in flight: ... and one that started 301 s ago with no end seen is held no longer: the same call goes through without any hint, recorded as #2', $rc == 0 && !denied($o) && $o =~ /recorded as #2/ && $o !~ /still running|repeat of/, $o);
   }}; part_end();
 
+  # 5.3a a call of the main thread that gets no end event: Claude Code sends none for a permission dialog declined or cancelled, a call another hook blocked or a run cancelled with Esc, so the next message or the end of the turn (Stop) ends its hold and the ledger marks it unended; a subagent's call, a skill's shell command and a call from code where code can run in the background keep the 5-minute hold, and a post event that still comes records the call as usual (F6)
+  {
+    my $une = sub { my ($s, $n) = @_; return scalar grep { ($_->{type} // '') eq 'status' && ($_->{status} // '') eq 'unended' && ($_->{n} // 0) == $n } $jlines->($sp->($s) . '/ledger.jsonl') };   # the ledger's unended rows for call #n
+    my $sid = 'f6-1'; $says->($sid, 'self-test turn'); $call->($sid, $R1, 'f6-1-a');   # no post event follows: the user declined its permission dialog
+    $says->($sid, 'no, read the local clone instead');
+    ($o, $rc) = $call->($sid, $R1, 'f6-1-b');
+    check('no end event (F6): a call of the main thread with no post event by the next message is no longer in flight: the same call again goes through with no hint, recorded as #2', $rc == 0 && !denied($o) && $o =~ /recorded as #2/ && $o !~ /still running|repeat of/, $o);
+    $says->($sid, 'and one more message');
+    check('no end event (F6): ... and the ledger marks #1 unended, once, though two messages came after it', $une->($sid, 1) == 1, 'unended rows for #1: ' . $une->($sid, 1));
+    $sid = 'f6-2'; $says->($sid, 'self-test turn'); $call->($sid, $R1, 'repl_f6-2-a', permission_mode => 'default'); $says->($sid, 'not that one');   # a call made from code, in a mode where Claude Code waits for the code
+    ($o) = $stop->($sid, 'Done.');
+    check('no end event (F6): ... and the External calls check does not ask for it: with that call (made from code in default mode) the only one, a reply with no line goes through', !$blocked->($o) && $o !~ /\S/, $o);
+    $sid = 'f6-3'; $says->($sid, 'self-test turn'); $call->($sid, $R1, 'f6-3-a');   # declined with a comment: the turn goes on to its Stop, and no message comes first
+    $call->($sid, $R2, 'f6-3-b'); $done->($sid, $R2, 'f6-3-b');
+    ($o) = $stop->($sid, 'Done.'); my $m = $reason->($o);
+    check('no end event (F6): the end of the turn ends it too (a No with a comment lets the turn go on to its Stop): the reply with no line is blocked for the call that ran, and the list names that call and not the one with no post event', $blocked->($o) && index($m, $R2) >= 0 && index($m, $R1) < 0, $m);
+    $sid = 'f6-4'; $says->($sid, 'self-test turn'); $call->($sid, $R1, 'f6-4-a'); $says->($sid, 'go on');
+    $done->($sid, $R1, 'f6-4-a');   # its post event comes after all
+    ($o, $rc) = $call->($sid, $R1, 'f6-4-b'); $m = $reason->($o);
+    check('no end event (F6): a post event that still comes records the call as usual: the same call again gets the repeat hint (unchanged)', denied($o) && $m =~ /already ran/, $m);
+    ($o) = $stop->($sid, 'Done.'); $m = $reason->($o);
+    check('no end event (F6): ... and the External calls check asks for it again (unchanged)', $blocked->($o) && index($m, $R1) >= 0, $m);
+    $sid = 'f6-5'; $says->($sid, 'self-test turn'); $call->($sid, $R1, 'f6-5-a', agent_id => 'f6agent', agent_type => 'general-purpose'); $says->($sid, 'carry on');
+    ($o, $rc) = $call->($sid, $R1, 'f6-5-b');
+    check('no end event (F6): a subagent\'s call keeps the 5-minute hold, since the agent may still be running it when the user types: the same call after a message is denied as in flight (unchanged)', denied($o) && $reason->($o) =~ /already in flight/, $reason->($o));
+    $sid = 'f6-6'; $says->($sid, 'self-test turn'); $call->($sid, $R1, 'repl_f6-6-a', permission_mode => 'bypassPermissions'); $says->($sid, 'carry on');
+    ($o, $rc) = $call->($sid, $R1, 'f6-6-b');
+    check('no end event (F6): so does a call made from code in bypassPermissions mode, where code can run in the background: the same call after a message is denied as in flight (unchanged)', denied($o) && $reason->($o) =~ /already in flight/, $reason->($o));
+    $sid = 'f6-9'; $says->($sid, 'self-test turn'); $call->($sid, $R1, 'toolu_cc_f6-9-a', permission_mode => 'auto'); $says->($sid, 'carry on');
+    ($o, $rc) = $call->($sid, $R1, 'f6-9-b');
+    check('no end event (F6): ... and so does one made from code in auto mode, where a script can also run on past the turn (unchanged)', denied($o) && $reason->($o) =~ /already in flight/, $reason->($o));
+    $sid = 'f6-10'; $says->($sid, 'self-test turn'); $call->($sid, $R1, 'toolu_cc_f6-10-a', permission_mode => 'acceptEdits'); $says->($sid, 'carry on');   # a mode that asks: a script ends before its result comes back
+    ($o, $rc) = $call->($sid, $R1, 'f6-10-b');
+    check('no end event (F6): a call made from code in a mode that asks (here acceptEdits) is over at the next message like any other: the same call goes through with no hint, recorded as #2', $rc == 0 && !denied($o) && $o =~ /recorded as #2/ && $o !~ /still running|repeat of/, $o);
+    my $skc = sub { my ($s, $tid) = @_; return $h4->('pre', $s, {hook_event_name => 'PreSkillShellCommand', tool_name => 'Bash', tool_input => {command => $R1}, tool_use_id => $tid, command_name => 'pr-status', command_source => 'project', invoked_by => 'user'}) };
+    $sid = 'f6-7'; $says->($sid, 'self-test turn'); $skc->($sid, 'f6-7-a'); $says->($sid, '/pr-status');
+    ($o, $rc) = $skc->($sid, 'f6-7-b');
+    check('no end event (F6): a skill\'s shell command keeps the 5-minute hold, as INSTALL says: sent again after a new message, it gets the in-flight hint once (unchanged)', denied($o) && $reason->($o) =~ /already in flight/, $reason->($o));
+    ($o) = $stop->($sid, 'Done.');
+    check('no end event (F6): ... and the External calls check still asks for it (unchanged)', $blocked->($o) && index($reason->($o), $R1) >= 0, $o);
+    $sid = 'f6-8'; $says->($sid, 'self-test turn'); $call->($sid, $R1, 'f6-8-a');
+    $says->($sid, "<task-notification>\n<task-id>f6task</task-id>\n<status>completed</status>\n</task-notification>"); $says->('f6-8-other', 'a message in another session');
+    ($o, $rc) = $call->($sid, $R1, 'f6-8-b');
+    check('no end event (F6): a task notification, and a message in another session, end nothing: the same call is still in flight (unchanged)', denied($o) && $reason->($o) =~ /already in flight/, $reason->($o));
+  }
+
   # 5.3b a call that moves to the background (a shell command run from the REPL that passes its timeout): it stays in flight until its output file ends with the closing line, its task notification comes or a TaskStop stops it; then the repeat hint points at that file
   eval {{
     my $td = "$t/bgtasks"; mkdir $td unless -d $td;

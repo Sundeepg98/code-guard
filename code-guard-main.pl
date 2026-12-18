@@ -405,7 +405,12 @@ sub decide_external_state {
     my $pd = "$O{state}/pending"; mkp($pd);
     my $save = (@items && !grep { !$_->{save} } @items) ? 1 : 0;   # outputs are kept for GitHub calls only: gh, git, github.com URLs
     my $mut = (grep { $_->{mutation} } @items) ? 1 : 0;              # a push or PR change: state calls may run again after it
-    write_json("$pd/" . safe($in->{tool_use_id} // "n$n"), {sid => sid(), n => $n, keys => [map { sha1_hex($_->{key}) } grep { !$_->{nodedupe} } @items], summary => $summary, ts => $t, save => $save, reset => $mut, secret => ((grep { $_->{secret} } @items) ? 1 : 0)});
+    my $pn = safe($in->{tool_use_id} // "n$n");
+    write_json("$pd/$pn", {sid => sid(), n => $n, keys => [map { sha1_hex($_->{key}) } grep { !$_->{nodedupe} } @items], summary => $summary, ts => $t, save => $save, reset => $mut, secret => ((grep { $_->{secret} } @items) ? 1 : 0)});
+    my $code = ($in->{tool_use_id} // '') =~ /\A(?:repl_|toolu_cc_)/ ? 1 : 0;   # a call made from code (Code Mode): code runs in the background only in auto and bypassPermissions mode, and there it may still be running at the next message
+    if (@items && ($in->{hook_event_name} // '') eq 'PreToolUse' && !length($in->{agent_id} // '') && (!$code || ($in->{permission_mode} // '') =~ /\A(?:default|acceptEdits|plan|dontAsk)\z/)) {   # a call of the main thread that is over by its next message or the end of its turn, by its ledger number: calls_unended ends it there if no post event came (F6)
+      mkp("$d/open"); write_json("$d/open/$n", {pending => $pn, ts => $t});
+    }
     my $why = (@items ? 'external' : 'possible') . " #$n" . (defined $refresh ? ' refresh' : '') . (@given ? ' repeat-given' : '') . (@given_infl ? ' in-flight-given' : '');
     return {why => $why} unless @items;   # a heuristic note goes into the ledger and nowhere else: the model is not asked to list it, and no report check counts it as a call
     my $isum = clip(join(' ; ', map { $_->{summary} } @items), 1000) . $gs;
@@ -594,9 +599,30 @@ sub ledger_post {
     }
     if ($bg) { mkp("$d/bg"); write_json("$d/bg/" . safe($bg) . '.json', {n => $p->{n}, tu => $in->{tool_use_id}, task => $bg, out => $bgout, keys => $p->{keys}, reset => ($p->{reset} ? 1 : 0), moved => now()}) }   # found again by its task id (the notification, a TaskStop)
     ledger_append_locked($d, {type => 'status', n => $p->{n}, status => ($bg ? 'background' : $failed ? 'failed' : 'done'), out => $out, ($bg ? (task => $bg, task_out => $bgout) : ()), ts => iso(now())});
+    unlink "$d/open/$p->{n}" if defined $p->{n} && $p->{n} =~ /\A\d+\z/;   # its post event came: nothing for calls_unended to end (F6)
     write_json("$d/state-reset.json", {ts => now(), n => $p->{n}}) if $p->{reset} && !$failed;
   });
   $LOG{decision} = 'recorded'; $LOG{why} = "#$p->{n} " . ($bg ? "background $bg" : $failed ? 'failed' : 'done');
+}
+sub calls_unended {   # the main thread's own external calls that had no post event by its next message or the end of its turn ($when) are over: Claude Code sends none for a permission dialog declined or cancelled, a call another hook blocked or a run cancelled with Esc, and the main thread takes a message, or ends its turn, only once its own calls are done (a call that moves to the background gets its post event when it moves). Each is in flight no longer and the ledger marks it unended, so no report is asked to list it; its pending file stays, so a post event that still comes records the call as usual. Only such calls get an open file (decide_external_state): a subagent's call (the agent may still be running it while the user types), a skill's shell command (it has no post event at all) and a call from code in auto or bypassPermissions mode (code can run in the background there) keep the 5-minute hold (F6)
+  my $when = shift; my $d = "$O{state}/sessions/" . sid(); my @o = grep { m{/\d+\z} } bglob(gq($d) . '/open/*'); return unless @o;   # no folder made here: a session with no open call has nothing to end
+  my @n;
+  with_lock("$d/.lock", sub {
+    for my $f (@o) {
+      my ($n) = $f =~ m{/(\d+)\z}; my $x = read_json($f); unlink $f;   # once: a later message or stop finds nothing here
+      next unless $x && defined $x->{pending} && !ref $x->{pending} && $x->{pending} =~ /\A[\w.-]+\z/;
+      my $p = read_json("$O{state}/pending/$x->{pending}") or next;   # its post event came: nothing to end
+      next unless ($p->{sid} // '') eq sid() && ($p->{n} // '') =~ /\A\d+\z/ && $p->{n} == $n;
+      for my $k (grep { defined && !ref && /\A[0-9a-f]{40}\z/ } (ref $p->{keys} eq 'ARRAY' ? @{$p->{keys}} : ())) {
+        my $kp = "$d/keys/$k"; my $cl = read_json($kp) or next;
+        next unless ($cl->{status} // '') eq 'pending' && ($cl->{n} // '') =~ /\A\d+\z/ && $cl->{n} == $n;   # a later call with the same key has a record of its own
+        $cl->{status} = 'unended'; $cl->{ended} = "no post event by $when"; write_json($kp, $cl);
+      }
+      ledger_append_locked($d, {type => 'status', n => 0 + $n, status => 'unended', ended => "no post event by $when", ts => iso(now())});
+      push @n, $n;
+    }
+  });
+  push @LOGX, ['unended', '#' . join(', #', @n) . ": no post event by $when, so " . (@n > 1 ? 'these calls are' : 'this call is') . ' in flight no longer and no report is asked to list ' . (@n > 1 ? 'them' : 'it')] if @n;
 }
 
 # ---------- reports (Stop, SubagentStop, SubagentHandback) ----------
@@ -655,6 +681,7 @@ sub stop_hook {
   if ($sub) { grants_end($in) } else { eval { ask_record($in); 1 } or note_error('approval line: ' . ($@ // 'unknown')) }   # both come before every early return below; a failure in either must not skip the report check
   if ($sub && ($in->{agent_type} // '') eq 'workflow-subagent') { $LOG{why} = 'workflow agent: its calls are covered by the main thread report'; return undef }
   if ($sub) { $LOG{why} = 'subagent report: not checked (subagent reports are exempt)'; return undef }   # never blocks: the main thread's report lists every call, including the subagents'
+  eval { calls_unended('the end of the turn'); 1 } or note_error('calls with no post event, at Stop: ' . ($@ // 'unknown'));   # before the report check: a call of the main thread with no post event by the end of its turn (a No with a comment lets the turn go on to here) is over (F6)
   my $r; my $ok = eval { $r = report_check($in); 1 };
   if (!$ok) { waste_fail('External calls check', $@); return undef }   # the nudge fails open: the guard's own state never holds a reply back
   return $r;
@@ -668,7 +695,7 @@ sub report_check {   # the External calls nudge: only when real calls were made 
   my @ents = ledger_entries($d, sub { ($_[0]{n} // 0) > $ckn }, $ckoff);
   my $end = $LEDGER_END;
   my $mark = sub { return if !@ents; my $mx = $ckn; for (@ents) { $mx = $_->{n} if ($_->{n} // 0) > $mx } write_json("$d/stop-checked.json", {n => $mx, off => $end, ts => now()}) };
-  my @real = grep { !$_->{possible} } @ents;   # a heuristic note is not a call: it neither triggers the check nor appears in the list
+  my @real = grep { !$_->{possible} && ($_->{status} // '') ne 'unended' } @ents;   # a heuristic note is not a call: it neither triggers the check nor appears in the list; nor is a call of the main thread with no post event by its next message or the end of its turn (F6)
   if (!@real && ($O{main_stop} // '') ne 'always') { $mark->(); return undef }
   if ($text !~ /\S/) {   # no text to check: let it stop, but an empty main-thread text covers nothing (E4)
     $LOG{why} = 'no text to check; the ledger entries stay open for the next report';
@@ -1043,6 +1070,7 @@ sub prompt_hook {   # stores only the stop and settings flags, the time and the 
   if ($s) { eval { grants_revoke(); 1 } or note_error('held grants: revoke: ' . ($@ // 'unknown')) }   # a message with stop intent ends every held approval (change 4B); a failure here must not keep the flags below from being written
   my $prec = {ts => iso($t0), epoch => $t0, stop => ($s ? JSON::PP::true : JSON::PP::false), cfg => ($cfg ? JSON::PP::true : JSON::PP::false), (length $via ? (cfg_via => $via) : ()), ($stopgo ? (stop_approved => JSON::PP::true) : ()), (defined $sent ? (stop_sentence => $sent) : ())};
   eval { write_json($d . '/prompt.json', $prec); 1 } or do { my $e = $@ || "unknown\n"; unlink "$d/prompt.json"; die $e };   # a record that can't be written is taken away, so the previous message's flags don't outlive it
+  eval { calls_unended('the next message'); 1 } or note_error('calls with no post event, at a message: ' . ($@ // 'unknown'));   # after the record, which must come first: a call of the main thread with no post event by this message is over (F6)
   $LOG{why} = "stop-intent=$s cfg=$cfg" . (length $via ? " via=$via" : '') . ($stopgo ? ' stop-approved=1' : '');
   return undef;
 }

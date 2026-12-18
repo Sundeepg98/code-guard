@@ -207,7 +207,7 @@ why (see "If the guard breaks").
   heading; a sentence that only starts with those words is not the line. A reply after a turn with no
   real call needs no line. Later replies go through (the guard log marks them as violations). A
   subagent's report, a subagent's hand-back message and a workflow agent's result are never blocked:
-  Claude's own report lists their calls.
+  Claude's own report lists their calls. A call the ledger marks "unended" (next bullet) is not counted.
 - **Repeats and calls in flight.** The first time a call repeats inside its window (24 hours for a content
   call; 10 minutes, or until a push or PR change, for a state call), it is denied with where the earlier
   result is (or why it was not saved) and when it ran. The same call sent again while its first run is still going (up to 5 minutes)
@@ -217,7 +217,14 @@ why (see "If the guard breaks").
   goes through and is recorded as usual (its ledger summary says the hint was given). Calls to MCP tools,
   McpTaskCheck, PushNotification, RemoteTrigger and DesignSync are never repeats: a status poll or a second
   send goes through. A shell command that a skill runs when it loads has no end event, so for 5 minutes it counts as
-  still running: the same command sent again in that time gets the in-flight hint once, though nothing is running.
+  still running: the same command sent again in that time gets the in-flight hint once, though nothing is running,
+  and a new message does not change that. A call Claude itself makes (not a subagent) that has no end event by your
+  next message, or by the end of Claude's turn, is over by then: Claude Code sends none for a permission dialog
+  declined or cancelled, a call another hook blocked or a run cancelled with Esc. So that message or the end of the
+  turn ends its hold (the same call then goes through with no hint), and the ledger marks it "unended", so the
+  "External calls:" check does not ask for it; if its end event does come after all, the call is recorded as usual.
+  A subagent's call keeps the 5-minute hold, since the subagent may still be running it when you type, and so does
+  a call made from code in auto or bypassPermissions mode, where a script can run on past the turn.
   A command that moves to the background (a shell command run from the REPL that passes its timeout, one
   sent there with Ctrl+B, or one started with run_in_background) gets its post hook when it moves, with the
   task's id, no output and, except for run_in_background, its output file (when the hook names none, the
@@ -649,8 +656,9 @@ session id.
 | File | What it holds | Deleted |
 |---|---|---|
 | sessions/SID/ledger.jsonl | One line per external call: number, time, agent type and id, tool, a masked summary (cut to 1,000 characters after masking), and its outcome | with the session folder, once nothing in the folder has been written for 7 days (each message rewrites its prompt.json) |
-| sessions/SID/keys/* | One file per call key: time, ledger number, status (pending, background, done or failed), tool use id, masked summary, agent, whether it is a state call, and for a call that moved to the background its task id, output file, when it moved and what ended it | same |
+| sessions/SID/keys/* | One file per call key: time, ledger number, status (pending, background, done, failed or unended), tool use id, masked summary, agent, whether it is a state call, and for a call that moved to the background its task id, output file, when it moved and what ended it | same |
 | sessions/SID/bg/TASK.json | A call that moved to the background, found by its task id: ledger number, tool use id, output file, its keys and when it moved | when the call ends, else with the session folder |
+| sessions/SID/open/N | A call Claude itself made (ledger number N) whose end event has not come yet: the name of its pending file and its time. At your next message or the end of the turn, a call still here is marked unended | when its end event comes or at that message or end of turn, else with the session folder |
 | sessions/SID/out/N.txt | The output of call N, kept only for GitHub calls (gh, git, github.com and raw.githubusercontent.com URLs), masked and then cut to max-out-kb; not kept for a call whose words, repo names aside, name a token, password, secret, cookie or credential (its repeat hint says so) | 7 days after it was written |
 | sessions/SID/prompt.json | Only whether your latest message has a stop word (which ends the held approvals) and whether it asks for a change to settings, hooks, permissions or code-guard (also written code guard or codeguard) or is a plain go-ahead after the approval line (two yes/no flags, and which of the two ways), whether it was a plain go-ahead after the stop line (a third flag), its time, and that stop sentence (masked) | with the session folder |
 | sessions/SID/prompt-verdict.json | Whether the latest prompt record is yours: human, other (only scheduled prompts at its time) or unknown (other and unknown approve nothing), with the record's time. Written once, at the first call after it can be judged; when it voids a message with flags, the log gets a verdict row | removed by your next message, else with the session folder |
@@ -665,9 +673,9 @@ session id.
 | sessions/SID/relaunchhint/* | One empty marker for each earlier workflow run whose relaunch hint was given | same |
 | sessions/SID/fetchhint-*, namehint-*, clonehint-* | One marker per repo for each hint given once: `fetchhint-*` for the "not in the clone yet, fetch once" hint, `namehint-*` for the hint at a branch, tag or HEAD that the clone can answer, `clonehint-*` for the clone of a repo that is already cloned | same |
 | sessions/SID/.lock | The session lock | same |
-| pending/* | A call between its pre and post hooks | after 24 hours |
+| pending/* | A call between its pre and post hooks (one marked unended stays, so an end event that still comes is recorded) | after 24 hours |
 | workflows/active.json, history.jsonl | Workflow launches and their state | kept |
-| log/guard-YYYYMMDD.log | One line per decision, where the decision is `allow` or `deny`, or `allow+note` (an external call that went through with a note), `recorded` (the post-hook row of such a call, or a workflow launch), `block` (the Stop hook refused a report) or `violation-logged` (a Stop row that only logs the missing line); a call or stop by an agent ends its line with agent_id=ID (the first 64 characters). Before a hook's own line come lines for what it settled on its way, with "verdict" (a message's verdict voids its flags) or "bg-end" (a call that ran in the background ended, and how) where the decision goes and "-" where the milliseconds go | after 7 days, by the date in the name |
+| log/guard-YYYYMMDD.log | One line per decision, where the decision is `allow` or `deny`, or `allow+note` (an external call that went through with a note), `recorded` (the post-hook row of such a call, or a workflow launch), `block` (the Stop hook refused a report) or `violation-logged` (a Stop row that only logs the missing line); a call or stop by an agent ends its line with agent_id=ID (the first 64 characters). Before a hook's own line come lines for what it settled on its way, with "verdict" (a message's verdict voids its flags), "bg-end" (a call that ran in the background ended, and how) or "unended" (calls that your message or the end of the turn found with no end event) where the decision goes and "-" where the milliseconds go | after 7 days, by the date in the name |
 | log/errors.log | Internal errors, ignored state files, every time a waste rule let a call through because the guard's own lock, ledger or state failed, an option in the hook commands that code-guard doesn't know (once a day; the marker is log/unknown-options), a line of external-tools that can't be used (once a day for the same lines; the marker is log/external-tools-errors), a Workflow launch whose result has no "launched" status with a runId (the run is then not tracked), and a TaskStop of a workflow task judged with no tasks folder of the session found | 7 days after its last write |
 | .pruned | Time of the last clean-up | kept |
 
@@ -770,7 +778,9 @@ Not run live. The first time one of these comes up, look in the guard log (log/g
   an object the clone lacks (of rule 1, only the hint for a file read at a branch ran).
 - The possible-call notes, the block of a final reply that lacks the "External calls:" line, a plain "go" that answers the
   approval line, failing open when the guard's own lock, ledger or state fails, a skill's shell commands, the installer rule,
-  and the rest of the audit and review fixes that nothing above names as run live.
+  the end of a call's hold at your next message or the end of the turn (that Claude Code sends no end event for a declined
+  or cancelled permission dialog comes from its documents; no live "No" was tried), and the rest of the audit and review
+  fixes that nothing above names as run live.
 - A big folder in the projects folder (skipped where no file the guard reads can lie, denied past 4,000 entries where one can), and
   the time of the prompt record.
 - Calls of the tools DesignSync and McpTaskCheck, which the matchers and the gated-tool list name: no Claude Code document names
