@@ -1,5 +1,6 @@
 #!/bin/bash
-# Remove the code-guard hooks from ~/.claude/settings.json (a timestamped backup is written first).
+# Remove the code-guard hooks from ~/.claude/settings.json, or from the settings.json of CLAUDE_CONFIG_DIR when that is set
+# (a timestamped backup is written first).
 # If ~/.claude/code-guard is already gone, use the one-line command in INSTALL.md ("Turn it off") instead.
 # The guard folder (scripts, ledgers, saved outputs, logs) stays unless you pass --purge.
 # Usage: bash uninstall.sh [--settings FILE] [--dest DIR] [--purge] [--dry-run]
@@ -8,7 +9,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # On Windows (Git Bash, or another bash for Windows) Claude Code's ~ is %USERPROFILE%: its settings are %USERPROFILE%\.claude\settings.json
 win=""; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) win=1 ;; esac
 home="$HOME"; if [ -n "$win" ] && [ -n "${USERPROFILE:-}" ]; then home="$(cygpath -u "$USERPROFILE")"; fi
-settings="$home/.claude/settings.json"; dest="$home/.claude/code-guard"; purge=0; dry=""
+# CLAUDE_CONFIG_DIR, when it is set, is the folder Claude Code reads its settings from instead of ~/.claude: the hooks go into its settings.json
+cfg="${CLAUDE_CONFIG_DIR:-}"; if [ -n "$cfg" ] && [ -n "$win" ]; then cfg="$(cygpath -u "$cfg")"; fi
+settings="${cfg:-$home/.claude}/settings.json"; dest="$home/.claude/code-guard"; purge=0; dry=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --settings) settings="$2"; shift 2 ;;

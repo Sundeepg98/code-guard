@@ -1,13 +1,14 @@
 #!/bin/bash
 # Install code-guard for this user: run its self-test on this folder, copy the guard to ~/.claude/code-guard
 # (each file staged, then renamed into place; a copy of every file it replaces is kept first, in a dated
-# folder inside the guard folder that the output names), then add its hooks to ~/.claude/settings.json (a
-# timestamped backup of that file is written first). The hook commands are made here from settings.snippet.json,
+# folder inside the guard folder that the output names), then add its hooks to ~/.claude/settings.json, or to the
+# settings.json of CLAUDE_CONFIG_DIR when that is set (a timestamped backup of that file is written first).
+# The hook commands are made here from settings.snippet.json,
 # with the guard folder, the root folder and the perl filled in: /usr/bin/perl, or else the first perl on PATH,
 # found when this runs and written into the hook commands by its absolute path. On Windows it runs in Git Bash, as the
 # hooks do: ~ is %USERPROFILE%, and the hook commands are written for Git Bash with the root as Claude Code sends it.
 # Usage: bash install.sh [--settings FILE] [--dest DIR] [--root DIR] [--dry-run]
-#   --settings FILE  the settings file that gets the hooks (default ~/.claude/settings.json)
+#   --settings FILE  the settings file that gets the hooks (default $CLAUDE_CONFIG_DIR/settings.json when CLAUDE_CONFIG_DIR is set, else ~/.claude/settings.json)
 #   --dest DIR       the guard folder (default ~/.claude/code-guard)
 #   --root DIR       the folder the guard acts in: sessions that start under it (default ~/Code)
 #   --dry-run        print the merged settings and write none of it; the guard files are still copied
@@ -16,7 +17,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # On Windows (Git Bash, or another bash for Windows) Claude Code's ~ is %USERPROFILE%: its settings are %USERPROFILE%\.claude\settings.json
 win=""; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) win=1 ;; esac
 home="$HOME"; if [ -n "$win" ] && [ -n "${USERPROFILE:-}" ]; then home="$(cygpath -u "$USERPROFILE")"; fi
-settings="$home/.claude/settings.json"; dest="$home/.claude/code-guard"; root="$home/Code"; dry=""
+# CLAUDE_CONFIG_DIR, when it is set, is the folder Claude Code reads its settings from instead of ~/.claude: the hooks go into its settings.json
+cfg="${CLAUDE_CONFIG_DIR:-}"; if [ -n "$cfg" ] && [ -n "$win" ]; then cfg="$(cygpath -u "$cfg")"; fi
+settings="${cfg:-$home/.claude}/settings.json"; dest="$home/.claude/code-guard"; root="$home/Code"; dry=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --settings) settings="$2"; shift 2 ;;

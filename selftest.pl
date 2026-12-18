@@ -2797,9 +2797,26 @@ EOD
     my $oh = "$ih/oneline-home"; mkdir $oh; mkdir "$oh/.claude"; my $oset = "$oh/.claude/settings.json";
     open(my $ofh, '>:raw', $oset) or die; print $ofh "\xEF\xBB\xBF" . '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]},{"hooks":[{"type":"command","command":"G=/x; exec /usr/bin/perl \"$G/code-guard.pl\" stop"}]}]}}'; close $ofh;
     my $olcmd = $oneline; $olcmd =~ s/^python3 /join(' ', @py) . ' '/e if defined $olcmd && $py[0] ne 'python3';   # on Windows the command as it would be typed with the Python there
-    my ($olo, $olrc) = defined $oneline ? do { local $ENV{HOME} = $oh; my $x = qx(/bin/bash -c @{[quotemeta $olcmd]} 2>&1); ($x, $? >> 8) } : ('INSTALL.md has no one-line removal command', -1);
+    my ($olo, $olrc) = defined $oneline ? do { local $ENV{HOME} = $oh; delete local $ENV{CLAUDE_CONFIG_DIR}; my $x = qx(/bin/bash -c @{[quotemeta $olcmd]} 2>&1); ($x, $? >> 8) } : ('INSTALL.md has no one-line removal command', -1);
     my $oltext = $slurp->($oset) // ''; my $ols = eval { $J->decode($oltext) } // {};
     check('installer: INSTALL.md\'s one-line removal works on a settings file that starts with a byte-order mark: the code-guard hook goes, the rest stays, and a copy of the old file is kept', $olrc == 0 && ($ols->{theme} // '') eq 'dark' && $oltext =~ /echo mine/ && $oltext !~ /code-guard\.pl/ && -e "$oset.before-code-guard-removal", "rc=$olrc $olo");
+    # CLAUDE_CONFIG_DIR (F10): when it is set, Claude Code reads its settings from that folder instead of ~/.claude, so install.sh and uninstall.sh with no
+    # --settings work on the settings.json there; with it unset, on ~/.claude/settings.json as before. INSTALL.md's one-line removal does the same
+    my $cfgw = sub { $onwin ? ($wform->($_[0]) =~ s{/}{\\}gr) : $_[0] };   # a folder as its user would set it in CLAUDE_CONFIG_DIR: on Windows C:\x
+    my ($cha, $chc, $cdir) = ("$ih/cfg-home-a", "$ih/cfg-home-c", "$ih/cfg-dir"); mkdir $_ for $cha, $chc, "$chc/.claude", $cdir;   # ~/.claude is there once Claude Code has run
+    my %cenv = (HOME => $cha, ($onwin ? (USERPROFILE => $wform->($cha)) : ()), CLAUDE_CONFIG_DIR => $cfgw->($cdir));
+    my ($cao, $carc) = $runi->("$pk/install.sh", \%cenv, '--dest', "$ih/guard-cfg", '--root', $ir1);
+    my ($cco, $ccrc) = $runi->("$pk/install.sh", {HOME => $chc, ($onwin ? (USERPROFILE => $wform->($chc)) : ())}, '--dest', "$ih/guard-cfg-c", '--root', $ir1);
+    my @cfa = $cmdsof->("$cdir/settings.json"); my @cfc = $cmdsof->("$chc/.claude/settings.json");
+    check('installer: with no --settings, install.sh puts the hooks into the settings.json of CLAUDE_CONFIG_DIR when that is set, and writes nothing under ~/.claude; with it unset, into ~/.claude/settings.json', $carc == 0 && @cfa == $ncmd && !-e "$cha/.claude" && $ccrc == 0 && @cfc == $ncmd, "set: rc=$carc commands " . scalar(@cfa) . (-e "$cha/.claude" ? ', and ~/.claude was written' : '') . "; $cao | unset: rc=$ccrc commands " . scalar(@cfc) . "; $cco");
+    my ($cuo, $curc) = $runi->("$ih/guard-cfg/uninstall.sh", \%cenv);
+    check('uninstaller: with no --settings, uninstall.sh takes the hooks out of the settings.json of CLAUDE_CONFIG_DIR when that is set', $curc == 0 && -e "$cdir/settings.json" && !$cmdsof->("$cdir/settings.json") && !-e "$cha/.claude", "rc=$curc $cuo");
+    my ($ocfg, $ohome) = ("$ih/oneline-cfg", "$ih/oneline-home2"); mkdir $_ for $ocfg, $ohome, "$ohome/.claude";
+    my $hooked = '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]},{"hooks":[{"type":"command","command":"G=/x; exec /usr/bin/perl \"$G/code-guard.pl\" stop"}]}]}}';
+    for my $f ("$ocfg/settings.json", "$ohome/.claude/settings.json") { open(my $fh, '>', $f) or die "$f: $!"; print $fh $hooked; close $fh }
+    my ($o2o, $o2rc) = defined $olcmd ? do { local $ENV{HOME} = $ohome; local $ENV{CLAUDE_CONFIG_DIR} = $cfgw->($ocfg); my $x = qx(/bin/bash -c @{[quotemeta $olcmd]} 2>&1); ($x, $? >> 8) } : ('INSTALL.md has no one-line removal command', -1);
+    my $o2text = $slurp->("$ocfg/settings.json") // '';
+    check('installer: INSTALL.md\'s one-line removal works on the settings.json of CLAUDE_CONFIG_DIR when that is set (the code-guard hook goes, the rest stays) and leaves ~/.claude/settings.json alone', $o2rc == 0 && $o2text =~ /echo mine/ && $o2text !~ /code-guard\.pl/ && ($slurp->("$ohome/.claude/settings.json") // '') eq $hooked, "rc=$o2rc $o2o");
   }
 }
 finish();

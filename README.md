@@ -42,7 +42,7 @@ Everything is under `~/.claude/code-guard/state` (folders 0700): a ledger of eac
 
 ## Install
 
-Read what it will change first: it creates `~/.claude/code-guard` (mode 0700) and adds hook groups to `~/.claude/settings.json`, after saving a backup of that file. Everything else in the settings file is kept.
+Read what it will change first: it creates `~/.claude/code-guard` (mode 0700) and adds hook groups to `~/.claude/settings.json` (to `$CLAUDE_CONFIG_DIR/settings.json` when CLAUDE_CONFIG_DIR is set, the file Claude Code then reads), after saving a backup of that file. Everything else in the settings file is kept.
 
 From a terminal, in this folder:
 
@@ -56,7 +56,7 @@ Options of `install.sh` (each takes the next word as its value, except `--dry-ru
 |---|---|---|
 | `--root DIR` | `~/Code` | The folder the guard acts in: sessions whose working folder is under it. Put your CLAUDE.md there (see below) |
 | `--dest DIR` | `~/.claude/code-guard` | The guard folder |
-| `--settings FILE` | `~/.claude/settings.json` | The settings file that gets the hooks |
+| `--settings FILE` | `~/.claude/settings.json`, or `$CLAUDE_CONFIG_DIR/settings.json` when that is set | The settings file that gets the hooks (uninstall.sh takes the same default) |
 | `--dry-run` | off | Print the merged settings and write none of it. The guard files are still copied (and the old ones kept), so to preview without touching an installed guard, give a scratch `--dest` and `--settings` |
 
 The guard has options of its own (for example `--ttl-hours 12`, `--state-minutes 15`, `--held-minutes 30`). They go into the hook commands: add `--name value` after `--state "$G/state"` in `settings.snippet.json` before installing. The table is in INSTALL.md ("Options"). An option name that code-guard doesn't know stops install.sh before it changes anything; one added to settings.json by hand is ignored and named in `log/errors.log` once a day.

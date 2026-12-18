@@ -60,7 +60,8 @@ The script:
 4. makes the hook commands from settings.snippet.json, with the guard folder, the root and the perl filled in (letters, digits,
    . _ - and / only, symbolic links resolved; anything else is refused). The perl is /usr/bin/perl, or else the first perl on
    PATH, found when install.sh starts (it is also the perl that compiles the files in step 1 and runs the self-test in step 2).
-   It then backs up ~/.claude/settings.json as
+   It then backs up the settings file (~/.claude/settings.json, or $CLAUDE_CONFIG_DIR/settings.json when CLAUDE_CONFIG_DIR is set;
+   uninstall.sh takes the same default) as
    settings.json.code-guard-backup-YYYYmmdd-HHMMSS (with -1, -2 and so on when that name is taken), removes any older
    code-guard hooks, and appends the hook groups. Everything else in the file is kept. If
    settings.json is a symlink, the file it points to is changed and the link stays.
@@ -642,9 +643,10 @@ Not run live. The first time one of these comes up, look in the guard log (log/g
   everything else, and leaves a copy of the old file next to it
   (settings.json.before-code-guard-removal). Tested on copies of two merged settings files:
   the result equals the file before the install, and a symlinked settings.json stays a
-  symlink. It reads the file with or without a UTF-8 byte-order mark, which Windows editors write.
+  symlink. It reads the file with or without a UTF-8 byte-order mark, which Windows editors write, and works on
+  $CLAUDE_CONFIG_DIR/settings.json when CLAUDE_CONFIG_DIR is set, as Claude Code does.
 
-      python3 -c 'import json,os,sys,shutil;p=os.path.realpath(os.path.expanduser(sys.argv[1]));shutil.copy2(p,p+".before-code-guard-removal");d=json.load(open(p,encoding="utf-8-sig"));h=d.get("hooks") or {};[h.__setitem__(e,[g for g in h[e] if "code-guard.pl" not in json.dumps(g)]) for e in list(h)];[h.pop(e) for e in [k for k in h if not h[k]]];(d.pop("hooks",None) if not h else None);t=p+".tmp";open(t,"w",encoding="utf-8").write(json.dumps(d,indent=2,ensure_ascii=False)+"\n");os.replace(t,p);print("removed code-guard hooks from",p,"(copy kept at",p+".before-code-guard-removal)")' ~/.claude/settings.json
+      python3 -c 'import json,os,sys,shutil;p=os.path.realpath(os.path.expanduser(sys.argv[1]));shutil.copy2(p,p+".before-code-guard-removal");d=json.load(open(p,encoding="utf-8-sig"));h=d.get("hooks") or {};[h.__setitem__(e,[g for g in h[e] if "code-guard.pl" not in json.dumps(g)]) for e in list(h)];[h.pop(e) for e in [k for k in h if not h[k]]];(d.pop("hooks",None) if not h else None);t=p+".tmp";open(t,"w",encoding="utf-8").write(json.dumps(d,indent=2,ensure_ascii=False)+"\n");os.replace(t,p);print("removed code-guard hooks from",p,"(copy kept at",p+".before-code-guard-removal)")' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
 
 - **Or put back a backup:** the oldest settings.json.code-guard-backup-* is the file as it was
   before the first install.
