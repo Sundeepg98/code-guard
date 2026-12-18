@@ -3,6 +3,7 @@
 # so it makes no network calls and leaves nothing behind. It runs local git, bash and python3 only on throwaway folders it makes.
 # Usage: perl selftest.pl [GUARD_DIR]   (default ~/.claude/code-guard)
 use strict; use warnings;
+$| = 1;   # each line as it is printed, also into a pipe: install.sh reads the self-test's last line through tee
 use JSON::PP (); use B (); use Cwd (); use File::Temp qw(tempdir); use File::Copy qw(copy);
 my $dir = shift // "$ENV{HOME}/.claude/code-guard";
 my $guard = "$dir/code-guard.pl";
@@ -2610,7 +2611,8 @@ EOD
     my ($fl) = ($slurp->($ib) // '') =~ /^files="([^"]+)"/m; my @files = split ' ', $fl // '';
     my $pk = "$t/inst-pkg"; mkdir $pk or die;
     for my $f (@files) { copy("$dir/$f", "$pk/$f") or die "copy $f: $!"; chmod((-x "$dir/$f" ? 0755 : 0644), "$pk/$f") }
-    open(my $sfh, '>', "$pk/selftest.pl") or die; print $sfh "#!/usr/bin/perl\nexit 0;\n"; close $sfh;
+    my ($gwant) = ($slurp->("$dir/INSTALL.md") // '') =~ /^The last line should read "(\d+) passed, 0 failed/m;   # the count of passed checks install.sh's gate asks for
+    open(my $sfh, '>', "$pk/selftest.pl") or die; print $sfh "#!/usr/bin/perl\nprint qq{\\n" . ($gwant // 0) . " passed, 0 failed\\n};\nexit 0;\n"; close $sfh;   # a self-test that passes
     my $ih = "$t/inst-home"; mkdir $ih or die; my ($idest, $iset, $ir1, $ir2) = ("$ih/guard", "$ih/settings.json", "$ih/root-a", "$ih/root-b"); mkdir $_ for $idest, $ir1, $ir2;
     my ($ad, $a1, $a2) = map { Cwd::abs_path($_) // $_ } $idest, $ir1, $ir2;   # the paths as the hook commands hold them (symbolic links resolved)
     open(my $stf, '>', $iset) or die; print $stf '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]}]}}'; close $stf;
@@ -2902,6 +2904,21 @@ EOD
       my ($rlu, $rlur) = $runi->("$pk/uninstall.sh", {}, '--settings', $rtl, '--dest', "$ih/guard-f40");
       check('installer, uninstaller: ... and through a symbolic link: the link stays a link to the same file, and that file comes back byte for byte', $rlir == 0 && $rlmid == $ncmd && $rlur == 0 && -l $rtl && readlink($rtl) eq $rtt && ($slurp->($rtt) // '') eq $pre, "install rc=$rlir ($rlmid commands), uninstall rc=$rlur; link " . (-l $rtl ? 'kept' : 'gone') . '; now: ' . substr($slurp->($rtt) // 'gone', 0, 300));
     }
+    # the install gate reads the self-test's last line (F45): no failed check, and at least the passed checks INSTALL.md gives under "Check it"; a skipped
+    # check never counts as passed. A package self-test that exits 0 but whose last line falls short is refused like one that exits 1
+    my $gtry = sub {   # install.sh from a package whose self-test prints LINE (nothing when undef) and exits 0: (output, exit code, guard folder made, settings changed)
+      my ($name, $line) = @_; my ($p) = $pkcopy->("inst-pkg-$name");
+      open(my $fh, '>', "$p/selftest.pl") or die; print $fh "#!/usr/bin/perl\n" . (defined $line ? "print qq{$line\\n};\n" : '') . "exit 0;\n"; close $fh;
+      my $set = "$ih/settings-$name.json"; open($fh, '>', $set) or die; print $fh '{"theme":"dark"}'; close $fh;
+      my ($o, $rc) = $runi->("$p/install.sh", {}, '--settings', $set, '--dest', "$ih/guard-$name", '--root', $ir1);
+      return ($o, $rc, -e "$ih/guard-$name", ($slurp->($set) // '') ne '{"theme":"dark"}') };
+    my $gw = $gwant // 0; my @gbad;
+    for my $c (['gate-failed', "$gw passed, 1 failed"], ['gate-few', '5 passed, 0 failed'], ['gate-silent', undef], ['gate-skips', ($gw - 1) . ' passed, 0 failed, 1 skipped']) {
+      my ($o, $rc, $made, $changed) = $gtry->(@$c);
+      push @gbad, "$c->[0]: rc=$rc" . ($made ? ', guard folder made' : '') . ($changed ? ', settings changed' : '') . " $o" unless $rc != 0 && !$made && !$changed && $o =~ /self-test failed/ }
+    check('installer: install.sh refuses a self-test that exits 0 when its last line shows a failed check, fewer passed checks than INSTALL.md gives, no count at all, or skipped checks standing in for passed ones, and copies and changes nothing', $gw > 0 && !@gbad, "INSTALL.md count $gw; " . join(' | ', @gbad));
+    my ($gco, $gcrc, $gcmade) = $gtry->('gate-ok', "$gw passed, 0 failed, 3 skipped");
+    check('installer: ... and installs when the last line shows 0 failed and at least that many passed, whatever it skipped (the control)', $gw > 0 && $gcrc == 0 && $gcmade, "rc=$gcrc $gco");
   }
 }
 finish();

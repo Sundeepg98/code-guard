@@ -53,7 +53,7 @@ The script:
 1. reads the settings file and merges the hooks into it in memory, writing nothing, so that a settings file it can't read as
    JSON (a UTF-8 byte-order mark at its start is fine) or a snippet it can't install stops it here with nothing changed; then
    it checks that the Perl files compile;
-2. runs selftest.pl on the folder it is in (about 3 minutes, up to 9 on a busy Mac, so run it from a terminal), and stops, with nothing copied and settings.json untouched, if any check fails;
+2. runs selftest.pl on the folder it is in (about 3 minutes, up to 9 on a busy Mac, so run it from a terminal), and stops, with nothing copied and settings.json untouched, if any check fails: the self-test must exit 0, and its last line must show 0 failed and at least the passed checks given under "Check it" (a skipped check never counts as passed);
 3. copies everything to ~/.claude/code-guard (mode 0700) and creates ~/.claude/code-guard/state; each file is
    copied into a hidden staging folder inside the guard folder first. Before any file is replaced, a copy of each one that is
    about to be goes into ~/.claude/code-guard/backup-before-install-YYYYmmdd-HHMMSS (with -2, -3 and so on when that

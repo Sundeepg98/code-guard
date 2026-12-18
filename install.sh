@@ -66,7 +66,18 @@ pyrun "$(topy "$here/merge-settings.py")" install "$(topy "$settings")" "$(topy 
 for f in code-guard.pl code-guard-main.pl selftest.pl; do
   "$perl" -c "$here/$f" >/dev/null 2>&1 || { echo "$f does not compile with $perl" >&2; exit 1; }
 done
-"$perl" "$here/selftest.pl" "$here" || { echo "self-test failed; nothing was copied to $dest and $settings was not changed" >&2; exit 1; }
+# The self-test gates the install: it must exit 0, and its last line (N passed, M failed, with K skipped on some systems) must show no
+# failed check and at least the passed checks INSTALL.md gives under "Check it"; a skipped check never counts as passed
+want="$(sed -n 's/^The last line should read "\([0-9][0-9]*\) passed, 0 failed.*/\1/p' "$here/INSTALL.md" | head -n 1 || true)"
+[ -n "$want" ] || { echo "INSTALL.md gives no count of passed checks (The last line should read ...); nothing was copied to $dest and $settings was not changed" >&2; exit 1; }
+tlog="$(mktemp "${TMPDIR:-/tmp}/code-guard-selftest.XXXXXX")"; trap 'rm -f "$tlog"' EXIT
+"$perl" "$here/selftest.pl" "$here" | tee "$tlog" || { rm -f "$tlog"; echo "self-test failed; nothing was copied to $dest and $settings was not changed" >&2; exit 1; }
+last="$(grep -v '^[[:space:]]*$' "$tlog" | tail -n 1 || true)"; rm -f "$tlog"
+passed="$(printf '%s\n' "$last" | sed -n 's/^\([0-9][0-9]*\) passed, \([0-9][0-9]*\) failed.*/\1/p')"
+failed="$(printf '%s\n' "$last" | sed -n 's/^\([0-9][0-9]*\) passed, \([0-9][0-9]*\) failed.*/\2/p')"
+if [ -z "$passed" ] || [ "$failed" != 0 ] || [ "$passed" -lt "$want" ]; then
+  echo "self-test failed: its last line reads \"${last:-nothing}\", and an install needs 0 failed and at least $want passed (INSTALL.md, Check it); nothing was copied to $dest and $settings was not changed" >&2; exit 1
+fi
 mkdir -p "$dest/state"; chmod 700 "$dest" "$dest/state"
 if ! [ "$here" -ef "$dest" ]; then   # the same folder under any spelling of its path (a link, other letter case) is not copied onto itself
   stage="$(mktemp -d "$dest/.stage.XXXXXX")"; trap 'rm -rf "$stage"' EXIT
