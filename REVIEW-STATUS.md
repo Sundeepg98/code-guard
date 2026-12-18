@@ -67,7 +67,7 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 | F27 | low | A workflow-list entry with a non-numeric pid crashes the check and blocks every Workflow launch; INSTALL.md says a damaged list reads as no runs. | 0806e974ffba |
 | F39 | low | The Workflow remote-isolation refusal matches only one spelling of the script text. | 6c46cabbf3a0 |
 | P2 | likely, unconfirmed | Rule set 2 depends on undocumented Workflow output shapes and on /private/tmp, and a mismatch fails open. | 8aa434283a74 |
-| F12 | medium | git commands that rewrite the working tree (checkout, reset --hard, stash, merge and others) can replace a tracked .claude/settings.json without the settings rule seeing it. | see log |
+| F12 | medium | git commands that rewrite the working tree (checkout, reset --hard, stash, merge and others) can replace a tracked .claude/settings.json without the settings rule seeing it. | f54ca7a6793e |
 | F18 | medium | Self-test gap: it cannot tell which rule refuses a hook-disabling `claude --settings` call. | fbce45e402ad |
 
 ## Other work on this branch
