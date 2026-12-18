@@ -7,9 +7,10 @@ This branch is shared from now on. It will not be rebased or force-pushed: other
 ## How far it has been tested
 
 - Each fix adds self-test cases that fail at d0f8371649d0 and pass after the fix.
-- Full self-test runs, on Windows 11 with the perl that ships with Git for Windows (5.38.2), used a modified copy of selftest.pl: git pointed at Git for Windows' git, the symlink setup step prints instead of dying, and the installer block removed. Five of the six commits ran (F1, F1b, F2, F3, F4): 947 to 1002 checks passed, and the same 9 checks failed at every commit, the same 9 that fail at d0f8371649d0 on that machine.
-- The last commit (F6) has not had a full run yet.
-- Nothing on this branch has been run on macOS or Linux, and nothing has had an independent review yet.
+- Full self-test runs, on Windows 11 with the perl that ships with Git for Windows (5.38.2), used a modified copy of selftest.pl: git pointed at Git for Windows' git, the symlink setup step prints instead of dying, and the installer block removed. They ran at F1, F1b, F2, F3, F4 and at 7ebf80362a2f, which holds F6 and the work under "Other work on this branch": 947 to 1031 checks passed, and the same 9 checks failed at every commit, the same 9 that fail at d0f8371649d0 on that machine.
+- At 7ebf80362a2f, 3 of the checks it adds failed on that machine as well, from the machine rather than the code: one needs a real symbolic link, and perl's symlink() there makes a copy; two look for the script's path in a summary cut to 120 characters, and that run's temporary folder made it 133 (with a shorter temporary folder both pass).
+- On macOS, 1056 checks passed at 7ebf80362a2f, on top of a7a330aab51f, as reported with that commit.
+- Nothing on this branch has been run on Linux, and nothing has had an independent review yet.
 
 ## How to check
 
@@ -25,12 +26,16 @@ Then run the same at d0f8371649d0 (`git switch --detach d0f8371649d0`). A check 
 
 | Item | Severity | What is wrong | Commit |
 |---|---|---|---|
-| F1 | critical | The settings rule judged a variable written with a default (`${HOME:-…}` and the other parameter forms) by its default word instead of its real value. | 48f94d974734 |
+| F1 | critical | The settings rule judged a variable written with a default (`${HOME:-...}` and the other parameter forms) by its default word instead of its real value. | 48f94d974734 |
 | F1b | not in the review | An unresolved name stopped the names after it from resolving. Found while fixing F1. | 7ef15239d8bc |
 | F2 | critical | A backslash-newline after a redirect operator hid the redirect's target. | 5798a5d44af4 |
 | F3 | critical | MCP tool calls could write the settings and guard files without the settings and guard-file checks. | a3675b6bc27c |
 | F4 | medium | The guard died on some hook input it should accept, and failed closed. | 74c7554af8e7 |
 | F6 | medium | A declined Workflow launch held the one-at-a-time slot for 180 s. Fixed for Workflow launches; its other two parts wait on the open question below. | 202494553440 |
+
+## Other work on this branch
+
+- 7ebf80362a2f, external calls: a script listed in an optional `external-tools` file in the guard folder counts as an external call when it runs (a ledger entry, a line the External calls check asks for, the repeat hint), told apart by its kind, its words, the content of the input files and the values of the variables the list names for it. Without the file nothing changes. With or without it, `dig` and `nslookup` run from a script leave a possible-call note, and `perl -e 'alarm shift; exec @ARGV' SECONDS` is read like `timeout`, so the command it starts is the one judged. It adds 27 self-test checks.
 
 ## Pending in this round (19)
 
@@ -105,7 +110,7 @@ Also in this round, one commit each:
 
 ## Plans
 
-1. **Finish this round.** It is paused while other work on code-guard lands; the next item is F7.
+1. **Finish this round.** It resumed on top of 7ebf80362a2f; the next item is F7.
 2. **Cross-platform port.** code-guard should work on any machine Claude Code runs on: macOS, Linux, and Windows with Git for Windows. Nothing that works on macOS today may change. The work:
    - Paths: one normalisation for every path the guard compares (drive letters, backslashes, `/c/` forms, case on case-insensitive file systems), so the scope check (F5) and the settings and guard-folder protection hold for every spelling.
    - Process start times without the macOS-only `ps -o lstart` (`/proc` on Linux, a Windows equivalent).
@@ -124,7 +129,6 @@ Also in this round, one commit each:
 ## Not on this branch
 
 - F7's new self-test case: written, and kept locally until its fix is ready.
-- Which tool calls code-guard sees at all: raised in separate work and left to it. Nothing here changes it.
 
 ## Open question for the owner
 
