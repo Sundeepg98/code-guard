@@ -1899,7 +1899,8 @@ sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of 
     next unless @w;
     if ($w[0] =~ /^\$/) { my @sv = cfg_subst($w[0], \%vars, $cur); my ($bad) = grep { my $bb = basename1($_); $CFG_DESTRUCT{$bb} || $CFG_COPY{$bb} || $bb =~ /^(?:tee|sponge|dd|curl|wget|sed|gsed|bash|sh|zsh|eval|claude)$/ } @sv; $w[0] = defined $bad ? $bad : $sv[0] }
     my $b = basename1($w[0]); my @a = @w[1 .. $#w];
-    cfg_git_mark($b, \@a) unless $b =~ /^(?:git|git\.exe|gh)\z/;
+    my ($gn, $gs) = cfg_git_name($b); unshift @a, $gs if defined $gs;   # git or gh in any spelling, and git-NAME as git NAME (G12-1)
+    cfg_git_mark($b, \@a) unless defined $gn;
     if ($b eq 'cd' || $b eq 'pushd' || $b eq 'popd') { my $u0 = $CFG_UNKCWD; $CFG_UNKCWD = 0; my $r = cfg_cd($b, \@a, $cur, \%vars, \@dstk); my $gu = (!defined $r || $CFG_UNKCWD || cfg_cd_vague(\@a, $cur, \%vars)) ? 1 : 0; $CFG_UNKCWD ||= $u0; my $sk = ($c->{outer} ? "$c->{outer}" : '') . '|' . ($c->{grp} // 0); if ($sk ne '|0') { $sunk{$sk} = $gu } else { $cwunk = $gu } if (defined $r) { $vars{OLDPWD} = [$cur]; $vars{PWD} = [$r]; if ($sk ne '|0') { $scw{$sk} = $r } else { $cw = $r } } next }   # $gu: the folder after it is a guess, which git is not asked about
     if ($b =~ /^(?:bash|sh|zsh|dash|ksh)$/) {
       my $inline = 0;
@@ -1920,7 +1921,7 @@ sub cfg_hits {   # [why, what, verb] for each write to a protected path, run of 
     if ($b ne 'claude' && $b !~ /^(?:echo|printf|grep|egrep|fgrep|rg|cat|git|gh|sed|awk|head|tail|less|more|jq|wc|ls|find|which|man|type|test|tr|cut|sort|uniq|diff|tee|sponge)$/) { my $hft = cfg_hookfree_text(join(' ', @a, cfg_code_args($b, \@a))); push @hits, ['a Claude Code session without these hooks', "claude $hft", 'start'] if $hft }   # claude started by another program, in a terminal multiplexer or from inline code
     if (($b eq 'launchctl' && grep { $_ eq 'CLAUDE_CONFIG_DIR' } @a) || (@{$c->{r}} && grep { /CLAUDE_CONFIG_DIR\s*=/ } @w)) { push @hits, ['a Claude Code session without these hooks', 'CLAUDE_CONFIG_DIR set for later sessions', 'start'] }
     push @hits, cfg_installer($w[0], $cur, \@a);
-    if ($b =~ /^(?:git|git\.exe|gh)\z/) { push @hits, cfg_git_tree(\@a, $cur, $curunk, \%env, \%vars, $depth, $c, $b eq 'gh', $xa) unless @hits; next }   # git that rewrites the working tree: the protected files it would change
+    if (defined $gn) { push @hits, cfg_git_tree(\@a, $cur, $curunk, \%env, \%vars, $depth, $c, $gn eq 'gh', $xa) unless @hits; next }   # git that rewrites the working tree: the protected files it would change
     if ($b eq 'tee' || $b eq 'sponge') { $chk->($_) for grep { !/^-/ } @a; next }
     if ($CFG_DESTRUCT{$b}) { local $CFG_NOFINAL = ($b eq 'rm' || $b eq 'unlink') ? 1 : 0; my $end = 0; for (@a) { if (!$end && $_ eq '--') { $end = 1; next } $chk->(/^-/ ? "./$_" : $_, 1) if $end || !/^-/ } next }   # after --, a name that starts with a dash is a name (the folders in ~/.claude/projects do)
     if ($CFG_COPY{$b}) {
@@ -2010,6 +2011,12 @@ my %CFG_GIT_OPTS = (   # per subcommand: the short options that take a value, th
 $CFG_GIT_OPTS{revert} = $CFG_GIT_OPTS{'cherry-pick'};
 my %CFG_GIT_LOOK = map { $_ => 1 } qw(cat tac head tail less more grep egrep fgrep rg jq wc shasum sha1sum sha256sum sha512sum md5 md5sum cksum stat ls file diff cmp
   test [ [[ readlink realpath basename dirname du nl od hexdump strings xxd tree echo printf pwd true false cd pushd popd);   # programs that only read what they name
+sub cfg_git_name {   # ('git') or ('gh') when a program name runs git or gh (G12-1): in any letter case, since a disk that ignores case (Windows, a Mac's default) runs GIT as git, with or without .exe; and ('git', NAME) for git-NAME, which runs as git NAME (a dashed builtin in git's exec path, or a git-NAME program)
+  my $l = lc(shift // ''); $l =~ s/\.exe\z//;
+  return ($l) if $l eq 'git' || $l eq 'gh';
+  return ('git', $1) if $l =~ /\Agit-([a-z0-9][a-z0-9-]*)\z/;
+  return ();
+}
 sub cfg_git_mark {   # a program other than git that names a path in a .git folder, and is not one that only reads, can move refs or the index: a tree rewrite after it on the line is not read beforehand
   my ($b, $a) = @_; return if $CFG_GIT_LOOK{$b};
   $CFG_GDIRTY = 1 if grep { m{(?:^|/)\.git(?:/|\z)}i } @$a;

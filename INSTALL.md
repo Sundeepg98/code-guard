@@ -390,7 +390,8 @@ Bash and Monitor commands get three checks:
    `--setting-sources` without user, `--settings` that sets disableAllHooks,
    CLAUDE_CONFIG_DIR); a git command that rewrites the working tree (checkout, switch, restore, reset
    --hard, stash, merge, rebase, cherry-pick, revert, am, apply, clean, read-tree -u, worktree add, rm;
-   also gh pr checkout) where it would change a protected file. Before the command runs, code-guard asks
+   also gh pr checkout; git or gh in any letter case or with .exe, and git-NAME, which runs as git NAME)
+   where it would change a protected file. Before the command runs, code-guard asks
    git in that repository which files differ between HEAD and the commit the command goes to, what a
    stash, patch or picked commit carries, and what a clean or an rm removes. What a pull, a rebase -i,
    an alias or git-NAME program it does not know, a word the line can't resolve, or a rewrite that
@@ -592,7 +593,8 @@ one is logged as "settings/guard change allowed".
   program named like a reader; a command in a session whose working folder is outside ~/Code; the
   removal or move of a folder above a project's .claude folder (`rm -rf` or `mv` of a sandbox or
   worktree folder that holds one: the settings files and the .claude folder itself are covered, the
-  folders above them are not; seen with the launcher and a scratch root); and
+  folders above them are not; seen with the launcher and a scratch root); git run as a link or a
+  copy under another name (git, gh and git-NAME are read in any letter case, with or without .exe); and
   data that reaches a program through a file instead of the command line. The rule also denies some
   harmless commands: python, perl, node or ruby that only reads a settings file (the guard can't
   prove they only read; use cat, jq or grep), text in inline code that names `.claude` and
