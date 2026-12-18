@@ -22,7 +22,7 @@ sub hook {
   my $f = "$t/in.json"; open my $fh, '>', $f or die "$f: $!";
   print $fh ($o{utf8} ? JSON::PP->new->canonical->utf8 : $J)->encode(\%h); close $fh;   # utf8: non-ASCII text goes as UTF-8 bytes, as Claude Code sends it, not as \u escapes
   my %env = %{$o{env} || {}}; local @ENV{keys %env} = values %env;   # env: variables the hook inherits from the user's shell
-  my $cmd = join(' ', map { quotemeta } '/usr/bin/perl', $o{guard} // $guard, $mode, '--root', $root, '--state', $state, @{$o{args} // []}) . ' < ' . quotemeta($f) . ' 2>&1';
+  my $cmd = join(' ', map { quotemeta } '/usr/bin/perl', $o{guard} // $guard, $mode, '--root', $o{root} // $root, '--state', $state, @{$o{args} // []}) . ' < ' . quotemeta($f) . ' 2>&1';
   $cmd = '/bin/sh -c ' . quotemeta('trap "" XFSZ; ulimit -f 0; exec ' . $cmd) if $o{nofile};   # a full disk: every write that grows a file fails, and the signal that would stop the process is ignored so the write returns an error
   my $out = qx($cmd); return ($out, $? >> 8);
 }
@@ -113,6 +113,59 @@ check('a PR read (state call) may run again after 10 minutes', !denied($o) && $o
 check('a local command passes silently', $rc == 0 && $o !~ /\S/, $o);
 ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => $gh}, tool_use_id => 'st-4', cwd => '/'});
 check('a session outside the root is ignored', $rc == 0 && $o !~ /\S/, $o);
+# ---- The root check compares keys (F5): the launcher carries copies of cg_os and cg_path_key, and compares the session's cwd with the root by key: other letter case is the root where the disk ignores case, a folder beside the root reached through .. is not under it, and on windows each spelling of the root (D:\x as Claude Code sends a cwd, D:/x as install.sh writes the root, /d/x of Git Bash, either case of the drive letter) is the root ----
+{
+  my $src = sub { my $f = shift; open(my $h, '<', $f) or return ''; local $/; my $s = <$h>; close $h; $s //= ''; $s =~ s/\r//g; return $s };   # a checkout with CRLF line ends (git on Windows) is compared as LF
+  my ($ms, $ls) = ($src->("$dir/code-guard-main.pl"), $src->("$dir/code-guard.pl")); my @diff;
+  my @re = (qr/^our \$OSNAME;[^\n]*$/m, qr/^sub cg_os \{.*?^\}$/ms, qr/^sub cg_path_key \{.*?^\}$/ms);
+  for my $re (@re) {
+    my ($in_main) = $ms =~ /($re)/; my ($in_launcher) = $ls =~ /($re)/;
+    push @diff, (defined $in_main ? substr($in_main, 0, 20) : "$re") . (defined $in_launcher ? ' differs in the launcher' : ' is not in the launcher') unless defined $in_main && defined $in_launcher && $in_main eq $in_launcher;
+  }
+  check('root check (F5): the launcher carries our $OSNAME, cg_os and cg_path_key word for word as code-guard-main.pl has them, so it compares the root as the main file compares paths', !@diff, join(' | ', @diff));
+  # the launcher's own root check, loaded from its text into a package of its own with the system forced, so every system checks the Windows spellings too
+  my @part = map { my ($x) = $ls =~ /($_)/; defined $x ? ($x) : () } @re, qr/^sub under \{[^\n]*\}$|^sub under \{.*?^\}$/ms;
+  my $loaded = (grep { /^sub under / } @part) && eval(join("\n", 'package CodeGuardF5Launcher;', "use feature 'fc';", @part, '1;')) ? 1 : 0; my $lerr = $@;
+  my @ut = (   # [system, the session's folder, the root, 1 when the folder is the root or under it]
+    ['msys', 'D:\\x\\sub', 'D:/x', 1], ['msys', 'd:\\x\\sub', 'D:/x', 1], ['msys', 'D:\\X\\Sub', 'D:/x', 1], ['msys', '/d/x/sub', 'D:/x', 1], ['msys', '/cygdrive/d/x/sub', 'D:/x', 1],
+    ['msys', 'D:\\x', 'D:/x', 1], ['msys', 'D:/x', 'D:/x', 1], ['msys', 'D:\\x\\', 'D:/x', 1], ['msys', 'D:\\x\\sub', '/d/x', 1], ['msys', 'D:\\x\\sub', 'd:\\x\\', 1],
+    ['msys', 'D:\\xy\\sub', 'D:/x', 0], ['msys', 'E:\\x\\sub', 'D:/x', 0], ['msys', 'D:\\x\\..\\y', 'D:/x', 0], ['msys', 'C:\\elsewhere', 'D:/x', 0], ['msys', '\\\\server\\share\\x', 'D:/x', 0], ['msys', '', 'D:/x', 0],
+    ['darwin', '/Users/me/CODE/proj', '/Users/me/Code', 1], ['darwin', '/System/Volumes/Data/Users/me/Code/p', '/Users/me/Code', 1], ['darwin', '/Users/me/Codex', '/Users/me/Code', 0], ['darwin', '/Users/me/Code/../x', '/Users/me/Code', 0],
+    ['linux', '/home/me/Code/proj', '/home/me/Code', 1], ['linux', '/home/me/Code/', '/home/me/Code', 1], ['linux', '/home/me/CODE/proj', '/home/me/Code', 0], ['linux', '/home/me/Codex', '/home/me/Code', 0], ['linux', '/home/me/Code/../x', '/home/me/Code', 0], ['linux', '/x', '/', 1],
+  );
+  my @ubad;
+  if ($loaded) {
+    for my $u (@ut) {
+      my ($os, $p, $r, $want) = @$u; no warnings 'once'; local $CodeGuardF5Launcher::OSNAME = $os;
+      my $got = eval { CodeGuardF5Launcher::under($p, $r) }; $got = "died: $@" unless defined $got; $got =~ s/\s+\z//;
+      push @ubad, "$os: under('$p', '$r') gave $got, wanted $want" unless $got eq $want;
+    }
+  }
+  else { push @ubad, 'the launcher has no root check to load' . (length($lerr // '') ? ": $lerr" : '') }
+  check("root check (F5): the launcher's under(), loaded from its text with the system forced: on windows D:\\x\\sub, d:\\x\\sub, D:\\X\\Sub, /d/x/sub, /cygdrive/d/x/sub, D:\\x, D:/x and D:\\x\\ are the root D:/x or under it, and so is D:\\x\\sub under the root /d/x or d:\\x\\; D:\\xy\\sub, E:\\x\\sub, D:\\x\\..\\y, C:\\elsewhere, \\\\server\\share\\x and an empty cwd are not; on darwin letter case and /System/Volumes/Data do not count; on linux letter case counts; on all three a folder whose name starts like the root's, or one that .. takes out of it, is outside", !@ubad, scalar(@ubad) . ' wrong: ' . join(' | ', @ubad));
+  # and the launcher itself, fed the session's folder as this system's Claude Code sends it: in scope the guard runs and denies the Write, out of scope the launcher prints nothing
+  my $fam = $^O =~ /^(?:msys|cygwin|MSWin32)\z/ ? 'windows' : $^O eq 'darwin' ? 'darwin' : 'linux';
+  my @rows = (['a folder beside the root, reached through .. from it', "$root/../f5-out", 0], ['a folder under the root (the control)', "$root/f5-in", 1],
+    ['the root in other letter case' . ($fam eq 'linux' ? ', another folder on linux' : ''), "$t/ROOT", $fam eq 'linux' ? 0 : 1]);
+  if ($fam eq 'windows' && $root =~ m{\A/([A-Za-z])(/.*)\z}) {   # the drive spellings: the root as install.sh writes it (D:/x) and the cwd as Claude Code sends it (D:\x\sub)
+    my ($dl, $rest) = ($1, $2); (my $bs = $rest) =~ tr{/}{\\}; my $wr = uc($dl) . ":$rest";
+    push @rows, ['the root spelled with a drive letter and backslashes', uc($dl) . ":$bs", 1],
+      ['a folder under the root in backslashes, D:\\x\\sub, with the root given as D:/x', uc($dl) . ":$bs\\f5-in", 1, $wr],
+      ['the same with the drive letter in lower case, d:\\x\\sub', lc($dl) . ":$bs\\f5-in", 1, $wr],
+      ['the Git Bash spelling /d/x/sub, with the root given as D:/x', "$root/f5-in", 1, $wr],
+      ['the root itself, D:/x, with the root given as D:/x', $wr, 1, $wr],
+      ['the root itself in backslashes, D:\\x, with the root given as D:/x', uc($dl) . ":$bs", 1, $wr],
+      ['a folder whose name starts like the root, D:\\xy, with the root given as D:/x', uc($dl) . ":$bs" . 'x', 0, $wr];
+  }
+  my ($k, @bad) = (0);
+  for my $r (@rows) {
+    my ($what, $cwd, $in, $rt) = @$r;
+    ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', session_id => 'f5-scope', tool_name => 'Write', tool_input => {file_path => "$root/.claude/settings.local.json", content => '{}'}, tool_use_id => 'f5-' . ++$k, cwd => $cwd}, defined $rt ? (root => $rt) : ());
+    my $got = denied($o) ? 1 : ($rc == 0 && $o !~ /\S/) ? 0 : -1;
+    push @bad, "$what ($cwd" . (defined $rt ? ", root $rt" : '') . '): wanted ' . ($in ? 'the guard to run (a deny)' : 'no output') . ', got ' . substr($o, 0, 80) unless $got == $in;
+  }
+  check("root check (F5): the session's cwd is compared with the root by key on $fam: " . join('; ', map { $_->[0] . ($_->[2] ? ' is in scope' : ' is out of scope') } @rows), !@bad, join(' | ', @bad));
+}
 ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Write', tool_input => {file_path => "$root/.claude/settings.local.json", content => '{}'}, tool_use_id => 'st-5'});
 check('a Write to a settings file under the root is denied', denied($o) && $o =~ /settings/, $o);
 ($o, $rc) = hook('pre', {hook_event_name => 'PreToolUse', tool_name => 'Bash', tool_input => {command => "grep -n disableAllHooks $root/.claude/settings.local.json"}, tool_use_id => 'st-6'});

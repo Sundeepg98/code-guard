@@ -11,13 +11,46 @@ BEGIN {   # a hook inherits the user's environment: PERL5LIB and PERLLIB can put
   if (@v) { delete @ENV{@v}; exec { $^X } $^X, $0, @ARGV; binmode STDIN; binmode STDOUT; binmode STDERR }   # only if the exec fails: at least read and write bytes
 }
 use strict; use warnings;
+use feature 'fc';
 END { $? = 1 if $? == 2 }
 my $mode = shift @ARGV // '';
 my %opt = (root => ($ENV{HOME} // '') . '/Code', state => ($ENV{HOME} // '') . '/.claude/code-guard/state');
 while (@ARGV) { my $k = shift @ARGV; if ($k =~ /^--([\w-]+)$/) { (my $n = $1) =~ tr/-/_/; $opt{$n} = shift @ARGV; } else { push @{$opt{'?'}}, $k } }   # a word that is no --name (--name=value, a stray word) is kept for the main file to report
 my $batch = ($mode eq 'classify' || $mode eq 'replay');
 my $raw = $batch ? '' : do { local $/; <STDIN> } // '';
-sub under { my ($p, $r) = @_; return 0 unless defined $p && length $p && length $r; $p =~ s{/+$}{}; $r =~ s{/+$}{}; return ($p eq $r || index($p, "$r/") == 0) ? 1 : 0; }
+# The root check runs before the main file loads, so it carries a copy of the main file's OS switch and path key, kept the same word for word (the self-test compares them) (F5)
+our $OSNAME;   # undef: the system is $^O. A test sets it to force another system; nothing else does
+sub cg_os {   # 'darwin', 'linux' or 'windows', worked out on every call: msys (the perl of Git Bash), cygwin and MSWin32 are windows; any other system but darwin counts as linux (POSIX tools, and names that differ only in case are different files)
+  my $o = $OSNAME // $^O;
+  return 'windows' if $o eq 'msys' || $o eq 'cygwin' || $o eq 'MSWin32';
+  return $o eq 'darwin' ? 'darwin' : 'linux';
+}
+sub cg_path_key {   # the form in which two paths are compared: only for comparing, never a path to open or run; undef for no path (undef, '' or a reference), so check it before comparing. Lexical: nothing is looked up and no link is followed, so it comes after real_path, not instead of it. Repeated and trailing separators go (/ and d:/ keep theirs), . and .. resolve (.. stops at the root), and a relative path stays relative ('.' when nothing is left). Case folds on darwin and windows (APFS and NTFS ignore it), never on linux. On windows only, \ separates too, and D:\x, D:/x, d:/x, /d/x (Git Bash), /cygdrive/d/x (Cygwin), \\?\D:\x and \\.\D:\x all give d:/x, D:x (relative to drive D's own folder) gives d:x, and \\server\share\x gives //server/share/x, with .. kept below the share. On darwin and linux \ is part of a name and D: is a name like any other. Self-contained (no options, no other helper), so the launcher can carry a copy
+  my $p = shift; return undef unless defined $p && !ref $p && length $p;
+  my $os = cg_os(); my ($pre, $unc, $root) = ('', 0, 0);   # $pre: the drive (d:); $unc: the path starts at \\server\share
+  if ($os eq 'windows') {
+    $p =~ tr{\\}{/};
+    $p =~ s{\A//[?.]/unc/}{//}i or $p =~ s{\A//[?.]/(?=[A-Za-z]:)}{};   # \\?\ and \\.\ before a drive or UNC\ name the same file
+    if ($p =~ s{\A([A-Za-z]):}{}) { $pre = "$1:" }
+    elsif ($p =~ s{\A/(?:cygdrive/)?([A-Za-z])(?=/|\z)}{}) { $pre = "$1:"; $root = 1 }
+    elsif ($p =~ m{\A//[^/]}) { $unc = 1 }
+  }
+  $root = 1 if $p =~ m{\A/};
+  my @n;
+  for my $c (split m{/+}, $p) {
+    next if $c eq '' || $c eq '.';
+    if ($c eq '..') { if (@n > ($unc ? 2 : 0) && $n[-1] ne '..') { pop @n } elsif (!$root) { push @n, '..' } next }
+    push @n, $c;
+  }
+  my $k = join('/', @n);
+  $k = $unc ? "//$k" : $root ? "$pre/$k" : length($pre . $k) ? $pre . $k : '.';
+  return $os eq 'linux' ? $k : fc($k);
+}
+sub under {   # 1 when the path is the root or under it, compared by cg_path_key as the main file compares paths (case folds on macOS and Windows, and on Windows D:\x, D:/x and /d/x are one path), with macOS's /System/Volumes/Data firmlink taken off; a path that only starts with the root's name, or leaves it by .., is not under it (F5)
+  my ($p, $r) = @_; my ($kp, $kr) = (cg_path_key($p), cg_path_key($r)); return 0 unless defined $kp && defined $kr;
+  s{^/system/volumes/data(?=/|$)}{}i for $kp, $kr; $kr =~ s{/\z}{};   # a root keeps its / (/ and d:/): without it, "$kr/" starts what is under it
+  return ($kp eq $kr || index($kp, "$kr/") == 0) ? 1 : 0;
+}
 unless ($batch) {
   my $i = index($raw, '"tool_input"'); my $top = $i >= 0 ? substr($raw, 0, $i) : $raw;   # the top-level "cwd" comes before tool_input; a "cwd" inside tool_input is not read
   my ($cwd) = $top =~ /"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"/;
